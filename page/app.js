@@ -157,11 +157,13 @@ function renderSummary(d) {
   const counts = { optimal: 0, acceptable: 0, deviated: 0, unknown: 0 };
   for (const item of routes) counts[verdictOf(item.verdict)] += 1;
   const u6 = (usage.windows || {})["6h"] || {};
+  const u6Coverage = usageCoverage(u6, 6 * 3600);
+  const u6Spend = u6.costPartial ? `${fmtUsd(u6.costUsd)}（部分）` : fmtUsd(u6.costUsd);
   const cards = [
     card("模型目录", `${catalog.modelCount ?? "—"} 个模型`, catalog.error ? catalog.error : "GET /api/pricing"),
     card("市场", `${market.channelCount ?? "—"} 渠道 / ${market.modelCount ?? "—"} 模型`, market.updatedAt ? `抓取 ${new Date(market.updatedAt * 1000).toLocaleTimeString()}` : "channels/search"),
     card("路由", `${counts.optimal}/${routes.length || 0} 最优带`, `可接受 ${counts.acceptable} · 可优化 ${counts.deviated} · 未知 ${counts.unknown}`),
-    card("近 6h 调用", `${u6.calls ?? "—"} 次 / ${fmtUsd(u6.costUsd)}`, `实测缓存 ${fmtPct(u6.cacheHitPct)}`),
+    card("近 6h 调用", `${u6.calls ?? "—"} 次 / ${u6Spend}`, `实测缓存 ${fmtPct(u6.cacheHitPct)} · 账单覆盖 ${u6Coverage.text}`),
     card("活跃账号余额", fmtUsd(d.wallet?.balanceUsd), `${d.accountId || "—"}${d.multiAccount?.label ? ` · ${d.multiAccount.label}` : ""}`),
   ];
   const el = document.getElementById("cards");

@@ -270,6 +270,30 @@ def test_implausible_listing_price_is_not_eligible() -> None:
     assert "implausible_price" in ranked[0].reasons
 
 
+def test_routing_pool_best_ignores_ineligible_members(monkeypatch) -> None:
+    import scripts.a6api_status as status
+
+    account = {"tokens": [{"id": 7}]}
+    market = {"byModel": {"model-a": {
+        "scores": {"101": {"s": 2.0, "e": True}, "102": {"s": 1.0, "e": False}},
+        "best": {"channel": 101, "score": 2.0},
+    }}}
+
+    def fake_subs(base, sess, token, uid, token_id):
+        return [{"id": 3, "model_name": "model-a", "channels": [
+            {"channel_id": 101, "removed_at": None},
+            {"channel_id": 102, "removed_at": None},
+        ]}]
+
+    monkeypatch.setattr(status, "_subscriptions", fake_subs)
+    route = status.routing_face("https://x", "c", None, "u", None, market, account)["byModel"]["model-a"]
+    assert route["poolBestChannel"] == 101
+    assert route["deviation"] == 1.0
+    assert route["verdict"] == "optimal"
+    assert route["health"] == "partial"
+    assert any("members_ineligible" in reason for reason in route["healthReasons"])
+
+
 def test_usage_window_cost_coverage_and_last_channel(tmp_path, monkeypatch) -> None:
     import scripts.a6api_status as status
 
