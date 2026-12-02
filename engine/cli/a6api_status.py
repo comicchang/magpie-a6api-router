@@ -536,6 +536,14 @@ def _row_score(scores: dict, channel: int) -> float | None:
     return float(value) if isinstance(value, (int, float)) and math.isfinite(float(value)) else None
 
 
+def _row_eligible(scores: dict, channel: int) -> bool | None:
+    entry = scores.get(str(channel)) if isinstance(scores, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    value = entry.get("e")
+    return bool(value) if isinstance(value, bool) else None
+
+
 def routing_face(
     base: str,
     sess: str | None,
@@ -609,23 +617,30 @@ def routing_face(
         if members is not None:
             for channel in members:
                 score = _row_score(scores, channel)
-                if score is not None:
+                eligible = _row_eligible(scores, channel)
+                if score is not None and eligible is not False:
                     member_scores.append(score)
                 member_rows.append({
                     "channel": channel,
                     "score": score,
+                    "eligible": eligible,
                     "inMarket": score is not None,
                 })
         pool_best = min(member_scores) if member_scores else None
         pool_best_channel = None
         if member_scores:
             pool_best_channel = min(
-                (row for row in member_rows if row["score"] is not None),
+                (row for row in member_rows
+                 if row["score"] is not None and row.get("eligible") is not False),
                 key=lambda row: row["score"],
             )["channel"]
         best = info.get("best") or {}
         optimal = _num(best.get("score")) if isinstance(best, dict) else None
         dev = (pool_best / optimal) if pool_best is not None and optimal and optimal > 0 else None
+        if dev is not None and dev < 1:
+            # 池内成员被市场面标成不合格时，池内最优不应低于全市场最优；
+            # 出现这个序关系只能说明两侧证据不一致，不能把 0.84× 当成“最优”。
+            dev = None
         # g = S_pool / S_opt - 1. R = 1 - S_opt / S_pool is the replacement gain the
         # engine actually gates on (10%), so 10% R means g >= 11.11%, not 10%.
         gap_ratio = (dev - 1) if dev is not None else None
@@ -654,8 +669,14 @@ def routing_face(
             if missing:
                 health = "partial"
                 health_reasons.append(f"members_not_in_market:{','.join(str(c) for c in missing[:5])}")
+            ineligible = [row["channel"] for row in member_rows if row.get("eligible") is False]
+            if ineligible:
+                health = "partial"
+                health_reasons.append(f"members_ineligible:{','.join(str(c) for c in ineligible[:5])}")
         if dev is None and members is not None:
             reasons.append("score_incomplete")
+            if not member_scores and member_rows:
+                reasons.append("pool_members_ineligible")
         elif verdict != "optimal":
             optimal_channel = best.get("channel") if isinstance(best, dict) else None
             in_pool = any(row["channel"] == optimal_channel for row in member_rows)
