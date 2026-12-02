@@ -1,6 +1,6 @@
 # A6API Router
 
-[中文](README.zh-CN.md) · [Install](docs/INSTALL.md) · [Configuration](docs/CONFIGURATION.md) · [Features](docs/FEATURES.md) · [Algorithms](docs/ALGORITHMS.md) · [Architecture](docs/ARCHITECTURE.md) · [Operations](docs/OPERATIONS.md) · [Agent install](docs/AGENT-INSTALL.md)
+[中文](README.zh-CN.md) · [Install](docs/INSTALL.md) · [Configuration](docs/CONFIGURATION.md) · [Features](docs/FEATURES.md) · [Algorithms](docs/ALGORITHMS.md) · [Architecture](docs/ARCHITECTURE.md) · [Operations](docs/OPERATIONS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Agent install](docs/AGENT-INSTALL.md)
 
 A **MacPi** plugin for A6API: market intelligence, route-deviation analysis, and real usage evidence in one local dashboard.
 
@@ -27,8 +27,8 @@ The dashboard is organized around what you actually need to decide:
 
 - every channel gets the engine's final score `S` (lower is better);
 - current pool's best channel vs the best eligible channel in the whole market;
-- deviation `g = S_pool / S_opt - 1`, replacement gain `R = 1 - S_opt / S_pool`;
-- verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` optimizable, missing evidence unknown;
+- deviation ratio `S_pool / S_opt` (shown as ×), gap `g = ratio - 1`, `gapPct = g × 100`, replacement gain `R = 1 - S_opt / S_pool`;
+- verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` deviated (shown as “optimizable”), missing evidence unknown;
 - expand a model to see every channel's score, rank, prices, cache, success, TTFT, reasons, and whether it is in the pool.
 
 ### 3. What did we actually call?
@@ -151,15 +151,17 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 Every channel gets one final score:
 
 ```text
-S = eff_cost / success × ttft_factor × tps_factor
+S = (eff_cost × cache_bonus) / success × ttft_factor × tps_factor × recent_multiplier
+cache_bonus = 1 - 0.15 × h
 ```
 
-lower is better. `eff_cost` is the cache-adjusted effective cost for a standard workload (100k input, 4k output, 80% reusable, 100% cache discount). `success` is the reliability posterior mean. Both latency factors are bounded.
+lower is better. `eff_cost` is the cache-adjusted effective cost for a standard workload (100k input, 4k output, 80% reusable, 100% cache discount); `h` is the cache-hit rate used for scoring, so a high-hit channel is cheaper at the same list price. `success` is the reliability posterior mean. Both latency factors are bounded. `recent_multiplier` is optional: a local recent-performance penalty between `1.0` and `1.30`, amplified by `1.35` around `1.0`, and it only lowers the score.
 
 Routing deviation:
 
 ```text
-g = S_pool / S_opt - 1                  # current pool best vs market best
+deviation = S_pool / S_opt              # ratio, shown as ×
+g = deviation - 1                       # gapPct = g × 100
 R = 1 - S_opt / S_pool = g / (1 + g)    # replacement gain
 ```
 

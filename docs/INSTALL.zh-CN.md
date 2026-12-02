@@ -113,7 +113,11 @@ magpie plugin options "A6API Router" '{
 }'
 ```
 
-不填 `models` 时读取插件目录下的 `profiles/omp/models.yml`。独立安装建议用 `models` 或 `A6API_MODELS`。
+不填 `models` 时读取插件目录下的 `profiles/omp/models.yml`。可从随仓库提供的示例复制（真实文件已被 gitignore），或改用 `A6API_MODELS`：
+
+```bash
+cp profiles/omp/models.yml.example profiles/omp/models.yml
+```
 
 ## 7. 启动与验证
 
@@ -121,19 +125,19 @@ magpie plugin options "A6API Router" '{
 2. 重载或重新启用插件（`magpie plugin on "A6API Router"` 是幂等的）。
 3. 在侧边栏打开 **A6API Router**，或访问 <http://127.0.0.1:3481/>。
 
-验证本地端点：
+先导出环境文件；下面的 Python 验证需要它：
 
 ```bash
+export MAGPIE_ENV_FILE="$HOME/.config/magpie/a6api.env"
 curl -s http://127.0.0.1:3481/api/status | jq
 curl -s http://127.0.0.1:3481/api/billing-protection | jq
 ```
 
 首次快照生成前 `/api/status` 返回 `data: null` 且 `stale: true`。后台 `a6api-status` 阶段每 10 分钟写一次快照；点“刷新账单（远端）”可立即生成。页面自身不出网。
 
-单独验证 Python 引擎：
+单独验证 Python 引擎（同一 shell，`MAGPIE_ENV_FILE` 已导出）：
 
 ```bash
-export MAGPIE_ENV_FILE="$HOME/.config/magpie/a6api.env"
 python3 scripts/a6api_accounts.py status --json
 python3 scripts/a6api_status.py --json
 ```
@@ -185,15 +189,4 @@ rm ~/.config/magpie/a6api.env
 
 ## 排障
 
-| 现象 | 检查 |
-|---|---|
-| 插件列表里没有 | `magpie plugin list`；确认你添加的目录里有 `package.json`。 |
-| 页面报“无法启动” | 3481 被占用。改插件选项里的 `port`；插件也会后台重试接管。 |
-| 找不到 `python3` | 用 `MAGPIE_PYTHON` 指定绝对路径。 |
-| A6API 返回 401/403 | 控制台凭据缺失或过期。刷新 `A6API_CONSOLE_API_KEY`，或 session cookie + UID。 |
-| 没有模型 / 范围为空 | 设置 `A6API_MODELS`，或创建 `profiles/omp/models.yml`。 |
-| 状态一直是 stale | 点一次刷新。页面不会自动回源。 |
-| 调度器不动 | 检查 `scheduleOff`、`DOTAI_A6_JOBS=0`、`~/.cache/dotai/a6api-maintenance.disabled`。 |
-| 写阶段不动 | 检查 `DOTAI_A6_ROUTE_APPLY`、池模式，以及维护状态文件里该阶段的 `last_error`。 |
-
-更多见 [OPERATIONS.md](OPERATIONS.md)。
+见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)（英文），覆盖安装与运行期症状。更多见 [OPERATIONS.md](OPERATIONS.md)。

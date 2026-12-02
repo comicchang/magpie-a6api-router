@@ -54,6 +54,9 @@ HARD_FAILURES = {"model_not_found", "invalid_api_key", "insufficient_quota",
 # (a live stability problem, not metadata). Resolved/historical failure codes and all
 # identity/suspicion signals stay informational.
 COST_DOMINANCE_RATIO = 1.30
+# 挂牌输入价低于此值（USD / 1M tokens）按价格异常处理：1e-6 一类挂牌会把有效成本
+# 压到接近 0，rank 会把它当成免费最优；没有独立价格证据前不进入候选。
+MIN_LISTED_INPUT_USD = 1e-5
 UNRESOLVED_HARD_FLOOR = 35.
 UNRESOLVED_FLOOR = 60.
 # Suspicion is an informational probe-priority summary only. It never changes score.
@@ -861,6 +864,8 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
         except (ValueError, TypeError) as exc:
             reasons.append(f"price_uncomparable:{exc}")
         if p is not None:
+            if p["input"] < MIN_LISTED_INPUT_USD:
+                reasons.append("implausible_price")
             try:
                 h = cache_rate(row, [], prior=cache_prior)
                 if (shrink_cache
@@ -917,6 +922,10 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
             cache_bonus = 1.0 - 0.15 * max(0.0, min(1.0, h))
             score = (eff * cache_bonus) / max(0.01, success) * ttft_factor * tps_factor
         if score != math.inf:
+            if not math.isfinite(score) or score <= 0:
+                # 1e-6 USD/M 一类挂牌会把有效成本压到 0，分数为 0 时排序会把它当成
+                # “免费最优”；没有独立价格证据的零分不是可调度候选。
+                reasons.append("nonpositive_score")
             raw_mult = recent_multipliers.get(channel_id) if recent_multipliers else None
             if raw_mult is not None and isinstance(raw_mult, (int, float)) \
                     and not isinstance(raw_mult, bool) and math.isfinite(float(raw_mult)):

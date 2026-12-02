@@ -1,6 +1,6 @@
 # A6API Router
 
-[English](README.md) · [安装](docs/INSTALL.zh-CN.md) · [配置](docs/CONFIGURATION.md) · [功能](docs/FEATURES.md) · [算法](docs/ALGORITHMS.md) · [架构](docs/ARCHITECTURE.md) · [运维](docs/OPERATIONS.md) · [Agent 一键安装](docs/AGENT-INSTALL.md)
+[English](README.md) · [安装](docs/INSTALL.zh-CN.md) · [配置](docs/CONFIGURATION.md) · [功能](docs/FEATURES.md) · [算法](docs/ALGORITHMS.md) · [架构](docs/ARCHITECTURE.md) · [运维](docs/OPERATIONS.md) · [排障](docs/TROUBLESHOOTING.md) · [Agent 一键安装](docs/AGENT-INSTALL.md)
 
 **MacPi** 的 A6API 插件：一个本地看板，回答三个问题——市场怎么样、我们的路由离最优差多少、实际调用走了哪些渠道。
 
@@ -25,8 +25,8 @@
 
 - 每个渠道都有引擎最终分 `S`（越小越好）；
 - 当前池内最优渠道 vs 全市场最优合格渠道；
-- 偏差 `g = S_pool / S_opt - 1`，替换收益 `R = 1 - S_opt / S_pool`；
-- 判定：`g ≤ 5%` 最优带，`R < 10%` 可接受，`R ≥ 10%` 可优化，证据不足保持未知；
+- 偏差比值 `S_pool / S_opt`（页面显示为 ×），差距 `g = 比值 - 1`，`gapPct = g × 100`，替换收益 `R = 1 - S_opt / S_pool`；
+- 判定：`g ≤ 5%` 最优带，`R < 10%` 可接受，`R ≥ 10%` `deviated`（页面显示“可优化”），证据不足保持未知；
 - 展开模型可看每个渠道的分数、排名、价格、缓存、成功率、首字、淘汰原因、是否在池。
 
 ### 3. 实际调用怎么样？
@@ -149,15 +149,17 @@ MacPi 宿主
 每个渠道只有一个最终分：
 
 ```text
-S = eff_cost / success × ttft_factor × tps_factor
+S = (eff_cost × cache_bonus) / success × ttft_factor × tps_factor × recent_multiplier
+cache_bonus = 1 - 0.15 × h
 ```
 
-越小越好。`eff_cost` 是标准工作负载（10 万输入、4 千输出、80% 可复用、100% 缓存折扣）下的缓存折合有效成本；`success` 是可靠性后验均值；两个延迟因子都有上限。
+越小越好。`eff_cost` 是标准工作负载（10 万输入、4 千输出、80% 可复用、100% 缓存折扣）下的缓存折合有效成本；`h` 是计分用缓存命中率，命中越高，同一挂牌价下越便宜。`success` 是可靠性后验均值；两个延迟因子都有上限。`recent_multiplier` 可选，是本机近窗实测的有界只降惩罚（`1.0..1.30`，围绕 1.0 再放大 `1.35`）。
 
 路由偏差：
 
 ```text
-g = S_pool / S_opt - 1                  # 池内最优 vs 市场最优
+deviation = S_pool / S_opt              # 比值，页面显示为 ×
+g = deviation - 1                       # gapPct = g × 100
 R = 1 - S_opt / S_pool = g / (1 + g)    # 替换收益
 ```
 

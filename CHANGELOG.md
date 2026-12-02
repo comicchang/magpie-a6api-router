@@ -5,6 +5,10 @@
 ### Added
 
 - Dashboard reorganized around three questions: market, routing deviation, real usage.
+- Decision-aligned scores: the dashboard uses the same `member_target` path as pool writes (`denylist`, channel-health deny, measured cache hits, recent slow multipliers); each channel row carries `scoreSource`.
+- Routing subscription merge across every readable token, deduped by `(model, subscription id)` and canonicalized by lowest id.
+- Usage evidence split: local `usage.jsonl` calls/cache/TTFT vs console charge rows for cost/channel; windows expose `callsLocal`, `callsConsole`, `callsSource`, `costPartial`, `coverageFrom`, `lastChannel`, `lastAt`.
+- `docs/TROUBLESHOOTING.md`; install/agent guides now cover `MAGPIE_ENV_FILE` and model scope.
 - Per-channel final score, rank, eligibility, reasons, and pool badge.
 - Per-model deviation `g = S_pool / S_opt - 1`, replacement gain `R = 1 - S_opt / S_pool`, and verdict bands.
 - Usage windows `1h / 6h / 24h / 7d` with local `usage.jsonl` cache/TTFT and charge-row channel split.
@@ -19,6 +23,8 @@
 - Unknown prices/rates stay `null` instead of becoming zero.
 - Cache/success rates are capped at 100%.
 - Route summary columns no longer overlap on narrow rows.
+- Ranking rejects zero/nonpositive scores and implausibly low listing prices instead of treating them as "free optimum".
+- Console billing history shorter than the selected window is marked partial; cost is no longer presented as full-window spend.
 
 ### Changed
 

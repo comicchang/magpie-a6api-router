@@ -33,9 +33,9 @@ Per model:
 - pool mode (`auto` / `manual`) and member count;
 - current pool best channel and score;
 - market optimal channel and score;
-- deviation `g = S_pool / S_opt - 1`;
+- deviation ratio `S_pool / S_opt` (shown as ×) and `gapPct = (ratio - 1) × 100`;
 - replacement gain `R = 1 - S_opt / S_pool`;
-- verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` optimizable, missing evidence unknown;
+- verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` `deviated` (displayed as optimizable), missing evidence unknown;
 - health: `ok`, `partial` (some members absent from the market snapshot), `empty`, `unknown`;
 - reasons: `optimal_not_in_pool`, `pool_order_gap`, `score_incomplete`, `empty_pool`, and so on.
 
@@ -52,7 +52,7 @@ Expand a model to see every channel:
 | S | final score, lower is better |
 | status | eligible / eliminated reason / missing evidence; pool members are badged |
 
-The score comes from the same engine function that drives pool decisions. The page formats it; the page does not recompute it.
+The score is the unified composite `S` from `rank_candidates`, the same function that drives pool decisions. The four-pillar `rank_channels` diagnostic is a separate plan/pin view and does not set the dashboard score. The page formats `S`; it does not recompute it.
 
 ## 3. Actual usage
 

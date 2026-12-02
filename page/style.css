@@ -103,6 +103,7 @@ main { padding: 14px 18px 30px; display: grid; gap: 14px; }
 .empty { padding: 16px 4px; color: var(--muted); }
 .band { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .market-meta, .usage-meta { color: var(--muted); font-size: 11.5px; margin-bottom: 6px; }
+.usage-coverage[data-partial="true"] { color: var(--warn); }
 
 .route-head {
   display: grid;
@@ -116,10 +117,13 @@ main { padding: 14px 18px 30px; display: grid; gap: 14px; }
 .usage-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
 #usage-table .data-table { table-layout: fixed; }
 #usage-table .data-table th:last-child,
-#usage-table .data-table td:last-child { width: 46%; }
+#usage-table .data-table td:last-child { width: 38%; }
 #usage-table .data-table td:last-child { white-space: normal; }
 #usage-table .data-table th:nth-child(1),
-#usage-table .data-table td:nth-child(1) { width: 24%; }
+#usage-table .data-table td:nth-child(1) { width: 22%; }
+#usage-table .data-table th.col-recent,
+#usage-table .data-table td.col-recent { width: 17%; white-space: nowrap; }
+#usage-table .data-table td.col-recent { font-variant-numeric: tabular-nums; }
 .usage-head select {
   font: inherit; color: var(--fg); background: var(--card);
   border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px;
@@ -150,6 +154,7 @@ main { padding: 14px 18px 30px; display: grid; gap: 14px; }
 .devbar > span { display: block; height: 100%; background: currentColor; }
 .devbar.ok { color: var(--ok); } .devbar.warn { color: var(--warn); } .devbar.bad { color: var(--bad); }
 .row-out { opacity: .55; }
+.score-tag { margin-left: 4px; padding: 0 4px; font-size: 10px; font-weight: 400; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; vertical-align: 1px; }
 .chip { display: inline-block; padding: 0 6px; margin: 1px 4px 1px 0; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; color: var(--muted); white-space: nowrap; }
 
 .protection-wrap { padding: 0 12px 12px; }

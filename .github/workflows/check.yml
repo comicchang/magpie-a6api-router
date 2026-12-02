@@ -7,11 +7,15 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -23,3 +27,24 @@ jobs:
           python3 -m pytest tests -q
       - name: JavaScript tests
         run: bun test index.test.mjs page/usage-panel-logic.test.mjs
+      - name: Docs links
+        if: matrix.python-version == '3.12'
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          link = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
+          broken = []
+          for path in sorted(pathlib.Path(".").rglob("*.md")):
+              if ".git" in path.parts or "node_modules" in path.parts:
+                  continue
+              for match in link.finditer(path.read_text(encoding="utf-8")):
+                  target = match.group(1)
+                  if target.startswith(("http://", "https://", "mailto:", "tel:", "#", "<")):
+                      continue
+                  local = target.split("#", 1)[0]
+                  if local and not (path.parent / local).exists():
+                      broken.append(f"{path}: {target}")
+          if broken:
+              print("\n".join(broken))
+              sys.exit(1)
+          PY

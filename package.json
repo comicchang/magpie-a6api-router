@@ -11,7 +11,7 @@
   "scripts": {
     "test": "bun test index.test.mjs page/usage-panel-logic.test.mjs",
     "test:py": "python3 -m pytest tests -q",
-    "check": "python3 -m compileall -q engine scripts && bun test index.test.mjs page/usage-panel-logic.test.mjs"
+    "check": "python3 -m compileall -q engine scripts && python3 -m pytest tests -q && bun test index.test.mjs page/usage-panel-logic.test.mjs"
   },
   "files": [
     "index.mjs",
@@ -22,6 +22,7 @@
     "profiles",
     "docs",
     "routing-policy.json",
+    "routing-policy.example.json",
     "README.md",
     "README.zh-CN.md",
     "SECURITY.md",

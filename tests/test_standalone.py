@@ -18,6 +18,7 @@ if str(REPO) not in sys.path:
 from scripts.libs import a6api_accounts as accounts  # noqa: E402
 from scripts.libs import a6api_scope as scope  # noqa: E402
 from scripts.libs import routing_policy  # noqa: E402
+from scripts.libs import channel_ranker as cr  # noqa: E402
 
 
 def _run(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -150,9 +151,90 @@ def test_routing_deviation_and_pool_best(monkeypatch) -> None:
     route = doc["routing"]["byModel"]["model-a"]
     assert route["mode"] == "manual"
     assert route["poolBestChannel"] == 100
-    assert route["optimalChannel"] == 200
     assert route["deviation"] is not None and route["deviation"] > 1
-    assert route["replacementGainPct"] is not None
+    assert route["verdict"] == "deviated"
+
+
+def test_routing_contract_is_exact(monkeypatch) -> None:
+    import scripts.a6api_status as status
+
+    monkeypatch.setenv("DOTAI_A6API_DISABLE_PLUGIN_AUTH", "1")
+
+    def fake(url: str, token=None, uid=None, cookie=None, timeout=15):
+        if "/api/subscriptions" in url:
+            return {"data": {"items": [{
+                "id": 1, "model_name": "model-a", "auto_pool_enabled": False,
+                "max_ratio": "0.1", "min_cache_hit_rate_bps": 3000,
+                "channels": [{"channel_id": 100, "removed_at": 0}],
+            }]}}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(status, "_get_json", fake)
+    # Scores are injected: the pool best (ch 100) costs twice the market best (ch 200).
+    market = {"byModel": {"model-a": {
+        "scores": {"100": {"s": 2.0, "e": True}, "200": {"s": 1.0, "e": True}},
+        "best": {"channel": 200, "score": 1.0},
+    }}}
+    face = status.routing_face(
+        "https://x", "sess", None, "1", None, market, {"tokens": [{"id": 7}]},
+    )
+    route = face["byModel"]["model-a"]
+    assert route["poolBestChannel"] == 100
+    assert route["optimalChannel"] == 200
+    assert route["deviation"] == 2.0
+    assert route["gapPct"] == 100.0
+    assert route["replacementGainPct"] == 50.0
+    assert route["verdict"] == "deviated"
+
+
+def test_routing_merges_subscriptions_across_tokens(tmp_path, monkeypatch) -> None:
+    import scripts.a6api_status as status
+
+    # Keep local usage out of the build: it must not perturb routing evidence.
+    monkeypatch.setenv("MAGPIE_USAGE_PATH", str(tmp_path / "usage.jsonl"))
+    monkeypatch.setenv("A6API_API_KEY", "sk-test")
+    monkeypatch.setenv("A6API_CONSOLE_SESSION", "sess")
+    monkeypatch.setenv("A6API_CONSOLE_UID", "1")
+    monkeypatch.setenv("DOTAI_A6API_DISABLE_PLUGIN_AUTH", "1")
+    monkeypatch.setattr(status, "_local_channel_rows", lambda: [])
+
+    def fake(url: str, token=None, uid=None, cookie=None, timeout=15):
+        if "/api/pricing" in url:
+            return {"data": [{"model_name": "model-a"}, {"model_name": "model-b"}]}
+        if "/api/token/" in url:
+            return {"data": {"items": [
+                {"id": 1, "name": "a", "status": 1},
+                {"id": 2, "name": "b", "status": 1},
+            ]}}
+        if "/api/user/self" in url:
+            return {"data": {"quota": 2_000_000, "used_quota": 0}}
+        if "/api/marketplace/channels/search" in url:
+            rows = []
+            for model in ("model-a", "model-b"):
+                rows.append({
+                    "model_name": model, "channel_id": 100,
+                    "input_price_micros": 10_000, "output_price_micros": 40_000,
+                    "cache_read_price_micros": 1_000, "cache_hit_rate_24h": 9000,
+                    "recent_success_rate": 9900, "p50_ttft_ms": 1000,
+                })
+            return {"data": {"items": rows}}
+        if "/api/subscriptions" in url:
+            token_id = url.rsplit("token_id=", 1)[-1]
+            model, sub_id = ("model-a", 11) if token_id == "1" else ("model-b", 12)
+            return {"data": {"items": [{
+                "id": sub_id, "model_name": model, "auto_pool_enabled": False,
+                "max_ratio": "0.1", "min_cache_hit_rate_bps": 3000,
+                "channels": [{"channel_id": 100, "removed_at": 0}],
+            }]}}
+        if "/api/log/self" in url:
+            return {"data": {"items": []}}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(status, "_get_json", fake)
+    routing = status.build("https://x", pages=1)["routing"]
+    assert set(routing["byModel"]) == {"model-a", "model-b"}
+    assert routing["tokenIds"] == [1, 2]
+    assert routing["tokenCounts"] == {"1": 1, "2": 1}
 
 
 def test_usage_face_prefers_local_cache_reads(tmp_path, monkeypatch) -> None:
@@ -169,6 +251,50 @@ def test_usage_face_prefers_local_cache_reads(tmp_path, monkeypatch) -> None:
     model = face["windows"]["6h"]["models"]["model-a"]
     assert model["cacheHitPct"] == 90.0
     assert model["ttftP50"] == 1200
+
+
+def test_implausible_listing_price_is_not_eligible() -> None:
+    row = {
+        "model_name": "demo", "channel_id": 6563, "p50_ttft_ms": 1000,
+        "sample_count": 100, "last_sample_at": 1_800_000_000, "observed_at": 1_800_000_000,
+        "pricing_currency": "USD", "pricing_unit": "per_1m_tokens", "charge_type": "per_token",
+        "input_price_micros": 1, "output_price_micros": 4,
+        "cache_read_price_micros": 0, "cache_write_price_micros": 0,
+        "cache_hit_rate_24h": 8000, "cache_hit_state": "rate",
+        "recent_success_rate": 9600, "b24": [{"s": 1000, "k": 960}],
+        "supplier_id": "demo",
+    }
+    ranked = cr.rank_candidates([row], baseline={"median_ms": 4000, "sigma_ms": 1000,
+                                                  "tps_median": 50, "tps_reliable": False})
+    assert not ranked[0].eligible
+    assert "implausible_price" in ranked[0].reasons
+
+
+def test_usage_window_cost_coverage_and_last_channel(tmp_path, monkeypatch) -> None:
+    import scripts.a6api_status as status
+
+    usage = tmp_path / "usage.jsonl"
+    usage.write_text("", encoding="utf-8")
+    monkeypatch.setenv("MAGPIE_USAGE_PATH", str(usage))
+    now = 1_800_000_000
+
+    def charge(ts: int, channel: int, quota: int) -> dict:
+        return {"type": 2, "created_at": ts, "model_name": "model-a", "channel": channel, "quota": quota}
+
+    recent = [charge(now - 600, 100, 500_000), charge(now - 120, 200, 250_000)]
+    old = charge(now - 7 * 3600, 300, 900_000)
+
+    face = status.usage_face([*recent, old], now=now)
+    window = face["windows"]["6h"]
+    assert window["costUsd"] == 1.5  # old row is outside 6h: 1.0 + 0.5, not 3.3
+    assert window["coverageFrom"] == now - 600
+    model = window["models"]["model-a"]
+    assert model["lastChannel"] == 200
+    assert model["lastAt"] == now - 120
+
+    truncated = status.usage_face(recent, now=now)
+    assert truncated["windows"]["6h"]["costPartial"] is True
+    assert face["windows"]["6h"]["costPartial"] is False
 
 
 def test_cli_help_entrypoints() -> None:

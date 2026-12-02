@@ -113,7 +113,11 @@ magpie plugin options "A6API Router" '{
 }'
 ```
 
-If `models` is omitted, the plugin reads `profiles/omp/models.yml` inside the plugin directory. For a standalone install, prefer `models` or the `A6API_MODELS` env variable.
+If `models` is omitted, the plugin reads `profiles/omp/models.yml` inside the plugin directory. Create it from the shipped example (the real file is gitignored), or set `A6API_MODELS`:
+
+```bash
+cp profiles/omp/models.yml.example profiles/omp/models.yml
+```
 
 ## 7. Start and verify
 
@@ -121,19 +125,19 @@ If `models` is omitted, the plugin reads `profiles/omp/models.yml` inside the pl
 2. Reload or re-enable the plugin (`magpie plugin on "A6API Router"` is idempotent).
 3. Open the **A6API Router** page in the sidebar, or visit <http://127.0.0.1:3481/>.
 
-Verify local endpoints:
+Export the env file first; the Python checks below need it:
 
 ```bash
+export MAGPIE_ENV_FILE="$HOME/.config/magpie/a6api.env"
 curl -s http://127.0.0.1:3481/api/status | jq
 curl -s http://127.0.0.1:3481/api/billing-protection | jq
 ```
 
 `/api/status` returns `data: null` and `stale: true` until the first snapshot exists. The scheduler's `a6api-status` stage writes it every 10 minutes; click **刷新账单（远端）** to populate it immediately. The page itself never fetches A6API.
 
-Verify the Python engine separately:
+Verify the Python engine separately (same shell, so `MAGPIE_ENV_FILE` is already exported):
 
 ```bash
-export MAGPIE_ENV_FILE="$HOME/.config/magpie/a6api.env"
 python3 scripts/a6api_accounts.py status --json
 python3 scripts/a6api_status.py --json
 ```
@@ -185,15 +189,4 @@ Runtime state and caches stay under the history state directory. Remove them onl
 
 ## Troubleshooting
 
-| Symptom | Check |
-|---|---|
-| Plugin not listed | `magpie plugin list`; confirm `package.json` exists in the directory you added. |
-| Page shows “could not start” | Port 3481 is in use. Change `port` in plugin options; the plugin also retries takeover. |
-| `python3` missing | Set `MAGPIE_PYTHON` to an absolute interpreter path. |
-| HTTP 401/403 from A6API | Console credentials are missing or expired. Refresh `A6API_CONSOLE_API_KEY`, or the session cookie + UID. |
-| “no models” / empty scope | Set `A6API_MODELS`, or create `profiles/omp/models.yml`. |
-| Status stays stale | Click refresh once. The page will not auto-fetch. |
-| Scheduler does nothing | Check `scheduleOff`, `DOTAI_A6_JOBS=0`, and `~/.cache/dotai/a6api-maintenance.disabled`. |
-| Write stages never act | Check `DOTAI_A6_ROUTE_APPLY`, pool mode, and the stage’s `last_error` in the maintenance state file. |
-
-More: [OPERATIONS.md](OPERATIONS.md).
+See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for install and runtime symptoms. More: [OPERATIONS.md](OPERATIONS.md).

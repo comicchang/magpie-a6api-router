@@ -28,9 +28,9 @@ All prices are per million tokens. A miss pays full input; a reusable hit pays t
 
 Code: `engine/channel_ranker.py::cost_line`, `effective_cost`.
 
-## 3. Dashboard composite score (algorithm v4)
+## 3. Diagnostic composite (`rank_channels`, algorithm v4)
 
-The explainable dashboard ranking uses four pillars:
+The diagnostic ranking uses four pillars. It explains why a channel is expensive or slow and powers plan/pin suggestions (`rank_pin_candidates`); it is not the dashboard score, which is the unified `S` in §4.
 
 | Pillar | Weight | Definition |
 |---|---:|---|
@@ -71,27 +71,31 @@ cache_bonus = 1 - 0.15 * h
 - `h`: cache-hit rate used for scoring.
 - `recent_multiplier`: optional local recent-performance penalty (`1.0..1.30`, then amplified by `1.35` around 1.0).
 
-Unknown evidence is marked `unknown`, not treated as good or bad. Only pathological TTFT (the latency gate below) removes a channel outright.
+Unknown evidence is marked `unknown`, not treated as good or bad. TTFT is the only latency signal, and only pathological TTFT (the latency gate below) removes a channel for latency. Listing, price, short-context, identity/bait, and hard-failure gates also remove a channel outright.
 
 ### Dashboard deviation
 
 The dashboard consumes the engine's final `S`; it never recomputes the score in JavaScript.
 
 ```
-S_pool = min(S) over current pool members with usable evidence
-S_opt  = min(S) over all eligible channels in the market
-g = S_pool / S_opt - 1
-R = 1 - S_opt / S_pool = g / (1 + g)
+deviation = S_pool / S_opt              # ratio, compared with 1 and shown as ×
+g = deviation - 1
+gapPct = (deviation - 1) * 100
+R = 1 - S_opt / S_pool = g / (1 + g)    # replacement gain
 ```
+
+`S_pool` is the min `S` over current pool members with usable evidence; `S_opt` is the min `S` over all eligible channels in the market. In the status snapshot, `deviation` is this ratio (not `g`), `gapPct = g × 100`, and `replacementGain` is `R`.
 
 | Verdict | Rule | Meaning |
 |---|---|---|
-| optimal | `g ≤ 5%` | current pool contains a near-optimal channel |
-| acceptable | `R < 10%` | replacement gain is below the engine's 10% gate |
-| optimizable | `R ≥ 10%` | a replacement clears the gate; show it, do not auto-write |
-| unknown | any score missing | evidence incomplete; never colored red |
+| `optimal` | `g ≤ 5%` | current pool contains a near-optimal channel |
+| `acceptable` | `R < 10%` | replacement gain is below the engine's 10% gate |
+| `deviated` | `R ≥ 10%` | a replacement clears the gate; show it, do not auto-write (page label: optimizable) |
+| `unknown` | any score missing | evidence incomplete; never colored red |
 
-A 10% replacement gain equals `g ≥ 11.11%`, not 10%. The page shows both so the threshold is readable.
+Verdict values are exactly `optimal`, `acceptable`, `deviated`, and `unknown`.
+
+A 10% replacement gain equals `g ≥ 11.11%`, not 10%. The page shows the ratio and the gain so the threshold is readable.
 
 Health and optimality are separate:
 
@@ -159,7 +163,7 @@ Code: `engine/latency_gate.py`; thresholds `Z_BLOCK`, `Z_RELEASE`, `MEDIAN_BLOCK
 
 ## 8. Bait and identity gates
 
-Three independent detectors:
+Four independent detectors:
 
 | Detector | Rule | Action |
 |---|---|---|
@@ -191,21 +195,21 @@ Set `DOTAI_A6_OPTIMIZE_ALL_MODELS=1` to cover every configured model.
 
 ## 10. Multi-account fail-over
 
-Accounts have an ordered priority. The active account is selected by:
+Accounts have an ordered priority. Scheduled work selects the active account by:
 
-1. explicit `A6API_ACTIVE_ACCOUNT`, if eligible;
-2. the first enabled account not in cooldown;
-3. otherwise no eligible account, reported as such.
+1. explicit `A6API_ACTIVE_ACCOUNT`, if set and not in cooldown;
+2. the sticky `active_account`, if still eligible and not in cooldown;
+3. the first enabled account in `A6API_ACCOUNTS` order not in cooldown;
+4. if every eligible account is in cooldown, the one whose cooldown ends first, reported as `all_accounts_in_cooldown`.
 
 Cooldowns:
 
-| Failure | Default cooldown |
+| Control | Value |
 |---|---:|
-| `402` / balance exhaustion | 1800s |
-| `401` / auth failure | 3600s |
-| `403` pre-deduct (balance is still positive) | 120s account-level short cooldown, no balance failure recorded |
+| `DEFAULT_COOLDOWN_S` | 1800s |
+| `--cooldown <seconds>` (`scripts/a6api_accounts.py failover`) | overrides the default for that failure |
 
-`403` is split because “not enough balance for this `max_tokens`” is not the same as “the station is out of money”.
+A failure records one of `exhausted`, `auth_failed`, or `cooldown`; all use the same default length unless the caller passes an explicit cooldown. There is no per-HTTP-status cooldown table.
 
 State is written atomically with `0600`. Secrets never enter the state file.
 

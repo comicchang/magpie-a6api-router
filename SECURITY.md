@@ -11,7 +11,7 @@ Include the affected version, the command or page, the observed behavior, and th
 - The HTTP server binds `127.0.0.1`.
 - `Host` must be loopback.
 - `Origin`, when present, must be loopback.
-- State-changing requests require the `magpie-csrf` token.
+- State-changing requests require the `x-magpie-token` header carrying the CSRF token.
 - Static files come from a fixed allowlist; path traversal is rejected.
 
 ## Secrets

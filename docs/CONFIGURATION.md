@@ -96,9 +96,9 @@ Override the path with `DOTAI_A6API_PLUGIN_AUTH_FILE`; disable merging with `DOT
 | Variable | Default | Meaning |
 |---|---|---|
 | `A6API_MODELS` | — | Comma-separated model IDs. Takes precedence over `models.yml`. |
-| `A6API_ACTIVE_MODEL_WINDOW_S` | `1800` (30m) | Local `usage.jsonl` activity window. Scopes crawling and pool optimization. |
+| `A6API_ACTIVE_MODEL_WINDOW_S` | `21600` (6h) | Local `usage.jsonl` activity window. Scopes crawling and pool optimization. |
 | `DOTAI_A6_OPTIMIZE_ALL_MODELS` | `0` | `1` ignores the active-model window and covers every configured model. |
-| `A6API_SCOPE_NO_MAGPIE` | `0` | `1` skips Magpie provider picks when resolving models. |
+| `DOTAI_A6API_SCOPE_NO_MAGPIE` | `0` | `1` skips Magpie provider picks when resolving models. |
 
 If `A6API_MODELS` is unset, the engine reads `profiles/omp/models.yml` and takes `providers.A6API.models[].id`. If that file is absent, it falls back to MacPi's provider picks.
 
@@ -107,7 +107,7 @@ If `A6API_MODELS` is unset, the engine reads `profiles/omp/models.yml` and takes
 | Variable | Default | Meaning |
 |---|---|---|
 | `A6API_BASE_URL` | `https://cf.a6api.net` | Console and API base. Falls back to `https://api.a6api.vip` on transport errors. |
-| `A6API_ROUTING_POLICY` | `./routing-policy.json` | Policy JSON: short-context exclusions, cache floors, per-model overrides. |
+| `A6API_ROUTING_POLICY` | `./routing-policy.json` | Policy JSON: short-context exclusions, cache floors, per-model overrides. Start from `routing-policy.example.json`. |
 | `A6API_ROUTER_STATUS_SNAPSHOT` | `<cache>/a6api-router/status.json` | Status snapshot path. |
 | `MAGPIE_STATE_DIR` | `~/.local/share/dotai` | Shared state root. |
 | `MAGPIE_CACHE_DIR` | `~/.cache/dotai` | Shared cache root. |
@@ -189,7 +189,6 @@ These exist for operations and tests; the defaults are deliberate.
 
 | Variable | Meaning |
 |---|---|
-| `A6API_ATTEMPT_WINDOW_S`, `A6API_ATTEMPT_MIN_ROWS`, `A6API_ATTEMPT_BOUND_MAX` | Billing-attempt bound evidence for opaque pools. |
 | `DOTAI_A6_ROUTER_STATE_DIR` | Router runtime state override. |
 | `DOTAI_A6_SCORE_CACHE_PATH` | Channel score cache override. |
 | `DOTAI_A6API_ACCOUNTS_STATE_FILE` | Account fail-over state override. |

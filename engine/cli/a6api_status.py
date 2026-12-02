@@ -82,6 +82,10 @@ _accounts_mod = _load_engine_module("a6api_accounts")
 _http_mod = _load_engine_module("a6api_http")
 _pool_preview = _load_engine_module("pool_preview")
 _ranker = _load_engine_module("channel_ranker")
+_pool_gates = _load_engine_module("a6api_pool_gates")
+_pool_ops = _load_engine_module("a6api_pool_ops")
+_measured_hits = _load_engine_module("a6api_measured_hits")
+_recent_perf = _load_engine_module("a6api_recent_perf")
 
 UA = "curl/8.7.1"
 DEFAULT_BASE = "https://cf.a6api.net"
@@ -308,11 +312,32 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
             if isinstance(r["hit24"], (int, float)) and isinstance(r["in"], (int, float)) \
                     and r["hit24"] >= 85 and r["in"] <= p25:
                 suspicious.append(r)
+    # 决策分必须与实盘同源：denylist / channel-health deny / 实测命中 / 近窗慢渠道
+    # 都进入 member_target；只拿裸 rank_candidates 会把 price-bait 当成“最优”。
+    try:
+        denylist = _pool_gates.load_denylist()
+    except Exception:  # noqa: BLE001 — 证据缺失不阻断看板
+        denylist = {}
+    try:
+        measured = _measured_hits.load_measured_hits()
+    except Exception:  # noqa: BLE001
+        measured = None
+    try:
+        recent = _recent_perf.load_recent_perf()
+    except Exception:  # noqa: BLE001
+        recent = {}
+    suspicious_by_model: dict[str, set[int]] = {}
+    for r in suspicious:
+        model = r.get("model")
+        channel = r.get("channel")
+        if isinstance(model, str) and isinstance(channel, int) and not isinstance(channel, bool):
+            suspicious_by_model.setdefault(model, set()).add(channel)
+
     scored_models: dict[str, dict] = {}
     for model, lst in by_model.items():
         ranked: dict[int, object] = {}
+        candidates: list[dict] = []
         try:
-            candidates = []
             for item in raw_by_model.get(model, []):
                 cand = dict(item)
                 cand.setdefault("pricing_currency", "USD")
@@ -329,22 +354,89 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
         except (ValueError, TypeError, KeyError):
             ranked = {}
 
+        decision: dict | None = None
+        try:
+            decision = _pool_gates.member_target(
+                model,
+                candidates,
+                denylist=denylist,
+                measured_hit=measured,
+                deny_fn=_pool_ops.channel_deny_channels,
+                recent_multipliers=_recent_perf.multipliers_for(recent, model),
+            )
+        except Exception:  # noqa: BLE001 — 决策面不可用则退回展示面
+            decision = None
+        decision_scores: dict[int, float] = {}
+        blocked: set[int] = set()
+        ineligible_reasons: dict[int, list[str]] = {}
+        if isinstance(decision, dict):
+            raw_scores = decision.get("scores")
+            if isinstance(raw_scores, dict):
+                for key, value in raw_scores.items():
+                    try:
+                        cid = int(key)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+                        decision_scores[cid] = float(value)
+            for cid in decision.get("hard_unhealthy") or []:
+                try:
+                    blocked.add(int(cid))
+                except (TypeError, ValueError):
+                    continue
+            for row in decision.get("ineligible") or []:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    cid = int(row.get("channel_id"))
+                except (TypeError, ValueError):
+                    continue
+                blocked.add(cid)
+                reasons = [str(x) for x in (row.get("reasons") or []) if x]
+                if reasons:
+                    ineligible_reasons.setdefault(cid, []).extend(reasons)
+
         raw_by_channel = {item.get("channel_id"): item for item in raw_by_model.get(model, [])}
+        bait_ids = suspicious_by_model.get(model, set())
         display: list[dict] = []
         for item in lst:
-            rank, candidate = ranked.get(item["channel"], (None, None))
-            raw = raw_by_channel.get(item["channel"], {})
+            channel = item.get("channel")
+            try:
+                cid = int(channel)
+            except (TypeError, ValueError):
+                cid = 0
+            rank, candidate = ranked.get(cid, (None, None))
+            raw = raw_by_channel.get(channel, {})
             score = None if candidate is None or not math.isfinite(candidate.score) else round(candidate.score, 6)
+            # 分数来源必须外显：决策分（member_target，含 denylist/实测/近窗惩罚）与
+            # 裸展示分（rank_candidates）混在同一列会让 price-bait 行看起来像最优。
+            score_source = "display"
+            if cid in decision_scores:
+                score = round(decision_scores[cid], 6)
+                score_source = "decision"
+            eligible = None if candidate is None else bool(candidate.eligible)
+            reasons = [] if candidate is None else list(candidate.reasons)
+            if cid in blocked:
+                eligible = False
+                extra = ineligible_reasons.get(cid) or []
+                reasons.extend(x for x in extra if x not in reasons)
+                if not extra:
+                    reasons.append("decision_ineligible")
+            if cid in bait_ids:
+                eligible = False
+                if "ultra_hit_cheap_quartile" not in reasons:
+                    reasons.append("ultra_hit_cheap_quartile")
             display.append({
                 **item,
                 "score": score,
+                "scoreSource": score_source,
                 "rank": rank,
-                "eligible": None if candidate is None else bool(candidate.eligible),
+                "eligible": eligible,
                 "effCost": None if candidate is None or candidate.eff_cost is None else round(candidate.eff_cost, 6),
                 "success": None if candidate is None or candidate.success is None else round(candidate.success, 4),
                 "ttftFactor": None if candidate is None else round(candidate.ttft_factor, 4),
                 "tpsFactor": None if candidate is None else round(candidate.tps_factor, 4),
-                "reasons": [] if candidate is None else list(candidate.reasons),
+                "reasons": reasons,
                 "unknown": [] if candidate is None else list(candidate.unknown),
                 "supplier": item.get("supplier") or raw.get("supplier_nickname") or raw.get("supplier_name") or "",
                 "supplierId": raw.get("supplier_id"),
@@ -353,18 +445,23 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
                 "listingAvailability": raw.get("listing_availability"),
                 "lastFailureCode": raw.get("last_failure_code"),
             })
-        def _price_key(r: dict) -> float:
-            return r["in"] if isinstance(r["in"], (int, float)) else math.inf
+        def _sort_key(r: dict) -> tuple:
+            return (
+                r["eligible"] is False,
+                math.inf if r["score"] is None else r["score"],
+                r["in"] if isinstance(r["in"], (int, float)) else math.inf,
+                r["channel"],
+            )
 
-        display.sort(key=lambda r: (
-            r["eligible"] is False,
-            math.inf if r["score"] is None else r["score"],
-            _price_key(r),
-            r["channel"],
-        ))
+        display.sort(key=_sort_key)
+        for idx, row in enumerate(display, 1):
+            row["rank"] = idx if row["score"] is not None else None
         eligible = [r for r in display if r["eligible"] is not False and r["score"] is not None]
         best = eligible[0] if eligible else None
-        cheapest_row = min(display, key=lambda r: (_price_key(r), r["channel"])) if display else None
+        cheapest_row = min(display, key=lambda r: (
+            r["in"] if isinstance(r["in"], (int, float)) else math.inf,
+            r["channel"],
+        )) if display else None
         cache_pool = [r for r in display if isinstance(r.get("hit24"), (int, float))]
         best_cache = max(cache_pool, key=lambda r: (r["hit24"], r.get("succ") or 0)) if cache_pool else None
         fast_pool = [r for r in display if isinstance(r.get("ttft"), (int, float)) and r["ttft"] > 0]
@@ -459,24 +556,49 @@ def routing_face(
         return {"error": "console-auth-required（A6API_CONSOLE_SESSION / A6API_CONSOLE_API_KEY 未配置）"}
     if sess and not uid:
         return {"error": "console-auth-required（A6API_CONSOLE_SESSION / A6API_CONSOLE_UID 未配置）"}
-    try:
-        tokens = (account or {}).get("tokens") if isinstance(account, dict) else None
-        token_id = None
-        if isinstance(tokens, list):
-            for item in tokens:
-                if isinstance(item, dict) and isinstance(item.get("id"), int) and not isinstance(item.get("id"), bool):
-                    token_id = int(item["id"])
-                    break
-        if token_id is None:
-            return {"error": "token_id_missing（/api/token/ 未返回 id）"}
-        subs = _subscriptions(base, sess, token, uid, token_id)
-    except Exception as exc:  # noqa: BLE001 — optional face degrades, never blocks the dashboard
-        return {"error": str(exc)[:180]}
+    tokens = (account or {}).get("tokens") if isinstance(account, dict) else None
+    token_ids: list[int] = []
+    if isinstance(tokens, list):
+        for item in tokens:
+            if not isinstance(item, dict):
+                continue
+            value = item.get("id")
+            if isinstance(value, int) and not isinstance(value, bool) and int(value) not in token_ids:
+                token_ids.append(int(value))
+    if not token_ids:
+        return {"error": "token_id_missing（/api/token/ 未返回 id）"}
+
+    # `/api/subscriptions` 按 token 隔离：只读第一个 token 会把其它 key 的池当成不存在，
+    # 池外最优就被误报成偏差。逐个可读 token 合并，同一 (model, subscription id) 只认一份，
+    # 再按模型取 `canonical_subscription`（min(id)），与 plan/守卫的读面保持同一规范。
+    token_counts: dict[str, int] = {}
+    token_errors: list[dict] = []
+    subs_by_model: dict[str, list[dict]] = {}
+    seen_subs: set[tuple] = set()
+    for tid in token_ids:
+        try:
+            token_subs = _subscriptions(base, sess, token, uid, tid)
+        except Exception as exc:  # noqa: BLE001 — 单 token 失败不拖垮其它 token 的证据
+            token_errors.append({"tokenId": tid, "error": str(exc)[:180]})
+            continue
+        token_counts[str(tid)] = len(token_subs)
+        for sub in token_subs:
+            model = sub.get("model_name")
+            if not isinstance(model, str) or not model:
+                continue
+            try:
+                dedupe_key = (model, sub.get("id"))
+                if dedupe_key in seen_subs:
+                    continue
+                seen_subs.add(dedupe_key)
+            except TypeError:  # 非标量 id 不参与去重（不可哈希）
+                pass
+            subs_by_model.setdefault(model, []).append(sub)
 
     out: dict[str, dict] = {}
-    for sub in subs:
-        model = sub.get("model_name")
-        if not isinstance(model, str) or not model:
+    for model, model_subs in subs_by_model.items():
+        sub = _pool_preview.canonical_subscription(model_subs)
+        if sub is None:
             continue
         info = by_model.get(model) or {}
         scores = info.get("scores") or {}
@@ -560,7 +682,13 @@ def routing_face(
             "healthReasons": health_reasons,
             "reasons": reasons,
         }
-    return {"tokenId": token_id, "byModel": out}
+    return {
+        "tokenId": token_ids[0],  # 兼容旧读面：首个 token
+        "tokenIds": token_ids,
+        "tokenCounts": token_counts,
+        "tokenErrors": token_errors,
+        "byModel": out,
+    }
 
 
 # ---- 实际调用面：控制台账单行按模型/渠道聚合（24h 与 7d） ----
@@ -580,19 +708,27 @@ def _other_map(row: dict) -> dict:
 
 def _usage_window(rows: list[dict], *, window_s: float, now: float) -> dict:
     models: dict[str, dict] = {}
+    latest: dict[str, tuple[float, int | None]] = {}
+    first_ts: float | None = None
+    window_start = now - window_s
     for row in rows:
         if row.get("type") != 2:
             continue
         ts = _epoch_seconds(row.get("created_at"))
-        if ts is None or ts < now - window_s:
+        if ts is None or ts < window_start:
             continue
+        if first_ts is None or ts < first_ts:
+            first_ts = ts
         other = _other_map(row)
         model = str(row.get("model_name") or "unknown")
         channel = row.get("channel")
         try:
-            channel_id = int(channel)
+            channel_id: int | None = int(channel)
         except (TypeError, ValueError):
-            channel_id = 0
+            channel_id = None
+        prev = latest.get(model)
+        if prev is None or ts > prev[0]:
+            latest[model] = (ts, channel_id)
         quota = _num(row.get("quota")) or 0.0
         prompt = _num(row.get("prompt_tokens")) or 0.0
         completion = _num(row.get("completion_tokens")) or 0.0
@@ -632,6 +768,7 @@ def _usage_window(rows: list[dict], *, window_s: float, now: float) -> dict:
             ch["cacheHitPct"] = (ch["cacheTokens"] / ch["inputTokens"] * 100) if ch["inputTokens"] > 0 else None
             ch["ttftP50"] = pct(ch.pop("ttft"), 0.5)
             ch["costUsd"] = round(ch["costUsd"], 6)
+        last = latest.get(model)
         out_models[model] = {
             "calls": bucket["calls"],
             "costUsd": round(bucket["costUsd"], 6),
@@ -640,6 +777,8 @@ def _usage_window(rows: list[dict], *, window_s: float, now: float) -> dict:
             "cacheTokens": int(bucket["cacheTokens"]),
             "cacheHitPct": round(hits, 1) if hits is not None else None,
             "ttftP50": pct(bucket.pop("ttft"), 0.5),
+            "lastChannel": last[1] if last is not None else None,
+            "lastAt": int(round(last[0])) if last is not None else None,
             "channels": sorted(bucket["channels"].values(), key=lambda c: (-c["calls"], c["channel"])),
         }
     total_cache = sum(m["cacheTokens"] for m in models.values())
@@ -648,6 +787,8 @@ def _usage_window(rows: list[dict], *, window_s: float, now: float) -> dict:
         "calls": sum(m["calls"] for m in out_models.values()),
         "costUsd": round(sum(m["costUsd"] for m in out_models.values()), 6),
         "cacheHitPct": round(total_cache / total_input * 100, 1) if total_input > 0 else None,
+        "coverageFrom": int(round(first_ts)) if first_ts is not None else None,
+        "coverageSeconds": int(round(now - first_ts)) if first_ts is not None else None,
         "models": out_models,
     }
 
@@ -671,7 +812,9 @@ def _local_usage_windows(now: float) -> dict[str, dict]:
             fh.seek(max(0, size - 8 * 1024 * 1024))
             text = fh.read().decode("utf-8", "ignore")
     except OSError:
-        return windows
+        # 文件缺失/不可读 ≠ 调用面没有本地读数：仍返回同一形状（cacheHitPct 等键齐全），
+        # 否则 usage_face 读 `lw["cacheHitPct"]` 会直接崩掉整个用量面。
+        text = ""
     lines = text.splitlines()
     if lines and not text.endswith("\n"):
         lines = lines[:-1]  # 最后一行可能正在写；不解析半行
@@ -724,17 +867,28 @@ def usage_face(log_rows: list[dict] | None, *, error: str | None = None, now: fl
     if error:
         return {"error": error}
     rows = [row for row in (log_rows or []) if isinstance(row, dict)]
+    window_seconds = {"1h": 3600, "6h": 6 * 3600, "24h": 86400, "7d": 7 * 86400}
     charge = {
-        "1h": _usage_window(rows, window_s=3600, now=now_ts),
-        "6h": _usage_window(rows, window_s=6 * 3600, now=now_ts),
-        "24h": _usage_window(rows, window_s=86400, now=now_ts),
-        "7d": _usage_window(rows, window_s=7 * 86400, now=now_ts),
+        key: _usage_window(rows, window_s=seconds, now=now_ts)
+        for key, seconds in window_seconds.items()
     }
+    # 已取到账单历史里最旧的一条扣费行：比窗口起点还新 = 抓取被分页截断，
+    # 该窗口的 costUsd 只是下限（不是「窗口内最早一行」，那恒晚于起点）。
+    oldest_charge: float | None = None
+    for row in rows:
+        if row.get("type") != 2:
+            continue
+        ts = _epoch_seconds(row.get("created_at"))
+        if ts is not None and (oldest_charge is None or ts < oldest_charge):
+            oldest_charge = ts
     local = _local_usage_windows(now_ts)
-    for key, lw in local.items():
+    for key, seconds in window_seconds.items():
+        lw = local.get(key) or {
+            "calls": 0, "inputTokens": 0, "cacheTokens": 0, "cacheHitPct": None, "models": {},
+        }
         cw = charge.get(key) or {}
         models = {}
-        for model, lv in lw["models"].items():
+        for model, lv in (lw.get("models") or {}).items():
             cv = (cw.get("models") or {}).get(model) or {}
             models[model] = {
                 "calls": lv["calls"],
@@ -743,14 +897,32 @@ def usage_face(log_rows: list[dict] | None, *, error: str | None = None, now: fl
                 "cacheTokens": int(lv["cacheTokens"]),
                 "cacheHitPct": lv["cacheHitPct"],
                 "ttftP50": lv["ttftP50"],
+                "lastChannel": cv.get("lastChannel"),
+                "lastAt": cv.get("lastAt"),
                 "channels": cv.get("channels") or [],
             }
         for model, cv in (cw.get("models") or {}).items():
             if model not in models:
                 models[model] = cv
+        calls_local = int(lw.get("calls") or 0)
+        calls_console = int(cw.get("calls") or 0)
+        if calls_local > 0 and calls_console == 0:
+            # 本地确有调用、窗口内却没有任何扣费行 → 费用未知（账单滞后/未结算）。
+            cost_partial = True
+        elif oldest_charge is not None:
+            cost_partial = oldest_charge > now_ts - seconds
+        else:
+            cost_partial = False
+        # costUsd 只来自控制台扣费行（唯一实付口径）；本地 usage 不产生费用。
         charge[key] = {
-            "calls": max(lw["calls"], cw.get("calls") or 0),
+            "calls": calls_local if calls_local > 0 else calls_console,
+            "callsLocal": calls_local,
+            "callsConsole": calls_console,
+            "callsSource": "local" if calls_local > 0 else "console",
             "costUsd": cw.get("costUsd"),
+            "costPartial": cost_partial,
+            "coverageFrom": cw.get("coverageFrom"),
+            "coverageSeconds": cw.get("coverageSeconds"),
             "inputTokens": int(lw["inputTokens"]),
             "cacheTokens": int(lw["cacheTokens"]),
             "cacheHitPct": lw["cacheHitPct"],

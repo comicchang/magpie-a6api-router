@@ -22,7 +22,10 @@ Steps:
    - Multiple accounts: A6API_ACCOUNTS plus A6API_ACCOUNT_<ID>_MODEL_TOKEN / _CONSOLE_API_KEY / _CONSOLE_UID.
 5. Set plugin options with the env file path:
    magpie plugin options "A6API Router" '{"port":3481,"envFile":"<absolute path>"}'
-6. Verify without writing to A6API:
+   If no model scope is configured, copy the shipped example or set A6API_MODELS:
+   cp profiles/omp/models.yml.example profiles/omp/models.yml
+6. Verify without writing to A6API (the env export is required for the Python CLI):
+   export MAGPIE_ENV_FILE="$HOME/.config/magpie/a6api.env"
    - curl -s http://127.0.0.1:3481/api/status
    - curl -s http://127.0.0.1:3481/api/billing-protection
    - python3 scripts/a6api_accounts.py status --json
@@ -58,7 +61,10 @@ Safety:
    - 多账号：A6API_ACCOUNTS，以及 A6API_ACCOUNT_<ID>_MODEL_TOKEN / _CONSOLE_API_KEY / _CONSOLE_UID。
 5. 设置插件选项，传入环境文件绝对路径：
    magpie plugin options "A6API Router" '{"port":3481,"envFile":"<绝对路径>"}'
-6. 只读验证：
+   如果没有配置模型范围，复制仓库自带示例，或设置 A6API_MODELS：
+   cp profiles/omp/models.yml.example profiles/omp/models.yml
+6. 只读验证（Python CLI 需要先导出环境文件）：
+   export MAGPIE_ENV_FILE="$HOME/.config/magpie/a6api.env"
    - curl -s http://127.0.0.1:3481/api/status
    - curl -s http://127.0.0.1:3481/api/billing-protection
    - python3 scripts/a6api_accounts.py status --json

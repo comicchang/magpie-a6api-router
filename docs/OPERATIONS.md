@@ -101,16 +101,7 @@ Delete the file to re-enable.
 
 ## 6. Troubleshooting
 
-| Symptom | Check |
-|---|---|
-| Page says no snapshot | `curl 127.0.0.1:3481/api/status`; run `a6api_status.py --json --write-snapshot --write-status-snapshot` |
-| Snapshot stays stale | `a6api_maintenance.py --stage a6api-status --force --json`; check `state.json` `last_error` |
-| Routing table says token id missing | `/api/token/` did not return an `id`; refresh the console token |
-| Pool scores unknown | member channels absent from both live market and local `a6api.channels.json`; run `refresh-channels` |
-| Balance card wrong | account card isolation: default account is `a6api`, others are `a6api#<id>`; check `usage-snapshots.json` |
-| Usage cache below expectation | local `usage.jsonl` is the cache source; charge rows only provide channel attribution |
-| Port 3481 busy | change plugin `port`; the plugin retries takeover |
-| Python missing | set `MAGPIE_PYTHON` to an absolute path |
+See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for the consolidated install and runtime table.
 
 ## 7. Verification
 

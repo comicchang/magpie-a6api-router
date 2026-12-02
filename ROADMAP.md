@@ -16,7 +16,7 @@
 - [ ] Price/effective-cost distribution per model (inline chart).
 - [ ] Model/channel/agent/route filters and saved views.
 - [ ] Market-declared vs locally measured cache deviation.
-- [ ] Replacement suggestions with the 10% gain threshold.
+- [x] Replacement suggestions with the 10% gain threshold.
 
 ## P2 — history and counterfactuals
 

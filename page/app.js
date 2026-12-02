@@ -243,7 +243,7 @@ function channelRows(channels, poolSet = new Set()) {
       <td class="num">${fmtPct(c.hit24)}</td>
       <td class="num">${fmtPct(c.succ)}</td>
       <td class="num">${fmtMs(c.ttft)}</td>
-      <td class="num"><b>${fmtScore(c.score)}</b></td>
+      <td class="num"${c.scoreSource === "display" ? ' title="展示分（非决策依据）"' : c.scoreSource === "decision" ? ' title="决策分"' : ""}><b>${fmtScore(c.score)}</b>${c.scoreSource === "display" ? '<span class="score-tag">展示</span>' : ""}</td>
       <td>${pool} ${status}</td>
     </tr>`;
   }).join("");
@@ -301,6 +301,94 @@ function renderRouting(d) {
   el.innerHTML = `<div class="route-head"><span>模型</span><span>健康/池</span><span>池内最优</span><span>全市场最优</span><span>偏差</span><span>替换收益</span><span>判定</span><span>原因</span></div>${rows}`;
 }
 
+const SOURCE_LABEL = {
+  local: "本地", local_only: "本地",
+  console: "账单", billing: "账单", remote: "账单",
+  mixed: "本地+账单", both: "本地+账单", hybrid: "本地+账单",
+};
+
+function epochSeconds(value) {
+  const v = num(value);
+  if (v == null || v <= 0) return null;
+  return v > 1e12 ? v / 1000 : v;
+}
+
+function fmtDuration(seconds) {
+  const s = num(seconds);
+  if (s == null || s <= 0) return null;
+  if (s < 90) return `${Math.round(s)}秒`;
+  if (s < 3600) return `${Math.round(s / 60)}分钟`;
+  if (s < 172800) {
+    const h = s / 3600;
+    const r = Math.round(h);
+    return h >= 4 || Math.abs(h - r) < 0.1 ? `${r}小时` : `${h.toFixed(1)}小时`;
+  }
+  const d = s / 86400;
+  const r = Math.round(d);
+  return d >= 10 || Math.abs(d - r) < 0.1 ? `${r}天` : `${d.toFixed(1)}天`;
+}
+
+function fmtClock(value) {
+  const sec = epochSeconds(value);
+  if (sec == null) return null;
+  const d = new Date(sec * 1000);
+  if (!Number.isFinite(d.getTime())) return null;
+  const pad = (n) => String(n).padStart(2, "0");
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return d.toDateString() === new Date().toDateString()
+    ? hm
+    : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+}
+
+function usageSource(u) {
+  const raw = String(u.callsSource ?? "").trim();
+  if (raw) {
+    const mapped = SOURCE_LABEL[raw.toLowerCase().replace(/[\s-]+/g, "_")];
+    if (mapped) return mapped;
+    if (raw === "本地" || raw === "账单" || raw === "本地+账单") return raw;
+  }
+  const localCalls = num(u.callsLocal);
+  const consoleCalls = num(u.callsConsole);
+  if (localCalls != null && consoleCalls != null) {
+    if (localCalls > 0 && consoleCalls > 0) return "本地+账单";
+    if (consoleCalls > 0) return "账单";
+    if (localCalls > 0) return "本地";
+  }
+  return null;
+}
+
+function usageCoverage(u, windowSeconds) {
+  const partial = u.costPartial === true || u.costPartial === "true" || u.costPartial === 1;
+  const from = epochSeconds(u.coverageFrom);
+  const known = num(u.coverageSeconds);
+  const fallback = !partial && u.costPartial === false ? num(windowSeconds) : null;
+  const derived = from == null ? null : Math.max(0, Date.now() / 1000 - from);
+  const seconds = derived ?? known ?? fallback;
+  return { partial, from, text: fmtDuration(seconds) || (partial ? "部分" : "—") };
+}
+
+function usageMetaHtml(u, windowSeconds) {
+  const cov = usageCoverage(u, windowSeconds);
+  const source = usageSource(u);
+  const title = (text) => (text ? ` title="${esc(text)}"` : "");
+  const fromTitle = cov.from == null ? "" : new Date(cov.from * 1000).toLocaleString();
+  const split = [
+    num(u.callsLocal) == null ? null : `本地 ${num(u.callsLocal)}`,
+    num(u.callsConsole) == null ? null : `账单 ${num(u.callsConsole)}`,
+  ].filter(Boolean).join(" / ");
+  return `<span class="usage-meta">${esc(u.calls ?? 0)} 次 · ${fmtUsd(u.costUsd)} · 缓存 ${fmtPct(u.cacheHitPct)}</span>
+    <span class="usage-meta usage-coverage"${cov.partial ? ' data-partial="true"' : ""}${title(fromTitle)}>账单覆盖 ${esc(cov.text)} · <span${title(split)}>来源 ${esc(source ?? "—")}</span></span>`;
+}
+
+function lastChannelCell(item) {
+  const channel = item.lastChannel;
+  if (channel == null || channel === "") return `<td class="col-recent muted">—</td>`;
+  const at = epochSeconds(item.lastAt);
+  const clock = fmtClock(item.lastAt);
+  const title = at == null ? "" : ` title="${esc(new Date(at * 1000).toLocaleString())}"`;
+  return `<td class="col-recent"${title}>#${esc(channel)} · ${clock == null ? "—" : esc(clock)}</td>`;
+}
+
 function usageChannels(channels) {
   if (!Array.isArray(channels) || !channels.length) return `<span class="muted">—</span>`;
   return channels.map((c) => {
@@ -319,15 +407,16 @@ function usageTable(u) {
     <td class="num">${fmtUsd(item.costUsd)}</td>
     <td class="num">${fmtPct(item.cacheHitPct)}</td>
     <td class="num">${fmtMs(item.ttftP50)}</td>
+    ${lastChannelCell(item)}
     <td>${usageChannels(item.channels)}</td>
   </tr>`).join("");
   return `<table class="data-table compact">
-    <thead><tr><th>模型</th><th class="num">调用</th><th class="num">实付</th><th class="num">实测缓存</th><th class="num">P50 首字</th><th>渠道分流（按扣费行）</th></tr></thead>
+    <thead><tr><th>模型</th><th class="num">调用</th><th class="num">实付</th><th class="num">实测缓存</th><th class="num">P50 首字</th><th class="col-recent">最近渠道</th><th>渠道分流（按扣费行）</th></tr></thead>
     <tbody>${rows}</tbody>
   </table>`;
 }
 
-function renderUsage(d) {
+function renderUsage(d, preferredKey) {
   const el = document.getElementById("usage");
   if (!el) return;
   const usage = d.usage || {};
@@ -336,21 +425,19 @@ function renderUsage(d) {
     return;
   }
   const windows = usage.windows || {};
-  const key = windows["6h"] ? "6h" : (Object.keys(windows)[0] || "6h");
+  const key = windows[preferredKey] ? preferredKey : (windows["6h"] ? "6h" : (Object.keys(windows)[0] || "6h"));
   const selected = windows[key] || {};
+  const windowSeconds = { "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800 }[key];
   const options = ["1h", "6h", "24h", "7d"].filter((w) => windows[w])
     .map((w) => `<option value="${w}"${w === key ? " selected" : ""}>${w}</option>`).join("");
   el.innerHTML = `<div class="usage-head">
       <label class="sub">时间窗 <select id="usage-window">${options}</select></label>
-      <span class="usage-meta">${esc(selected.calls ?? 0)} 次 · ${fmtUsd(selected.costUsd)} · 缓存 ${fmtPct(selected.cacheHitPct)}</span>
+      ${usageMetaHtml(selected, windowSeconds)}
     </div>
     <div id="usage-table">${usageTable(selected)}</div>`;
   const sel = document.getElementById("usage-window");
   if (sel && typeof sel.addEventListener === "function") {
-    sel.addEventListener("change", () => {
-      const table = document.getElementById("usage-table");
-      if (table) table.innerHTML = usageTable(windows[sel.value] || {});
-    });
+    sel.addEventListener("change", () => renderUsage(d, sel.value));
   }
 }
 
