@@ -10,7 +10,7 @@
 - Usage evidence split: local `usage.jsonl` calls/cache/TTFT vs console charge rows for cost/channel; windows expose `callsLocal`, `callsConsole`, `callsSource`, `costPartial`, `coverageFrom`, `lastChannel`, `lastAt`.
 - `docs/TROUBLESHOOTING.md`; install/agent guides now cover `MAGPIE_ENV_FILE` and model scope.
 - Per-channel final score, rank, eligibility, reasons, and pool badge.
-- Per-model deviation `g = S_pool / S_opt - 1`, replacement gain `R = 1 - S_opt / S_pool`, and verdict bands.
+- Per-model deviation ratio `S_pool / S_opt` (shown ×), `gapPct`, replacement gain `R = 1 - S_opt / S_pool`, and verdict bands.
 - Usage windows `1h / 6h / 24h / 7d` with local `usage.jsonl` cache/TTFT and charge-row channel split.
 - Active account wallet balance card.
 - Automatic `a6api-status` stage every 10 minutes; writes `status.json` and account cards.
