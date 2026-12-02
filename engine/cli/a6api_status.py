@@ -334,6 +334,7 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
         recent = _recent_perf.load_recent_perf()
     except Exception:  # noqa: BLE001
         recent = {}
+    verdicts = _verdicts_snapshot()
     suspicious_by_model: dict[str, set[int]] = {}
     for r in suspicious:
         model = r.get("model")
@@ -362,6 +363,17 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
         except (ValueError, TypeError, KeyError):
             ranked = {}
 
+        overcharge_ids: set[int] = set()
+        try:
+            overcharge_ids = _ranker.overcharge_channels(verdicts, model)
+        except (TypeError, ValueError):
+            overcharge_ids = set()
+        slow_ids: set[int] = set()
+        try:
+            slow_ids = set(_recent_perf.slow_channels_for(recent, model))
+        except (TypeError, ValueError):
+            slow_ids = set()
+        soft_deny = overcharge_ids | slow_ids
         decision: dict | None = None
         try:
             decision = _pool_gates.member_target(
@@ -371,6 +383,7 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
                 measured_hit=measured,
                 deny_fn=_pool_ops.channel_deny_channels,
                 recent_multipliers=_recent_perf.multipliers_for(recent, model),
+                soft_deny=soft_deny,
             )
         except Exception:  # noqa: BLE001 — 决策面不可用则退回展示面
             decision = None
@@ -434,6 +447,14 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
                 eligible = False
                 if "ultra_hit_cheap_quartile" not in reasons:
                     reasons.append("ultra_hit_cheap_quartile")
+            if cid in overcharge_ids:
+                eligible = False
+                if "overcharge_soft_deny" not in reasons:
+                    reasons.append("overcharge_soft_deny")
+            if cid in slow_ids:
+                eligible = False
+                if "slow_soft_deny" not in reasons:
+                    reasons.append("slow_soft_deny")
             display.append({
                 **item,
                 "score": score,
@@ -550,6 +571,22 @@ def _row_eligible(scores: dict, channel: int) -> bool | None:
         return None
     value = entry.get("e")
     return bool(value) if isinstance(value, bool) else None
+
+
+def _verdicts_snapshot() -> dict:
+    """billing-guard verdicts.json（30 分钟新鲜度）→ 超收软排除证据。
+
+    与 `a6api_route_pin.member_targets` 同源；状态看板不另造第二套名单。
+    """
+    try:
+        from scripts.libs import billing_events as _be
+        path = Path(_be.state_dir()) / "verdicts.json"
+        if time.time() - path.stat().st_mtime > 1800:
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (ImportError, ValueError, OSError):
+        return {}
 
 
 def routing_face(

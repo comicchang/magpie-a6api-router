@@ -270,6 +270,27 @@ def test_implausible_listing_price_is_not_eligible() -> None:
     assert "implausible_price" in ranked[0].reasons
 
 
+def test_market_overcharge_is_soft_denied(monkeypatch) -> None:
+    import scripts.a6api_status as status
+
+    row = {
+        "model_name": "model-a", "channel_id": 1, "supplier_nickname": "x",
+        "input_price_micros": 1000, "output_price_micros": 4000,
+        "cache_read_price_micros": 100, "cache_hit_rate_24h": 8000,
+        "recent_success_rate": 9900, "p50_ttft_ms": 1000, "sample_count": 100,
+    }
+    monkeypatch.setattr(status, "_market_items", lambda *a, **k: ([row], None))
+    monkeypatch.setattr(status, "_local_channel_rows", lambda: [])
+    monkeypatch.setattr(status, "_verdicts_snapshot", lambda: {"channels": {"model-a:1": {
+        "evidence": {"price_ratio": 4, "cmp_reqs": 2, "cmp_eff_micros": 100,
+                     "listed_input_micros": 10, "cmp_drift_frames": [1]},
+    }}})
+    doc = status.market_face("https://x", "s", "t", "u", 1)
+    channel = doc["byModel"]["model-a"]["channels"][0]
+    assert channel["eligible"] is False
+    assert "overcharge_soft_deny" in channel["reasons"]
+
+
 def test_market_zero_samples_are_unknown(monkeypatch) -> None:
     import scripts.a6api_status as status
 
