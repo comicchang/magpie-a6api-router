@@ -96,7 +96,7 @@ Scheduled stages:
 - `route-bait` — bait and price-bait quarantine;
 - `billing-guard` — passive billing evidence and layered actions.
 
-`DOTAI_A6_ROUTE_APPLY=0` turns every write stage into a read-only run.
+`DOTAI_A6_ROUTE_APPLY=0` turns route membership/quarantine write stages into read-only runs; billing-guard has its own executor gate.
 
 ## 6. Multi-account and billing
 

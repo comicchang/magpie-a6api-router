@@ -13,7 +13,7 @@ One page for install and runtime symptoms. Commands run from the repository root
 | “no models” / empty scope | Set `A6API_MODELS`, or run `cp profiles/omp/models.yml.example profiles/omp/models.yml`. |
 | Status stays stale | Click refresh once. The page will not auto-fetch. |
 | Scheduler does nothing | Check `scheduleOff`, `DOTAI_A6_JOBS=0`, and `~/.cache/dotai/a6api-maintenance.disabled`. |
-| Write stages never act | Check `DOTAI_A6_ROUTE_APPLY`, pool mode, and the stage’s `last_error` in the maintenance state file. |
+| Route write stages never act | Check `DOTAI_A6_ROUTE_APPLY`, pool mode, and the route stage’s `last_error` in the maintenance state file. Billing actions use a separate executor gate. |
 
 ## Operations
 

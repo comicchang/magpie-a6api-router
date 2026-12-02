@@ -148,10 +148,10 @@ The first command must show your accounts with masked keys. The second performs 
 
 The scheduler is hosted by the plugin process and **starts with the plugin by default** (`scheduleOff` false). It wakes every 60 seconds and runs `a6api_maintenance.py`; each stage inside has its own due time.
 
-Write-side stages are **enabled by default**. To keep everything read-only during the first days, set `scheduleOff:true` until you are ready, and/or disable writes in the env file:
+Write-side stages are **enabled by default**. To keep route membership/quarantine writes off during the first days, set `scheduleOff:true` until you are ready, and/or set the route write switch. This switch does **not** stop billing-guard actions; disable those separately with `~/.cache/dotai/billing-guard.disabled`.
 
 ```bash
-# in the env file
+# in the env file: route membership/quarantine writes off
 DOTAI_A6_ROUTE_APPLY=0
 ```
 

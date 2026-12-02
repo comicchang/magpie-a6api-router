@@ -174,7 +174,7 @@ R = 1 - S_opt / S_pool = g / (1 + g)    # 替换收益
 - HTTP 服务只监听 `127.0.0.1`，校验 `Host`、`Origin`，写操作需要 CSRF token。
 - 密钥只存在环境文件或 MacPi 账号存储中，不写入市场缓存、评分缓存或日志。
 - 状态与缓存文件原子写，权限 `0600`。
-- `DOTAI_A6_ROUTE_APPLY=0` 全部只读；`scheduleOff` 停调度器。
+- `DOTAI_A6_ROUTE_APPLY=0` 只关闭成员/渠道封禁写入；账单防护另有执行器闸（`--apply --enable-executors` + `~/.cache/dotai/billing-guard.executors-on`）。`scheduleOff` 停调度器；`~/.cache/dotai/billing-guard.disabled` 停账单动作。
 - kill switch：`~/.cache/dotai/a6api-maintenance.disabled`、`~/.cache/dotai/billing-guard.disabled`。
 
 详见 [SECURITY.md](SECURITY.md)。

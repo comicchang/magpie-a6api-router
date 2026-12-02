@@ -26,7 +26,7 @@ State and cache files are written via temp file, `fsync`, `chmod 0600`, and `os.
 
 ## Write controls
 
-- `DOTAI_A6_ROUTE_APPLY=0` keeps every write stage read-only.
+- `DOTAI_A6_ROUTE_APPLY=0` keeps route membership/quarantine writes read-only; billing-guard requires `--apply --enable-executors` and the `billing-guard.executors-on` gate.
 - `scheduleOff: true` or `DOTAI_A6_JOBS=0` stops the scheduler.
 - Kill switches: `~/.cache/dotai/a6api-maintenance.disabled`, `~/.cache/dotai/billing-guard.disabled`.
 

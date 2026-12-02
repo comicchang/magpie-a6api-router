@@ -63,7 +63,7 @@ The host runs one job, `a6api-maintenance`, every 60 seconds. The orchestrator r
 | `route-bait` | 1800s | **writes blocks** | bait / price-bait quarantine |
 | `a6api-channels` | 7200s | writes local market snapshot | incremental market refresh |
 
-Write stages honor `DOTAI_A6_ROUTE_APPLY=0`.
+Route membership and quarantine stages honor `DOTAI_A6_ROUTE_APPLY=0`; billing-guard uses `--apply --enable-executors` plus `billing-guard.executors-on`.
 
 ## 4. State and permissions
 
@@ -82,7 +82,7 @@ Write stages honor `DOTAI_A6_ROUTE_APPLY=0`.
 ## 5. Kill switches and controls
 
 ```bash
-# network-wide write stop
+# route membership/quarantine write stop
 DOTAI_A6_ROUTE_APPLY=0
 
 # stop the scheduler

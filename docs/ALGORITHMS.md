@@ -255,7 +255,7 @@ Code: `engine/billing_guard.py`, `billing_events.py`, `billing_autopilot.py`, `b
 - `expected_config_version` guards platform writes.
 - A write with unknown outcome is read back next round before another write.
 - `429`/`503` honor `Retry-After`.
-- `DOTAI_A6_ROUTE_APPLY=0` turns every write stage into a read-only run.
+- `DOTAI_A6_ROUTE_APPLY=0` turns route membership/quarantine write stages into read-only runs. Billing-guard actions have a separate executor gate.
 
 ## 13. Verification status
 

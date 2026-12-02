@@ -148,10 +148,10 @@ python3 scripts/a6api_status.py --json
 
 调度器寄生在插件进程里。它每 60 秒醒来一次，运行 `a6api_maintenance.py`；内部各阶段按自己的到期间隔执行。
 
-默认开启写侧阶段。前几天的保守做法：
+写侧阶段默认开启。前几天要保守，可以设 `scheduleOff:true`，并/或关闭成员/渠道封禁写入（`DOTAI_A6_ROUTE_APPLY=0`）。这个开关**不会**停止账单防护动作；停账单防护用 `~/.cache/dotai/billing-guard.disabled`。
 
 ```bash
-# 写进环境文件
+# 写进环境文件：成员/渠道封禁写入关闭
 DOTAI_A6_ROUTE_APPLY=0
 ```
 

@@ -176,7 +176,7 @@ Full formulas and thresholds: [docs/ALGORITHMS.md](docs/ALGORITHMS.md).
 - HTTP server binds `127.0.0.1`, checks `Host` and `Origin`, requires CSRF on writes.
 - Secrets stay in the env file or MacPi's account store; never in market caches, score caches, or logs.
 - State and cache files are atomic and `0600`.
-- `DOTAI_A6_ROUTE_APPLY=0` keeps every write stage read-only; `scheduleOff` stops the scheduler.
+- `DOTAI_A6_ROUTE_APPLY=0` keeps route-members/quarantine writes read-only; billing-guard has its own executor gate (`--apply --enable-executors` plus `~/.cache/dotai/billing-guard.executors-on`). `scheduleOff` stops the scheduler; `~/.cache/dotai/billing-guard.disabled` stops billing actions.
 - Kill switches: `~/.cache/dotai/a6api-maintenance.disabled`, `~/.cache/dotai/billing-guard.disabled`.
 
 See [SECURITY.md](SECURITY.md).
