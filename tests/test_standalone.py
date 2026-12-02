@@ -183,6 +183,17 @@ def test_cli_help_entrypoints() -> None:
         assert "usage:" in result.stdout.lower()
 
 
+def test_tracked_binary_allowlist() -> None:
+    allowed_roots = {".png": ("docs/assets/",)}
+    for path in REPO.rglob("*"):
+        if not path.is_file() or ".git" in path.parts or ".pytest_cache" in path.parts:
+            continue
+        if path.suffix not in allowed_roots:
+            continue
+        rel = path.relative_to(REPO).as_posix()
+        assert any(rel.startswith(root) for root in allowed_roots[path.suffix]), f"unexpected binary: {rel}"
+
+
 def test_no_personal_identifiers_or_real_keys_in_tracked_sources() -> None:
     # The public repository owner appears in clone URLs; private identifiers do not.
     forbidden = ("oo" + "xx", "433" + "52", "china" + "zp", "/Users" + "/", "192.168" + ".")
