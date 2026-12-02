@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A6API 路由</title>
+<link rel="stylesheet" href="style.css">
+<script src="_magpie/bridge.js"></script>
+</head>
+<body>
+<header>
+  <div class="title">
+    <h1>A6API 路由</h1>
+    <span class="sub">市场 · 路由优化 · 实际调用</span>
+  </div>
+  <div class="actions">
+    <button id="refresh" type="button">刷新本地</button>
+    <button id="refresh-billing" type="button" title="立即跑一次 a6api_status.py --write-snapshot">刷新账单（远端）</button>
+    <span id="billing-refresh-status" class="sub"></span>
+  </div>
+  <div id="status-freshness" class="freshness" data-level=""></div>
+</header>
+
+<main>
+  <section id="cards" class="cards" aria-label="概览"></section>
+
+  <section class="panel" aria-labelledby="market-title">
+    <div class="panel-head">
+      <h2 id="market-title">市场</h2>
+      <span class="sub">在售渠道、价格带、缓存与速度证据</span>
+    </div>
+    <div id="market" class="panel-body"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="routing-title">
+    <div class="panel-head">
+      <h2 id="routing-title">路由优化</h2>
+      <span class="sub">池内最优 vs 全市场最优；偏差 = 池内最优分 / 市场最优分</span>
+    </div>
+    <div id="routing-legend" class="legend"></div>
+    <div id="routing" class="panel-body"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="usage-title">
+    <div class="panel-head">
+      <h2 id="usage-title">实际调用</h2>
+      <span class="sub">控制台账单行：调用、实付、实测缓存命中、TTFT、渠道分流</span>
+    </div>
+    <div id="usage" class="panel-body"></div>
+    <div id="protection" class="protection-wrap"></div>
+  </section>
+
+  <p id="note" class="note"></p>
+</main>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1204 @@
+"""A6API 多账号凭据注册表与 fail-safe 状态机（纯标准库，零循环依赖）。
+
+共享契约（与 `relay-plugin/a6api_accounts.mjs` 保持 100% 同步）：
+- 环境变量：
+  - `A6API_ACCOUNTS`：逗号分隔有序账号 id（缺省退化为单账号 `default`）；
+  - `A6API_ACTIVE_ACCOUNT`：显式激活账号覆盖；
+  - `A6API_ACCOUNT_<ID>_*`：逐账号成对凭据（`MODEL_TOKEN` / `API_KEY`、
+    `CONSOLE_API_KEY` / `CONSOLE_TOKEN`、`CONSOLE_SESSION`、`CONSOLE_UID`、
+    `TOKEN_NAME`、`LABEL`、`DISABLED`）。
+- 严格防串号：非主账号（`idx > 0`）绝不回退旧版 `A6API_*` 环境变量；
+  首账号仅当 `id == "default"` 或未配置任何前缀凭据时才允许回退旧版 `A6API_*`。
+- 运行态文件：`a6api-accounts-state.json`（原子写 `mkstemp` + `fsync` + `os.replace` + `0o600`）。
+- 零明文泄漏：`A6ApiAccount` 秘密字段不进入 `repr` / `masked_summary()`。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+SCHEMA_VERSION = 1
+DEFAULT_ACCOUNT_ID = "default"
+DEFAULT_TOKEN_NAME = "auto"
+DEFAULT_COOLDOWN_S = 1800
+STATE_FILENAME = "a6api-accounts-state.json"
+PLUGIN_AUTH_FILENAME = "plugin-auth.json"
+PLACEHOLDER_MODEL_TOKENS = frozenset(("dotai-managed-a6api",))
+COOLDOWN_STATUSES = frozenset(("exhausted", "auth_failed", "cooldown"))
+
+_PREFIX_SANITIZE_RE = re.compile(r"[^A-Za-z0-9]+")
+_SLOT_SANITIZE_RE = re.compile(r"[^a-z0-9_-]+")
+_UID_PREFIX_RE = re.compile(r"^(\d+):(.+)$")
+_ASSIGNMENT_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+_STATE_LOCK = threading.Lock()
+_AUTO_ENV_FILE = object()
+
+
+def default_token_name(env: Mapping[str, str] | None = None) -> str:
+    """默认目标令牌名：优先读取 `A6API_DEFAULT_TOKEN_NAME`，未设置时兼容回落 `"dotai"`。"""
+    source = os.environ if env is None else env
+    return _clean_env_value(source.get("A6API_DEFAULT_TOKEN_NAME")) or DEFAULT_TOKEN_NAME
+
+
+def normalize_account_id(raw: str | None) -> str:
+    """规范化账号 id：去首尾空白并转小写。"""
+    return (raw or "").strip().lower()
+
+
+def account_env_prefix(account_id: str) -> str:
+    """账号 id → 环境变量前缀 `A6API_ACCOUNT_<NORM>_`。"""
+    aid = normalize_account_id(account_id)
+    norm = _PREFIX_SANITIZE_RE.sub("_", aid).upper()
+    return f"A6API_ACCOUNT_{norm}_"
+
+
+def _clean_env_value(raw: str | None) -> str:
+    """哨兵守卫：空值或 `__` 开头占位符（如 `__FILL_ME__`）一律视为空。"""
+    val = (raw or "").strip()
+    if not val or val.startswith("__"):
+        return ""
+    return val
+
+
+def mask_secret(secret: str | None) -> str:
+    """秘密值脱敏指纹：仅保留 `sk-***xxxx` 或 `***xxxx` 末 4 位，绝不返回明文。"""
+    val = (secret or "").strip()
+    if not val:
+        return ""
+    if val.startswith("sk-"):
+        if len(val) > 7:
+            return f"sk-***{val[-4:]}"
+        return "sk-***"
+    if len(val) > 4:
+        return f"***{val[-4:]}"
+    return "***"
+
+
+def _iso_utc(ts: float) -> str:
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@dataclass(frozen=True)
+class A6ApiAccount:
+    """单个 A6API 账号的成对推理 + 控制台凭据视图。"""
+
+    id: str
+    label: str
+    model_token: str = field(default="", repr=False)
+    console_api_key: str = field(default="", repr=False)
+    console_session: str = field(default="", repr=False)
+    console_uid: str = ""
+    token_name: str = DEFAULT_TOKEN_NAME
+    enabled: bool = True
+
+    @property
+    def console_token(self) -> str:
+        """`console_api_key` 的语义别名（控制台 Bearer/系统访问令牌）。"""
+        return self.console_api_key
+
+    @property
+    def has_model_token(self) -> bool:
+        return bool(self.model_token)
+
+    @property
+    def console_auth_mode(self) -> Literal["cookie", "bearer", "none"]:
+        if self.console_session and self.console_uid:
+            return "cookie"
+        if self.console_api_key:
+            return "bearer"
+        return "none"
+
+    @property
+    def has_console_auth(self) -> bool:
+        return self.console_auth_mode != "none"
+
+    @property
+    def is_complete(self) -> bool:
+        return self.has_model_token and self.has_console_auth
+
+    def masked_summary(self) -> dict[str, object]:
+        """脱敏摘要：严禁包含任何原始 token/session。"""
+        return {
+            "id": self.id,
+            "label": self.label,
+            "enabled": self.enabled,
+            "token_name": self.token_name,
+            "uid": self.console_uid,
+            "has_model_token": self.has_model_token,
+            "model_token_masked": mask_secret(self.model_token),
+            "has_console_auth": self.has_console_auth,
+            "console_auth_mode": self.console_auth_mode,
+            "is_complete": self.is_complete,
+        }
+
+
+@dataclass(frozen=True)
+class ActiveAccountResolution:
+    """`resolve_active_account` 的 fail-safe 选路结果。"""
+
+    account: A6ApiAccount | None
+    all_accounts: tuple[A6ApiAccount, ...]
+    reason: str
+    all_exhausted: bool
+    standby_accounts: tuple[str, ...]
+    state_path: Path
+
+
+def parse_account_ids(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """解析 `A6API_ACCOUNTS`（保序去重）；未设置/为空时回退 `("default",)`。"""
+    source = os.environ if env is None else env
+    raw = _clean_env_value(source.get("A6API_ACCOUNTS"))
+    if not raw:
+        return (DEFAULT_ACCOUNT_ID,)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for part in raw.split(","):
+        aid = normalize_account_id(part)
+        if not aid or aid in seen:
+            continue
+        seen.add(aid)
+        ordered.append(aid)
+    return tuple(ordered) if ordered else (DEFAULT_ACCOUNT_ID,)
+
+
+def has_multi_account_config(env: Mapping[str, str] | None = None) -> bool:
+    """环境变量是否显式启用了多账号配置（`A6API_ACCOUNTS` 或 `A6API_ACTIVE_ACCOUNT`）。"""
+    source = os.environ if env is None else env
+    return bool(
+        _clean_env_value(source.get("A6API_ACCOUNTS"))
+        or _clean_env_value(source.get("A6API_ACTIVE_ACCOUNT"))
+    )
+
+
+def default_plugin_auth_path(env: Mapping[str, str] | None = None) -> Path:
+    """计算 Magpie 原生 `plugin-auth.json` 路径。
+
+    优先级：`DOTAI_A6API_PLUGIN_AUTH_FILE` > `MAGPIE_CONFIG_DIR/plugin-auth.json`
+    > `XDG_CONFIG_HOME/magpie/plugin-auth.json` > `~/.config/magpie/plugin-auth.json`。
+    """
+    source = os.environ if env is None else env
+    explicit = (source.get("DOTAI_A6API_PLUGIN_AUTH_FILE") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    magpie_cfg = (source.get("MAGPIE_CONFIG_DIR") or "").strip()
+    if magpie_cfg:
+        return Path(magpie_cfg).expanduser() / PLUGIN_AUTH_FILENAME
+    xdg_cfg = (source.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg_cfg:
+        return Path(xdg_cfg).expanduser() / "magpie" / PLUGIN_AUTH_FILENAME
+    return Path.home() / ".config" / "magpie" / PLUGIN_AUTH_FILENAME
+
+
+def _clean_plugin_auth_value(raw: object, *, ignore_placeholders: bool = True) -> str:
+    """清理 plugin-auth.json 字段值：忽略空值、`${...}`、`__*` 及占位符。"""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw)
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip()
+    if not val:
+        return ""
+    if ignore_placeholders:
+        if val in PLACEHOLDER_MODEL_TOKENS:
+            return ""
+        if val.startswith("__") or (val.startswith("${") and val.endswith("}")):
+            return ""
+    return val
+
+
+def _parse_slot_disabled(raw: object) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes")
+    return False
+
+
+def _sanitize_plugin_slot_id(raw_slot: str) -> str:
+    norm = _SLOT_SANITIZE_RE.sub("_", raw_slot.strip().lower()).strip("_")
+    return norm
+
+
+def _parse_plugin_console_auth(slot: Mapping[str, object]) -> tuple[str, str, str]:
+    """解析 plugin-auth slot 的控制台凭据，返回 `(console_api_key, console_session, console_uid)`。
+
+    支持灵活录入：
+    - `consoleUid` / `uid` 显式数字/字符串 UID；
+    - `consoleSession` 显式 Cookie session（可选 `session=` 前缀或 `uid:session=...`）；
+    - `consoleKey` / `platformApiKey` / `consoleApiKey` / `consoleToken`：
+      - 若无 UID 且形如 `<digits>:<rest>`，拆分出 `console_uid` 与 `<rest>`；
+      - 若值以 `session=` 开头，剥离后落入 `console_session`（cookie 模式）；
+      - 否则落入 `console_api_key`（bearer 模式）。
+    """
+    console_uid = (
+        _clean_plugin_auth_value(slot.get("consoleUid"))
+        or _clean_plugin_auth_value(slot.get("uid"))
+    )
+    console_session = _clean_plugin_auth_value(slot.get("consoleSession"))
+    if console_session:
+        if not console_uid:
+            m = _UID_PREFIX_RE.match(console_session)
+            if m:
+                console_uid = m.group(1)
+                console_session = m.group(2).strip()
+        if console_session.lower().startswith("session="):
+            console_session = console_session[len("session="):].strip()
+
+    raw_platform = (
+        _clean_plugin_auth_value(slot.get("consoleKey"))
+        or _clean_plugin_auth_value(slot.get("platformApiKey"))
+        or _clean_plugin_auth_value(slot.get("consoleApiKey"))
+        or _clean_plugin_auth_value(slot.get("consoleToken"))
+    )
+    console_api_key = ""
+    if raw_platform:
+        if not console_uid:
+            m = _UID_PREFIX_RE.match(raw_platform)
+            if m:
+                console_uid = m.group(1)
+                raw_platform = m.group(2).strip()
+        if raw_platform.lower().startswith("session="):
+            sess_val = raw_platform[len("session="):].strip()
+            if sess_val and not console_session:
+                console_session = sess_val
+        else:
+            console_api_key = raw_platform
+
+    return console_api_key, console_session, console_uid
+
+
+def load_magpie_plugin_auth_accounts(
+    plugin_auth_path: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[A6ApiAccount]:
+    """从 Magpie `plugin-auth.json` 解析 `"a6api"` 与 `"a6api#<slot>"` 账号。
+
+    - `"a6api"` → `id="default"`
+    - `"a6api#<slot>"` → `id=<sanitized_slot>`（按文件顺序保持确定性）
+    """
+    source = os.environ if env is None else env
+    path = (
+        Path(plugin_auth_path).expanduser()
+        if plugin_auth_path is not None
+        else default_plugin_auth_path(source)
+    )
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(doc, dict):
+        return []
+
+    fallback_token_name = default_token_name(source)
+
+    entries: list[tuple[str, Mapping[str, object]]] = []
+    if isinstance(doc.get("a6api"), dict):
+        entries.append((DEFAULT_ACCOUNT_ID, doc["a6api"]))
+    seen_ids: set[str] = {DEFAULT_ACCOUNT_ID} if entries else set()
+    for key, val in doc.items():
+        if not isinstance(key, str) or not key.startswith("a6api#"):
+            continue
+        if not isinstance(val, dict):
+            continue
+        slot_id = _sanitize_plugin_slot_id(key[len("a6api#"):])
+        if not slot_id or slot_id in seen_ids:
+            continue
+        seen_ids.add(slot_id)
+        entries.append((slot_id, val))
+
+    parsed: list[A6ApiAccount] = []
+    for aid, slot in entries:
+        if slot.get("type") not in ("api", "oauth"):
+            continue
+        model_token = (
+            _clean_plugin_auth_value(slot.get("key"))
+            or _clean_plugin_auth_value(slot.get("access"))
+            or _clean_plugin_auth_value(slot.get("modelKey"))
+            or _clean_plugin_auth_value(slot.get("modelToken"))
+        )
+        console_api_key, console_session, console_uid = _parse_plugin_console_auth(slot)
+        token_name = (
+            _clean_plugin_auth_value(slot.get("tokenName"), ignore_placeholders=False)
+            or fallback_token_name
+        )
+        label = (
+            _clean_plugin_auth_value(slot.get("accountId"), ignore_placeholders=False)
+            or aid
+        )
+        enabled = not _parse_slot_disabled(slot.get("disabled"))
+        parsed.append(
+            A6ApiAccount(
+                id=aid,
+                label=label,
+                model_token=model_token,
+                console_api_key=console_api_key,
+                console_session=console_session,
+                console_uid=console_uid,
+                token_name=token_name,
+                enabled=enabled,
+            )
+        )
+    return parsed
+
+
+def _load_env_accounts(source: Mapping[str, str]) -> tuple[A6ApiAccount, ...]:
+    """仅从 `source` 环境变量加载有序 A6API 账号凭据（严格防跨账号混用）。"""
+    ids = parse_account_ids(source)
+    fallback_tok = default_token_name(source)
+    accounts: list[A6ApiAccount] = []
+    for idx, aid in enumerate(ids):
+        prefix = account_env_prefix(aid)
+        p_model = (
+            _clean_env_value(source.get(f"{prefix}MODEL_TOKEN"))
+            or _clean_env_value(source.get(f"{prefix}API_KEY"))
+        )
+        p_console_api = (
+            _clean_env_value(source.get(f"{prefix}CONSOLE_API_KEY"))
+            or _clean_env_value(source.get(f"{prefix}CONSOLE_TOKEN"))
+        )
+        p_console_sess = _clean_env_value(source.get(f"{prefix}CONSOLE_SESSION"))
+        p_console_uid = _clean_env_value(source.get(f"{prefix}CONSOLE_UID"))
+        p_token_name = _clean_env_value(source.get(f"{prefix}TOKEN_NAME"))
+        p_label = _clean_env_value(source.get(f"{prefix}LABEL"))
+        disabled_val = _clean_env_value(source.get(f"{prefix}DISABLED")).lower()
+        enabled = disabled_val not in ("1", "true", "yes")
+
+        has_explicit_prefix_creds = any(
+            (p_model, p_console_api, p_console_sess, p_console_uid)
+        )
+        is_primary_legacy = (idx == 0) and (
+            aid == DEFAULT_ACCOUNT_ID or not has_explicit_prefix_creds
+        )
+
+        if is_primary_legacy:
+            model_token = p_model or _clean_env_value(source.get("A6API_API_KEY"))
+            console_api_key = (
+                p_console_api
+                or _clean_env_value(source.get("A6API_CONSOLE_API_KEY"))
+                or _clean_env_value(source.get("A6API_CONSOLE_TOKEN"))
+            )
+            console_session = p_console_sess or _clean_env_value(
+                source.get("A6API_CONSOLE_SESSION")
+            )
+            console_uid = p_console_uid or _clean_env_value(
+                source.get("A6API_CONSOLE_UID")
+            )
+            token_name = (
+                p_token_name
+                or _clean_env_value(source.get("A6API_TOKEN_NAME"))
+                or fallback_tok
+            )
+        else:
+            model_token = p_model
+            console_api_key = p_console_api
+            console_session = p_console_sess
+            console_uid = p_console_uid
+            token_name = p_token_name or fallback_tok
+
+        accounts.append(
+            A6ApiAccount(
+                id=aid,
+                label=p_label or aid,
+                model_token=model_token,
+                console_api_key=console_api_key,
+                console_session=console_session,
+                console_uid=console_uid,
+                token_name=token_name,
+                enabled=enabled,
+            )
+        )
+    return tuple(accounts)
+
+
+def _merge_same_id_account(
+    plugin_acct: A6ApiAccount,
+    env_acct: A6ApiAccount,
+    *,
+    fallback_token_name: str = DEFAULT_TOKEN_NAME,
+) -> A6ApiAccount:
+    """同 id 账号合并：以 plugin-auth 显式字段为主，缺失字段仅从同 id env 回填（绝不跨账号）。"""
+    return A6ApiAccount(
+        id=env_acct.id,
+        label=plugin_acct.label if plugin_acct.label != plugin_acct.id else env_acct.label,
+        model_token=plugin_acct.model_token or env_acct.model_token,
+        console_api_key=plugin_acct.console_api_key or env_acct.console_api_key,
+        console_session=plugin_acct.console_session or env_acct.console_session,
+        console_uid=plugin_acct.console_uid or env_acct.console_uid,
+        token_name=(
+            plugin_acct.token_name
+            if plugin_acct.token_name != fallback_token_name
+            else env_acct.token_name
+        ),
+        enabled=plugin_acct.enabled and env_acct.enabled,
+    )
+
+
+def load_accounts(
+    env: Mapping[str, str] | None = None,
+    *,
+    plugin_auth_path: str | Path | None = None,
+    include_plugin_auth: bool | None = None,
+) -> tuple[A6ApiAccount, ...]:
+    """加载所有有序 A6API 账号凭据（env + 可选 Magpie `plugin-auth.json`，严格防跨账号混用）。
+
+    隔离规则：
+    - 当显式传入 `env` 且未传 `plugin_auth_path` 且 `include_plugin_auth is not True` 时，
+      绝不读取宿主 `~/.config/magpie/plugin-auth.json`（保持单测 100% 确定性）；
+    - 当 `env is None`（在线运行期）或显式指定 `plugin_auth_path` / `include_plugin_auth=True`
+      且 `DOTAI_A6API_DISABLE_PLUGIN_AUTH != "1"` 时，合并 `plugin-auth.json` 槽位。
+    """
+    source = os.environ if env is None else env
+    env_accounts = _load_env_accounts(source)
+
+    disabled_via_env = (source.get("DOTAI_A6API_DISABLE_PLUGIN_AUTH") or "").strip() == "1"
+    if include_plugin_auth is False or disabled_via_env:
+        should_load_plugin_auth = False
+    elif include_plugin_auth is True or plugin_auth_path is not None:
+        should_load_plugin_auth = True
+    else:
+        should_load_plugin_auth = env is None
+
+    if not should_load_plugin_auth:
+        return env_accounts
+
+    plugin_accounts = load_magpie_plugin_auth_accounts(plugin_auth_path, env=source)
+    if not plugin_accounts:
+        return env_accounts
+
+    # 若在线加载了 plugin-auth.json 且 default 槽位缺控制台凭据、未显式传 env，
+    # 则仅在 MAGPIE_ENV_FILE / common.sh 中 A6API_API_KEY 与 default 同 key 时回填其控制台凭据
+    # （严格同账号匹配，绝不跨账号借用，也不影响无 plugin-auth 的隔离单测）。
+    if env is None and not disabled_via_env:
+        default_pa = next((a for a in plugin_accounts if a.id == DEFAULT_ACCOUNT_ID), None)
+        if default_pa is not None and not default_pa.has_console_auth and default_pa.model_token:
+            file_env = merged_account_env(os.environ)
+            file_key = _clean_env_value(file_env.get("A6API_API_KEY"))
+            if file_key and file_key == default_pa.model_token:
+                env_accounts = _load_env_accounts(file_env)
+
+    merged: list[A6ApiAccount] = list(env_accounts)
+    idx_by_id = {a.id: i for i, a in enumerate(merged)}
+    known_tokens = {a.model_token for a in merged if a.model_token}
+
+    fallback_tok = default_token_name(source)
+    for pa in plugin_accounts:
+        if pa.id in idx_by_id:
+            pos = idx_by_id[pa.id]
+            combined = _merge_same_id_account(pa, merged[pos], fallback_token_name=fallback_tok)
+            merged[pos] = combined
+            if combined.model_token:
+                known_tokens.add(combined.model_token)
+            continue
+        if pa.model_token and pa.model_token in known_tokens:
+            continue
+        idx_by_id[pa.id] = len(merged)
+        merged.append(pa)
+        if pa.model_token:
+            known_tokens.add(pa.model_token)
+
+    return tuple(merged)
+
+
+def default_state_path(env: Mapping[str, str] | None = None) -> Path:
+    """计算共享运行态文件路径。
+
+    优先级：`DOTAI_A6API_ACCOUNTS_STATE_FILE` > `MAGPIE_BILLING_STATE_DIR/a6api-accounts-state.json`
+    > `BILLING_GUARD_STATE_DIR/a6api-accounts-state.json`
+    > `MAGPIE_STATE_DIR/billing-guard/a6api-accounts-state.json`
+    > `~/.local/share/dotai/billing-guard/a6api-accounts-state.json`。
+    """
+    source = os.environ if env is None else env
+    explicit = (source.get("DOTAI_A6API_ACCOUNTS_STATE_FILE") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    state_dir = (
+        (source.get("MAGPIE_BILLING_STATE_DIR") or "").strip()
+        or (source.get("BILLING_GUARD_STATE_DIR") or "").strip()
+    )
+    if state_dir:
+        return Path(state_dir).expanduser() / STATE_FILENAME
+    magpie_state = (source.get("MAGPIE_STATE_DIR") or "").strip()
+    if magpie_state:
+        return Path(magpie_state).expanduser() / "billing-guard" / STATE_FILENAME
+    return Path.home() / ".local" / "share" / "dotai" / "billing-guard" / STATE_FILENAME
+
+
+default_state_file = default_state_path
+
+
+def _empty_state() -> dict:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "active_account": None,
+        "accounts": {},
+        "last_failover": None,
+        "updated_at": None,
+    }
+
+
+def _resolve_state_path(
+    state_file: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    if state_file is not None:
+        return Path(state_file).expanduser()
+    return default_state_file(env)
+
+
+def load_account_state(
+    state_file: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict:
+    """读取运行态 JSON；缺失或损坏时回落干净空状态（绝不抛异常阻断选路）。"""
+    path = _resolve_state_path(state_file, env)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return _empty_state()
+    if not isinstance(raw, dict):
+        return _empty_state()
+    accounts_map = raw.get("accounts")
+    if not isinstance(accounts_map, dict):
+        accounts_map = {}
+    cleaned_accounts: dict[str, dict] = {}
+    for k, v in accounts_map.items():
+        if isinstance(k, str) and isinstance(v, dict):
+            cleaned_accounts[normalize_account_id(k)] = dict(v)
+    active = raw.get("active_account")
+    active_norm = normalize_account_id(active) if isinstance(active, str) and active.strip() else None
+    last_failover = raw.get("last_failover")
+    if not isinstance(last_failover, dict):
+        last_failover = None
+    updated_at = raw.get("updated_at")
+    if not isinstance(updated_at, str):
+        updated_at = None
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "active_account": active_norm,
+        "accounts": cleaned_accounts,
+        "last_failover": dict(last_failover) if last_failover else None,
+        "updated_at": updated_at,
+    }
+
+
+def save_account_state(
+    state: dict,
+    state_file: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """原子落盘运行态文件（`mkstemp` + `fsync` + `os.replace` + `chmod 0o600`）。"""
+    path = _resolve_state_path(state_file, env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = {
+        "schema_version": SCHEMA_VERSION,
+        "active_account": state.get("active_account"),
+        "accounts": state.get("accounts") if isinstance(state.get("accounts"), dict) else {},
+        "last_failover": state.get("last_failover"),
+        "updated_at": state.get("updated_at"),
+    }
+    payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    return path
+
+
+def is_in_cooldown(state: Mapping[str, object], account_id: str, now: float) -> bool:
+    """账号当前是否处于冷却期（status ∈ {exhausted, auth_failed} 且 cooldown_until > now）。"""
+    accounts_map = state.get("accounts")
+    if not isinstance(accounts_map, Mapping):
+        return False
+    entry = accounts_map.get(normalize_account_id(account_id))
+    if not isinstance(entry, Mapping):
+        return False
+    if entry.get("status") not in COOLDOWN_STATUSES:
+        return False
+    until = entry.get("cooldown_until")
+    if isinstance(until, (int, float)) and not isinstance(until, bool):
+        return float(until) > float(now)
+    return False
+
+
+def _eligible_accounts(accounts: tuple[A6ApiAccount, ...]) -> list[A6ApiAccount]:
+    """候选账号集：优先 enabled + has_model_token；均无 model_token 时回落 enabled + has_console_auth。"""
+    model_ready = [a for a in accounts if a.enabled and a.has_model_token]
+    if model_ready:
+        return model_ready
+    return [a for a in accounts if a.enabled and a.has_console_auth]
+
+
+def _standby_ids(
+    eligible: list[A6ApiAccount],
+    chosen_id: str | None,
+    state: Mapping[str, object],
+    now: float,
+) -> tuple[str, ...]:
+    return tuple(
+        a.id
+        for a in eligible
+        if a.id != chosen_id and not is_in_cooldown(state, a.id, now)
+    )
+
+
+def _cooldown_until_of(state: Mapping[str, object], account_id: str) -> float:
+    accounts_map = state.get("accounts")
+    if not isinstance(accounts_map, Mapping):
+        return float("inf")
+    entry = accounts_map.get(normalize_account_id(account_id))
+    if not isinstance(entry, Mapping):
+        return float("inf")
+    until = entry.get("cooldown_until")
+    if isinstance(until, (int, float)) and not isinstance(until, bool):
+        return float(until)
+    return float("inf")
+
+
+def _resolve_from_state(
+    accounts: tuple[A6ApiAccount, ...],
+    state: Mapping[str, object],
+    *,
+    env_active: str,
+    now_ts: float,
+    state_path: Path,
+    requested_account: str | None = None,
+) -> ActiveAccountResolution:
+    by_id = {a.id: a for a in accounts}
+    eligible = _eligible_accounts(accounts)
+    eligible_by_id = {a.id: a for a in eligible}
+
+    # 1. Explicit CLI --account (even if in cooldown)
+    req_norm = normalize_account_id(requested_account)
+    if req_norm:
+        if req_norm not in by_id:
+            configured = ", ".join(a.id for a in accounts)
+            raise LookupError(
+                f"未知 A6API 账号: {req_norm!r}（已配置: {configured or '无'}）"
+            )
+        chosen = by_id[req_norm]
+        all_ex = bool(eligible) and all(
+            is_in_cooldown(state, a.id, now_ts) for a in eligible
+        )
+        return ActiveAccountResolution(
+            account=chosen,
+            all_accounts=accounts,
+            reason="requested_account",
+            all_exhausted=all_ex,
+            standby_accounts=_standby_ids(eligible, chosen.id, state, now_ts),
+            state_path=state_path,
+        )
+
+    # 2. A6API_ACTIVE_ACCOUNT env override (if exists, enabled, and not in cooldown)
+    if env_active:
+        cand = by_id.get(env_active)
+        if cand is not None and cand.enabled and not is_in_cooldown(state, cand.id, now_ts):
+            return ActiveAccountResolution(
+                account=cand,
+                all_accounts=accounts,
+                reason="env_active_account",
+                all_exhausted=False,
+                standby_accounts=_standby_ids(eligible, cand.id, state, now_ts),
+                state_path=state_path,
+            )
+
+    if not eligible:
+        return ActiveAccountResolution(
+            account=None,
+            all_accounts=accounts,
+            reason="no_eligible_accounts",
+            all_exhausted=False,
+            standby_accounts=(),
+            state_path=state_path,
+        )
+
+    # 3. Sticky state["active_account"] if eligible and not in cooldown
+    raw_state_active = state.get("active_account")
+    state_active = (
+        normalize_account_id(raw_state_active)
+        if isinstance(raw_state_active, str)
+        else ""
+    )
+    if (
+        state_active
+        and state_active in eligible_by_id
+        and not is_in_cooldown(state, state_active, now_ts)
+    ):
+        chosen = eligible_by_id[state_active]
+        return ActiveAccountResolution(
+            account=chosen,
+            all_accounts=accounts,
+            reason="state_sticky",
+            all_exhausted=False,
+            standby_accounts=_standby_ids(eligible, chosen.id, state, now_ts),
+            state_path=state_path,
+        )
+
+    # 4. First eligible account in A6API_ACCOUNTS order not in cooldown
+    for cand in eligible:
+        if not is_in_cooldown(state, cand.id, now_ts):
+            reason = (
+                "failover_healthy"
+                if state_active and state_active != cand.id
+                else "priority_first"
+            )
+            return ActiveAccountResolution(
+                account=cand,
+                all_accounts=accounts,
+                reason=reason,
+                all_exhausted=False,
+                standby_accounts=_standby_ids(eligible, cand.id, state, now_ts),
+                state_path=state_path,
+            )
+
+    # 5. All eligible accounts are in cooldown -> fail-safe pick earliest cooldown_until
+    chosen = min(eligible, key=lambda a: _cooldown_until_of(state, a.id))
+    return ActiveAccountResolution(
+        account=chosen,
+        all_accounts=accounts,
+        reason="all_accounts_in_cooldown",
+        all_exhausted=True,
+        standby_accounts=(),
+        state_path=state_path,
+    )
+
+
+def resolve_active_account(
+    env: Mapping[str, str] | None = None,
+    state_file: str | Path | None = None,
+    now: float | None = None,
+    requested_account: str | None = None,
+    *,
+    plugin_auth_path: str | Path | None = None,
+    include_plugin_auth: bool | None = None,
+) -> ActiveAccountResolution:
+    """按 fail-safe 优先级解析当前活跃 A6API 账号。"""
+    source = os.environ if env is None else env
+    now_ts = time.time() if now is None else float(now)
+    path = _resolve_state_path(state_file, source)
+    accounts = load_accounts(
+        env,
+        plugin_auth_path=plugin_auth_path,
+        include_plugin_auth=include_plugin_auth,
+    )
+    state = load_account_state(path)
+    env_active = normalize_account_id(_clean_env_value(source.get("A6API_ACTIVE_ACCOUNT")))
+    return _resolve_from_state(
+        accounts,
+        state,
+        env_active=env_active,
+        now_ts=now_ts,
+        state_path=path,
+        requested_account=requested_account,
+    )
+
+
+def switch_active_account(
+    account_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    state_file: str | Path | None = None,
+    now: float | None = None,
+    reason: str = "manual_switch",
+    plugin_auth_path: str | Path | None = None,
+    include_plugin_auth: bool | None = None,
+) -> ActiveAccountResolution:
+    """显式切换活跃账号并原子写回状态文件。"""
+    source = os.environ if env is None else env
+    now_ts = time.time() if now is None else float(now)
+    aid = normalize_account_id(account_id)
+    accounts = load_accounts(
+        env,
+        plugin_auth_path=plugin_auth_path,
+        include_plugin_auth=include_plugin_auth,
+    )
+    by_id = {a.id: a for a in accounts}
+    if aid not in by_id:
+        configured = ", ".join(a.id for a in accounts)
+        raise LookupError(f"未知 A6API 账号: {aid!r}（已配置: {configured or '无'}）")
+    if not by_id[aid].enabled:
+        raise ValueError(f"A6API 账号 {aid!r} 已被禁用（DISABLED），无法切换")
+
+    path = _resolve_state_path(state_file, source)
+    iso_now = _iso_utc(now_ts)
+    with _STATE_LOCK:
+        state = load_account_state(path)
+        prev = state.get("active_account")
+        state["active_account"] = aid
+        acct_entry = dict((state.get("accounts") or {}).get(aid) or {})
+        if acct_entry.get("status") in COOLDOWN_STATUSES:
+            acct_entry.update(
+                {
+                    "status": "healthy",
+                    "reason": str(reason),
+                    "cooldown_until": 0,
+                    "fail_count": 0,
+                }
+            )
+            state.setdefault("accounts", {})[aid] = acct_entry
+        if prev and prev != aid:
+            state["last_failover"] = {
+                "from": prev,
+                "to": aid,
+                "reason": str(reason),
+                "at": iso_now,
+            }
+        state["updated_at"] = iso_now
+        save_account_state(state, path)
+
+    env_active = normalize_account_id(_clean_env_value(source.get("A6API_ACTIVE_ACCOUNT")))
+    return _resolve_from_state(
+        accounts,
+        state,
+        env_active=env_active,
+        now_ts=now_ts,
+        state_path=path,
+    )
+
+
+def record_account_failure(
+    account_id: str,
+    *,
+    reason: str,
+    status: str = "exhausted",
+    cooldown_s: float = DEFAULT_COOLDOWN_S,
+    env: Mapping[str, str] | None = None,
+    state_file: str | Path | None = None,
+    now: float | None = None,
+    plugin_auth_path: str | Path | None = None,
+    include_plugin_auth: bool | None = None,
+) -> ActiveAccountResolution:
+    """记录账号故障进入冷却期，并自动晋升下一个健康备选账号。"""
+    source = os.environ if env is None else env
+    now_ts = time.time() if now is None else float(now)
+    aid = normalize_account_id(account_id)
+    if not aid:
+        raise ValueError("account_id 不能为空")
+    if status not in COOLDOWN_STATUSES:
+        raise ValueError(
+            f"非法故障状态 {status!r}（仅支持: {', '.join(sorted(COOLDOWN_STATUSES))}）"
+        )
+    accounts = load_accounts(
+        env,
+        plugin_auth_path=plugin_auth_path,
+        include_plugin_auth=include_plugin_auth,
+    )
+    path = _resolve_state_path(state_file, source)
+    iso_now = _iso_utc(now_ts)
+    cooldown_until = int(now_ts + max(0.0, float(cooldown_s)))
+
+    with _STATE_LOCK:
+        state = load_account_state(path)
+        prev_entry = dict((state.get("accounts") or {}).get(aid) or {})
+        fail_count = int(prev_entry.get("fail_count") or 0) + 1
+        entry = {
+            **prev_entry,
+            "status": status,
+            "reason": str(reason),
+            "cooldown_until": cooldown_until,
+            "fail_count": fail_count,
+            "last_error_at": iso_now,
+            "last_ok_at": prev_entry.get("last_ok_at"),
+        }
+        if "last_balance_usd" not in entry:
+            entry["last_balance_usd"] = prev_entry.get("last_balance_usd")
+        state.setdefault("accounts", {})[aid] = entry
+
+        # 自动选择下一个健康备选账号（若全部冷却则 fail-safe 选最早解冻者）
+        env_active = normalize_account_id(
+            _clean_env_value(source.get("A6API_ACTIVE_ACCOUNT"))
+        )
+        next_res = _resolve_from_state(
+            accounts,
+            state,
+            env_active=env_active,
+            now_ts=now_ts,
+            state_path=path,
+        )
+        if next_res.account is not None:
+            new_active = next_res.account.id
+            state["active_account"] = new_active
+            if new_active != aid:
+                state["last_failover"] = {
+                    "from": aid,
+                    "to": new_active,
+                    "reason": str(reason),
+                    "at": iso_now,
+                }
+        state["updated_at"] = iso_now
+        save_account_state(state, path)
+
+    return _resolve_from_state(
+        accounts,
+        state,
+        env_active=env_active,
+        now_ts=now_ts,
+        state_path=path,
+    )
+
+
+def mark_account_healthy(
+    account_id: str,
+    *,
+    balance_usd: float | None = None,
+    state_file: str | Path | None = None,
+    now: float | None = None,
+) -> dict:
+    """标记账号健康、清除冷却并可选刷新最近余额。"""
+    aid = normalize_account_id(account_id)
+    if not aid:
+        raise ValueError("account_id 不能为空")
+    now_ts = time.time() if now is None else float(now)
+    iso_now = _iso_utc(now_ts)
+    path = _resolve_state_path(state_file)
+    with _STATE_LOCK:
+        state = load_account_state(path)
+        prev_entry = dict((state.get("accounts") or {}).get(aid) or {})
+        entry = {
+            **prev_entry,
+            "status": "healthy",
+            "reason": "",
+            "cooldown_until": 0,
+            "fail_count": 0,
+            "last_ok_at": iso_now,
+        }
+        if balance_usd is not None:
+            entry["last_balance_usd"] = round(float(balance_usd), 6)
+        elif "last_balance_usd" not in entry:
+            entry["last_balance_usd"] = None
+        state.setdefault("accounts", {})[aid] = entry
+        state["updated_at"] = iso_now
+        save_account_state(state, path)
+    return state
+
+
+def update_account_balance(
+    account_id: str,
+    balance_usd: float,
+    *,
+    state_file: str | Path | None = None,
+    now: float | None = None,
+) -> dict:
+    """刷新指定账号的最近余额读数（不改动 status/cooldown_until/fail_count）。"""
+    aid = normalize_account_id(account_id)
+    if not aid:
+        raise ValueError("account_id 不能为空")
+    now_ts = time.time() if now is None else float(now)
+    iso_now = _iso_utc(now_ts)
+    path = _resolve_state_path(state_file)
+    with _STATE_LOCK:
+        state = load_account_state(path)
+        prev_entry = dict((state.get("accounts") or {}).get(aid) or {})
+        prev_entry["last_balance_usd"] = round(float(balance_usd), 6)
+        state.setdefault("accounts", {})[aid] = prev_entry
+        state["updated_at"] = iso_now
+        save_account_state(state, path)
+    return state
+
+
+def reset_account(
+    account_id: str,
+    *,
+    state_file: str | Path | None = None,
+    now: float | None = None,
+) -> dict:
+    """手工重置账号故障与冷却状态。"""
+    aid = normalize_account_id(account_id)
+    if not aid:
+        raise ValueError("account_id 不能为空")
+    now_ts = time.time() if now is None else float(now)
+    iso_now = _iso_utc(now_ts)
+    path = _resolve_state_path(state_file)
+    with _STATE_LOCK:
+        state = load_account_state(path)
+        prev_entry = dict((state.get("accounts") or {}).get(aid) or {})
+        state.setdefault("accounts", {})[aid] = {
+            "status": "healthy",
+            "reason": "manual_reset",
+            "cooldown_until": 0,
+            "fail_count": 0,
+            "last_error_at": None,
+            "last_ok_at": prev_entry.get("last_ok_at"),
+            "last_balance_usd": prev_entry.get("last_balance_usd"),
+        }
+        state["updated_at"] = iso_now
+        save_account_state(state, path)
+    return state
+
+
+def _parse_shell_rhs(rhs: str) -> str:
+    """只读解析 shell 赋值右侧字面值（不执行 shell，不展开命令替换）。"""
+    val = rhs.strip()
+    if not val:
+        return ""
+    if val[0] == "'":
+        end = val.find("'", 1)
+        return val[1:end] if end != -1 else val[1:]
+    if val[0] == '"':
+        chars: list[str] = []
+        escaped = False
+        for ch in val[1:]:
+            if escaped:
+                chars.append(ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                break
+            else:
+                chars.append(ch)
+        return "".join(chars)
+    # 未加引号：剥离空白后的行内注释
+    for idx, ch in enumerate(val):
+        if ch == "#" and (idx == 0 or val[idx - 1].isspace()):
+            val = val[:idx]
+            break
+    return val.strip()
+
+
+def read_common_sh_assignments(
+    common_sh_path: str | Path,
+    *,
+    prefixes: tuple[str, ...] = (
+        "A6API_",
+        "DOTAI_A6API_",
+        "MAGPIE_BILLING_STATE_DIR",
+        "BILLING_GUARD_STATE_DIR",
+        "MAGPIE_STATE_DIR",
+    ),
+) -> dict[str, str]:
+    """安全只读解析 env 文件 / `common.sh` 中的简单赋值行（绝不 exec shell）。"""
+    path = Path(common_sh_path)
+    if not path.is_file():
+        return {}
+    values: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _ASSIGNMENT_RE.match(line)
+        if not match:
+            continue
+        key, rhs = match.group(1), match.group(2)
+        if prefixes and not any(key == p or key.startswith(p) for p in prefixes):
+            continue
+        values[key] = _parse_shell_rhs(rhs)
+    return values
+
+
+def _default_repo_common_sh(env: Mapping[str, str]) -> Path | None:
+    """可选探测 `<repo_root>/profiles/common/common.sh`；独立模式下不存在返回 None。"""
+    try:
+        from . import find_optional_repo_root
+    except ImportError:
+        return None
+    repo_root = find_optional_repo_root(env=env)
+    if repo_root is None:
+        return None
+    cand = repo_root / "profiles" / "common" / "common.sh"
+    return cand if cand.is_file() else None
+
+
+def merged_account_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    common_sh_path: str | Path | None | object = _AUTO_ENV_FILE,
+) -> dict[str, str]:
+    """合并凭据文件（低优先）与 `os.environ`/`env`（高优先）。
+
+    凭据文件优先级：
+    1. `MAGPIE_ENV_FILE`（若设置且可读）；
+    2. 显式传入的 `common_sh_path`（存在时读取；传 `None` 显式关闭仓库默认文件）；
+    3. 未指定时可选回退 `<repo_root>/profiles/common/common.sh`（独立模式下缺失不报错）。
+    """
+    base_env = dict(os.environ if env is None else env)
+    target_file: Path | None = None
+
+    magpie_env_raw = (base_env.get("MAGPIE_ENV_FILE") or "").strip()
+    if magpie_env_raw:
+        cand = Path(magpie_env_raw).expanduser()
+        if cand.is_file() and os.access(cand, os.R_OK):
+            target_file = cand
+
+    if target_file is None:
+        if common_sh_path is _AUTO_ENV_FILE:
+            target_file = _default_repo_common_sh(base_env)
+        elif common_sh_path is not None:
+            cand = Path(common_sh_path).expanduser()
+            if cand.is_file() and os.access(cand, os.R_OK):
+                target_file = cand
+
+    if target_file is None:
+        return base_env
+    parsed = read_common_sh_assignments(target_file)
+    merged = dict(parsed)
+    merged.update(base_env)
+    return merged
+
+
+__all__ = [
+    "A6ApiAccount",
+    "ActiveAccountResolution",
+    "COOLDOWN_STATUSES",
+    "DEFAULT_ACCOUNT_ID",
+    "DEFAULT_COOLDOWN_S",
+    "DEFAULT_TOKEN_NAME",
+    "PLACEHOLDER_MODEL_TOKENS",
+    "PLUGIN_AUTH_FILENAME",
+    "SCHEMA_VERSION",
+    "STATE_FILENAME",
+    "account_env_prefix",
+    "default_plugin_auth_path",
+    "default_state_file",
+    "default_state_path",
+    "default_token_name",
+    "has_multi_account_config",
+    "is_in_cooldown",
+    "load_account_state",
+    "load_accounts",
+    "load_magpie_plugin_auth_accounts",
+    "mark_account_healthy",
+    "mask_secret",
+    "merged_account_env",
+    "normalize_account_id",
+    "parse_account_ids",
+    "read_common_sh_assignments",
+    "record_account_failure",
+    "reset_account",
+    "resolve_active_account",
+    "save_account_state",
+    "switch_active_account",
+    "update_account_balance",
+]

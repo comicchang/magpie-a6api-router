@@ -1,0 +1,7 @@
+# Optional standalone model catalog. Copy to profiles/omp/models.yml or set A6API_MODELS.
+providers:
+  A6API:
+    models:
+      - id: deepseek-v4.1-flash-1017
+      - id: glm-5.3
+      - id: claude-opus-5-5

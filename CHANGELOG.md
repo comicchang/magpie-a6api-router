@@ -1,0 +1,31 @@
+# Changelog
+
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- Dashboard reorganized around three questions: market, routing deviation, real usage.
+- Per-channel final score, rank, eligibility, reasons, and pool badge.
+- Per-model deviation `g = S_pool / S_opt - 1`, replacement gain `R = 1 - S_opt / S_pool`, and verdict bands.
+- Usage windows `1h / 6h / 24h / 7d` with local `usage.jsonl` cache/TTFT and charge-row channel split.
+- Active account wallet balance card.
+- Automatic `a6api-status` stage every 10 minutes; writes `status.json` and account cards.
+- Synthetic demo screenshots in `docs/assets/`.
+
+### Fixed
+
+- Dashboard snapshot no longer depends on a manual button; the maintenance stage writes it.
+- A6API snapshot ownership: `provider-status` skips A6API so the active-account writer cannot be overwritten by the default env key.
+- Unknown prices/rates stay `null` instead of becoming zero.
+- Cache/success rates are capped at 100%.
+- Route summary columns no longer overlap on narrow rows.
+
+### Changed
+
+- `statusStaleAfterSec` default is 1800 seconds (30 minutes), matching the 10-minute background refresh.
+- Default token name hint is `auto`, so users do not need a token named `dotai`.
+
+## [0.2.x]
+
+- Multi-account fail-over, shared market/score cache, six-hour active-model window.
+- Pool planning, latency gate, bait guard, billing protection, usage panel.

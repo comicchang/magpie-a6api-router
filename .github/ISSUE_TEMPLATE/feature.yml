@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest a metric, view, or workflow
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: What question should the dashboard answer?
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: What data would it need?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

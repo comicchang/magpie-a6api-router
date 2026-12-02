@@ -1,0 +1,11 @@
+A6API Router
+Copyright (c) 2026 A6API Router Contributors
+
+This product bundles the following third-party code:
+
+- Magpie shared runtime (`vendor/magpie-shared/`)
+  Copyright (c) Magpie Station contributors
+  Licensed under the MIT License. See `vendor/magpie-shared/LICENSE`.
+
+A6API is a third-party model aggregation service. This project is an independent
+client plugin and is not affiliated with or endorsed by A6API.

@@ -1,0 +1,84 @@
+{
+  "name": "magpie-a6api-router",
+  "version": "0.3.0",
+  "description": "MacPi (Magpie) plugin for A6API: multi-account fail-safe routing, active-model pool optimization, market-price refresh, and a local billing-protection dashboard.",
+  "type": "module",
+  "main": "index.mjs",
+  "engines": {
+    "node": ">=20.0.0",
+    "python": ">=3.10"
+  },
+  "scripts": {
+    "test": "bun test index.test.mjs page/usage-panel-logic.test.mjs",
+    "test:py": "python3 -m pytest tests -q",
+    "check": "python3 -m compileall -q engine scripts && bun test index.test.mjs page/usage-panel-logic.test.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "page",
+    "engine",
+    "scripts",
+    "vendor",
+    "profiles",
+    "docs",
+    "routing-policy.json",
+    "README.md",
+    "README.zh-CN.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md",
+    ".env.example",
+    "CODE_OF_CONDUCT.md",
+    "ROADMAP.md"
+  ],
+  "keywords": [
+    "magpie",
+    "macpi",
+    "magpie-plugin",
+    "magpie-page",
+    "a6api",
+    "router",
+    "multi-account",
+    "cache-hit-rate",
+    "billing-guard"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "A6API Router",
+    "page": {
+      "title": "A6API router",
+      "titles": {
+        "zh": "A6API 路由",
+        "zh-TW": "A6API 路由",
+        "ja": "A6API ルーター",
+        "de": "A6API-Router"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3481,
+        "option": "port"
+      }
+    },
+    "panels": [
+      {
+        "slot": "usage",
+        "title": "A6API Usage",
+        "titles": {
+          "zh": "A6API 用量",
+          "zh-TW": "A6API 用量"
+        },
+        "file": "page/usage-panel.html"
+      }
+    ],
+    "permissions": [
+      "usage:summary"
+    ],
+    "options": {
+      "port": 3481,
+      "statusStaleAfterSec": 1800
+    }
+  }
+}

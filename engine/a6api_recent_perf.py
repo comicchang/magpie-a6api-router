@@ -1,0 +1,297 @@
+"""本地近窗性能微调（平台评分之上的一层有界惩罚；纯函数 + 只读加载器）。
+
+2026-12-01 用户方向：平台评分为主、本地近窗只做有界微调。下列窗口/半衰期/样本门/
+上限是实现该方向的**工程参数（非用户条款）**：
+
+1. **平台评分是主分**：渠道快照里的成功率 / 首字 / 吞吐仍由 `channel_ranker` 原样计分，
+   本模块不修改平台证据，也不替代平台分。
+2. **本地只做微调**：平台说「又快又稳」、但我们自己最近的请求实测慢的渠道，给它的分数
+   乘一个有界惩罚系数（`1.0 .. MAX_PENALTY`），让它「稍微掉后一点」，从而可能掉出池子；
+   实测不慢（或证据不足）的渠道系数恒为 1.0 —— 本层**只降不升**。
+3. **窗口 2h、半衰期 1h**：样本按 `0.5 ** (age/HALF_LIFE_S)` 指数加权；超过窗口的样本
+   直接丢弃。渠道停用一会儿后本地证据自然衰减为空 → 系数回到 1.0 → 下次纯按平台分
+   重新入池。负分不会永久钉死渠道。
+4. **证据来源**：只消费我们自己请求在 `charge_snapshot.json` 里的测量
+   （`other.frt`，缺失时回退 `other.upstream_header_ms`）；零探针、零网络、零写盘。
+5. **多机并发**：本层是纯函数，同一窗口输入给同一输出；多台机器各自微调可能带来
+   池子抖动（工程取舍，未实测），不引入跨机状态或协调器。
+
+口径细节：
+- 只认 `type == 2`（扣费行）、整数渠道 id、非负时间戳、正延迟。
+- 每 (模型, 渠道) 至少 `MIN_SAMPLES` 条加权样本才出系数（样本不足 = 未知，不是慢）。
+- 基线 = 同模型窗口内**全部渠道样本**的加权中位延迟；渠道系数 =
+  `clamp((渠道中位 / 基线) ** SLOW_EXPONENT, 1.0, MAX_PENALTY)`。
+- 失败率不在此层建模：失败属资金/欠费/质量闭集，由既有 verdicts 与 quality_signals 承载。
+
+加载器 `load_recent_perf()` 只读本地账本快照：
+`<billing state dir>/charge_snapshot.json#a6api.rows`。
+"""
+from __future__ import annotations
+
+import json
+import math
+from collections import defaultdict
+from typing import Any, Iterable, Mapping
+
+WINDOW_S = 2 * 3600.0
+HALF_LIFE_S = 3600.0
+MIN_SAMPLES = 8
+MAX_PENALTY = 1.30
+SLOW_EXPONENT = 0.5
+#: 绝对慢门（中位首字 ≥30s 且样本足够）：用于成员池硬剔（软微调之外的第二道）。
+SLOW_ABS_MS = 25_000.0
+STATION = "a6api"
+SNAPSHOT_NAME = "charge_snapshot.json"
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _other(row: Mapping[str, Any]) -> dict:
+    raw = row.get("other")
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _latency_ms(row: Mapping[str, Any]) -> float | None:
+    """单请求首字测量：`frt` 优先，缺失回退 `upstream_header_ms`。"""
+    other = _other(row)
+    for key in ("frt", "upstream_header_ms"):
+        value = _number(other.get(key))
+        if value is not None and value > 0:
+            return value
+    return None
+
+
+def _created_at(row: Mapping[str, Any]) -> float | None:
+    value = _number(row.get("created_at"))
+    if value is None:
+        return None
+    if value > 1e12:  # 毫秒口径
+        value /= 1000.0
+    return value
+
+
+def _channel_id(row: Mapping[str, Any]) -> int | None:
+    value = row.get("channel")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def weighted_median(pairs: Iterable[tuple[float, float]]) -> float | None:
+    """(value, weight) → 加权中位；空集/权重非正 → None。"""
+    items = sorted((float(v), float(w)) for v, w in pairs if w > 0)
+    total = sum(w for _, w in items)
+    if not items or total <= 0:
+        return None
+    half = total / 2.0
+    acc = 0.0
+    for value, weight in items:
+        acc += weight
+        if acc >= half:
+            return value
+    return items[-1][0]
+
+
+def recent_perf_from_rows(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    now: float,
+    model: str | None = None,
+    window_s: float = WINDOW_S,
+    half_life_s: float = HALF_LIFE_S,
+    min_samples: int = MIN_SAMPLES,
+    max_penalty: float = MAX_PENALTY,
+) -> dict:
+    """账单行 → 每 (模型, 渠道) 的本地近窗延迟与惩罚系数（纯函数，零 IO）。
+
+    返回::
+
+        {"models": {model: {channel_id: {"multiplier": 1.0..max,
+                                          "samples": n, "frt_ms": 中位}}},
+         "window_s": ..., "half_life_s": ..., "min_samples": ..., "max_penalty": ...,
+         "samples": 计入窗口的样本数, "skipped": {...}}
+
+    `multiplier == 1.0` 的条目也会出现（样本足够但实测不慢），便于审计；
+    调用方按 id 查 map 时未命中等价于 1.0。
+    """
+    now_f = float(now)
+    window = float(window_s)
+    half_life = float(half_life_s) if float(half_life_s) > 0 else 1.0
+    min_n = max(1, int(min_samples))
+    cap = max(1.0, float(max_penalty))
+    groups: dict[str, dict[int, list[tuple[float, float]]]] = defaultdict(
+        lambda: defaultdict(list))
+    skipped = {"non_charge": 0, "no_model": 0, "no_channel": 0,
+               "no_time": 0, "out_of_window": 0, "no_latency": 0}
+    used = 0
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if row.get("type") != 2:
+            skipped["non_charge"] += 1
+            continue
+        name = row.get("model_name")
+        if not isinstance(name, str) or not name.strip():
+            skipped["no_model"] += 1
+            continue
+        if model is not None and name != model:
+            continue
+        cid = _channel_id(row)
+        if cid is None:
+            skipped["no_channel"] += 1
+            continue
+        created = _created_at(row)
+        if created is None:
+            skipped["no_time"] += 1
+            continue
+        age = now_f - created
+        if age < 0 or age > window:
+            skipped["out_of_window"] += 1
+            continue
+        latency = _latency_ms(row)
+        if latency is None:
+            skipped["no_latency"] += 1
+            continue
+        weight = 0.5 ** (age / half_life)
+        groups[name][cid].append((latency, weight))
+        used += 1
+    out_models: dict[str, dict[int, dict]] = {}
+    for name, per_channel in groups.items():
+        pooled = [pair for pairs in per_channel.values() for pair in pairs]
+        baseline = weighted_median(pooled)
+        if baseline is None or baseline <= 0:
+            continue
+        scoped: dict[int, dict] = {}
+        for cid, pairs in per_channel.items():
+            median = weighted_median(pairs)
+            if median is None:
+                continue
+            samples = len(pairs)
+            multiplier = 1.0
+            if samples >= min_n and median > baseline:
+                multiplier = min(cap, (median / baseline) ** SLOW_EXPONENT)
+            scoped[cid] = {"multiplier": round(multiplier, 4),
+                           "samples": samples,
+                           "frt_ms": round(median, 1)}
+        if scoped:
+            out_models[name] = scoped
+    return {"models": out_models, "window_s": window, "half_life_s": half_life,
+            "min_samples": min_n, "max_penalty": cap, "samples": used,
+            "skipped": skipped, "station": STATION}
+
+
+def multipliers_for(evidence: Any, model: str) -> dict[int, float]:
+    """证据包 → 指定模型的 `{channel_id: multiplier}`；无条目返回空 dict。"""
+    if not isinstance(evidence, Mapping):
+        return {}
+    models = evidence.get("models") if "models" in evidence else evidence
+    if not isinstance(models, Mapping):
+        return {}
+    scoped = models.get(model)
+    if not isinstance(scoped, Mapping):
+        return {}
+    out: dict[int, float] = {}
+    for key, value in scoped.items():
+        try:
+            cid = int(key)
+        except (TypeError, ValueError):
+            continue
+        raw = value.get("multiplier") if isinstance(value, Mapping) else value
+        num = _number(raw)
+        if num is not None and num > 0:
+            out[cid] = min(MAX_PENALTY, max(1.0, float(num)))
+    return out
+
+
+def slow_channels_for(evidence: Any, model: str) -> set[int]:
+    """近窗绝对慢渠道集合（中位 frt ≥ SLOW_ABS_MS 且样本 ≥ MIN_SAMPLES）。
+
+    返回全部绝对慢渠道；「全渠道都慢」的零池守卫在 `member_targets` 层按
+    当前候选集合判定（本层拿不到候选全集，不能自行清空）。
+    """
+    if not isinstance(evidence, Mapping):
+        return set()
+    models = evidence.get("models") if "models" in evidence else evidence
+    if not isinstance(models, Mapping):
+        return set()
+    scoped = models.get(model)
+    if not isinstance(scoped, Mapping):
+        return set()
+    slow: set[int] = set()
+    for key, value in scoped.items():
+        try:
+            cid = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(value, Mapping):
+            continue
+        samples = _number(value.get("samples"))
+        frt = _number(value.get("frt_ms"))
+        if samples is None or samples < MIN_SAMPLES:
+            continue
+        if frt is not None and frt >= SLOW_ABS_MS:
+            slow.add(cid)
+    return slow
+
+
+def load_recent_perf(
+    *,
+    now: float | None = None,
+    state_dir: Any = None,
+    model: str | None = None,
+) -> dict:
+    """本地账本快照 → 近窗性能证据（只读：零网络、零写盘、零探针）。
+
+    账本不可读/快照缺失 → 返回空证据并带 `notes`（缺证据 ≠ 慢，调用方按中性处理）。
+    """
+    import time
+
+    report: dict = {"models": {}, "notes": [], "samples": 0,
+                    "station": STATION}
+    try:
+        from scripts.libs import billing_events as be  # 惰性：与账本共用状态目录口径
+    except (ImportError, ValueError) as exc:  # pragma: no cover - 环境损坏路径
+        report["notes"].append(f"事件账本不可用（{type(exc).__name__}: {exc}）；近窗性能微调跳过")
+        return report
+    try:
+        base = state_dir if state_dir is not None else be.state_dir()
+        path = __import__("pathlib").Path(base) / SNAPSHOT_NAME
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        report["notes"].append(f"账单快照不可读（{type(exc).__name__}: {exc}）；近窗性能微调跳过")
+        return report
+    stations = snapshot.get("stations") if isinstance(snapshot, dict) else None
+    entry = stations.get(STATION) if isinstance(stations, dict) else None
+    rows = entry.get("rows") if isinstance(entry, dict) else None
+    if not isinstance(rows, list):
+        report["notes"].append("账单快照缺 a6api.rows；近窗性能微调跳过")
+        return report
+    now_ts = time.time() if now is None else float(now)
+    evidence = recent_perf_from_rows(rows, now=now_ts, model=model)
+    report.update(evidence)
+    return report
+
+
+__all__ = [
+    "HALF_LIFE_S",
+    "MAX_PENALTY",
+    "MIN_SAMPLES",
+    "SLOW_ABS_MS",
+    "WINDOW_S",
+    "load_recent_perf",
+    "multipliers_for",
+    "recent_perf_from_rows",
+    "slow_channels_for",
+    "weighted_median",
+]

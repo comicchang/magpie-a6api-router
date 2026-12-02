@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "short_context_channels": {},
+  "cache_floors": {
+    "*": {
+      "canonical_floor_bps": 3000,
+      "override_bps": null,
+      "alert_floor_bps": 5000
+    }
+  },
+  "model_config_overrides": {}
+}

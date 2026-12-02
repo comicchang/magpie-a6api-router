@@ -1,0 +1,110 @@
+# Features
+
+The dashboard answers three questions: **market**, **routing deviation**, and **actual usage**. Everything else is secondary.
+
+![Routing section](assets/routing.png)
+
+*Synthetic demo data.*
+
+## 1. Market
+
+**Answers:** what channels are on sale, what do they cost, and what evidence do we have?
+
+Per model:
+
+- channel count and eligible count;
+- effective-cost band (`ecMin` / `ecMedian`) for the standard workload;
+- best cache channel and hit rate;
+- fastest first-token channel and P50;
+- lowest input price;
+- median success rate and median first-token latency;
+- suspicious-fingerprint count.
+
+Unknown prices, hit rates, and success rates stay `null` / `—`. They are never turned into `0`, which would make a missing price look free.
+
+Data comes from the marketplace listing plus the local `a6api.channels.json` snapshot, so pool members that are no longer in the live listing still get a score when the local snapshot has them.
+
+## 2. Routing deviation
+
+**Answers:** what is our current pool's best channel, what is the market's best eligible channel, and how far apart are they?
+
+Per model:
+
+- pool mode (`auto` / `manual`) and member count;
+- current pool best channel and score;
+- market optimal channel and score;
+- deviation `g = S_pool / S_opt - 1`;
+- replacement gain `R = 1 - S_opt / S_pool`;
+- verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` optimizable, missing evidence unknown;
+- health: `ok`, `partial` (some members absent from the market snapshot), `empty`, `unknown`;
+- reasons: `optimal_not_in_pool`, `pool_order_gap`, `score_incomplete`, `empty_pool`, and so on.
+
+Expand a model to see every channel:
+
+| Column | Meaning |
+|---|---|
+| rank | rank by final score within the model |
+| channel / supplier | channel identity |
+| input / output / cache read | USD per 1M tokens |
+| hit | market cache-hit rate |
+| success | recent success rate |
+| TTFT | P50 first token |
+| S | final score, lower is better |
+| status | eligible / eliminated reason / missing evidence; pool members are badged |
+
+The score comes from the same engine function that drives pool decisions. The page formats it; the page does not recompute it.
+
+## 3. Actual usage
+
+**Answers:** what did we actually call, how did it perform, and which channels did it use?
+
+Per model, in `1h / 6h / 24h / 7d` windows:
+
+- calls;
+- settled cost from charge rows;
+- measured cache hit from local `usage.jsonl`;
+- P50 first-token latency from local requests;
+- channel split from charge rows (`#channel ×calls`).
+
+Also shown:
+
+- active account wallet balance;
+- billing-protection state: armed, degraded, coverage, open circuits, runway.
+
+`usage.jsonl` has no channel id. Channel attribution comes only from charge rows. The page does not guess a channel from `route_id` or time proximity.
+
+## 4. Automatic refresh
+
+The plugin's scheduler runs `a6api-status` every 10 minutes. That stage:
+
+- resolves the active account;
+- refreshes catalog, token quota, and channel market;
+- writes `status.json`, `balance_snapshot.json`, `charge_snapshot.json`, and the per-account usage card;
+- never writes the primary `a6api` card from a non-default account.
+
+The page reads local state every 5 minutes. The explicit **Refresh** button runs the same read-only job immediately.
+
+## 5. Automatic optimization
+
+Scheduled stages:
+
+- `a6api-channels` — incremental market refresh for active models;
+- `route-plan` — read-only plan and deviation report;
+- `route-members` — the only pool membership writer;
+- `route-health` — pool health readback;
+- `route-latency` — slow-channel block and anonymous-market release;
+- `route-bait` — bait and price-bait quarantine;
+- `billing-guard` — passive billing evidence and layered actions.
+
+`DOTAI_A6_ROUTE_APPLY=0` turns every write stage into a read-only run.
+
+## 6. Multi-account and billing
+
+- ordered accounts, cooldowns, automatic promotion;
+- strict credential isolation;
+- per-account usage cards (`a6api#<id>`); the default account keeps the `a6api` slot;
+- passive billing event ledger, budget ledger, circuit breakers, runway alerts.
+
+## 7. Scope
+
+The plugin observes, ranks, and configures A6API. It does not proxy inference traffic, store prompts, or replace MacPi's gateway.

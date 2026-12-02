@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="style.css">
+  <style>
+    body { padding: 10px 12px; font-size: 12px; line-height: 1.45; }
+    .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .muted { color: var(--muted); }
+    .acct-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    .acct-chip {
+      display: inline-flex; align-items: baseline; gap: 6px;
+      padding: 3px 8px; border-radius: 999px;
+      background: var(--card); border: 1px solid var(--line);
+      font-size: 11.5px;
+    }
+    .acct-chip strong { font-weight: 600; }
+    table th, table td { font-size: 12px; padding: 5px 8px; }
+    table th { font-size: 11px; font-weight: 500; }
+  </style>
+  <script src="_magpie/bridge.js"></script>
+  <script src="http://127.0.0.1:3481/usage-data.js?domain=a6api"></script>
+  <script src="usage-panel-logic.js"></script>
+  <script src="usage-panel.js" defer></script>
+</head>
+<body>
+  <div class="head">
+    <strong>A6API 今日用量</strong>
+    <span id="a6-usage-sum" class="mono">加载中…</span>
+  </div>
+  <div id="a6-accounts" class="acct-chips" hidden></div>
+  <table id="a6-usage-tbl">
+    <thead><tr><th>模型</th><th class="num">调用</th><th class="num">Tokens</th><th class="num">缓存读</th><th class="num">估算费用</th></tr></thead>
+    <tbody></tbody>
+  </table>
+</body>
+</html>

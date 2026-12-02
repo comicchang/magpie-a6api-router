@@ -1,0 +1,198 @@
+# A6API Router
+
+[中文](README.zh-CN.md) · [Install](docs/INSTALL.md) · [Configuration](docs/CONFIGURATION.md) · [Features](docs/FEATURES.md) · [Algorithms](docs/ALGORITHMS.md) · [Architecture](docs/ARCHITECTURE.md) · [Operations](docs/OPERATIONS.md) · [Agent install](docs/AGENT-INSTALL.md)
+
+A **MacPi** plugin for A6API: market intelligence, route-deviation analysis, and real usage evidence in one local dashboard.
+
+![A6API Router dashboard](docs/assets/dashboard.png)
+
+*Screenshot uses synthetic demo data.*
+
+> **MacPi** is the macOS app (CLI: `magpie`) that puts every coding agent behind one local OpenAI-compatible gateway. It hosts providers and plugins, keeps accounts signed in, records usage, and selects models per agent. MacPi is installed separately. This repository is a plugin, not a MacPi installer.
+
+---
+
+## The three questions
+
+The dashboard is organized around what you actually need to decide:
+
+### 1. What does the market look like?
+
+- channels in market, eligible channels, price band and effective-cost band per model;
+- best cache, fastest first token, cheapest input, median success, median TTFT;
+- suspicious fingerprints as a count, not a full-screen leaderboard;
+- evidence freshness and unknown values kept as unknown, not zero.
+
+### 2. How far is our routing from the market optimum?
+
+- every channel gets the engine's final score `S` (lower is better);
+- current pool's best channel vs the best eligible channel in the whole market;
+- deviation `g = S_pool / S_opt - 1`, replacement gain `R = 1 - S_opt / S_pool`;
+- verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` optimizable, missing evidence unknown;
+- expand a model to see every channel's score, rank, prices, cache, success, TTFT, reasons, and whether it is in the pool.
+
+### 3. What did we actually call?
+
+- calls, settled cost, measured cache hit, P50 TTFT per model;
+- channel split from charge rows (`#channel ×calls`);
+- account wallet balance, billing protection, runway, circuits;
+- time windows `1h / 6h / 24h / 7d`, default `6h`.
+
+The supporting design is in [docs/FEATURES.md](docs/FEATURES.md) and [docs/ALGORITHMS.md](docs/ALGORITHMS.md).
+
+---
+
+## What MacPi gives you
+
+- one local gateway (`127.0.0.1:3425/v1`) for every agent;
+- a provider and account registry;
+- a plugin host with pages, panels, options, and scheduled work;
+- a local `usage.jsonl` ledger;
+- per-agent model and routing configuration.
+
+## What this plugin adds
+
+- **Market view** — current channels, price/effective-cost bands, cache, success, latency.
+- **Routing view** — pool membership, current pool best, market optimum, deviation, replacement gain, per-channel scores.
+- **Usage view** — real calls, cache hit, TTFT, settled cost, channel split, account balance.
+- **Automatic refresh** — the scheduler refreshes the dashboard snapshot and account cards every 10 minutes; the page reads local state only.
+- **Automatic optimization** — market refresh, pool membership, slow-channel quarantine, bait quarantine.
+- **Multi-account fail-over** — ordered accounts, cooldowns, strict credential isolation.
+- **Billing protection** — passive event ledger, budget gates, circuits, runway alerts.
+
+The plugin does not proxy inference traffic. MacPi or your relay plugin remains the data plane.
+
+---
+
+## Quick start
+
+Prerequisites: macOS, MacPi installed, Python 3.10+, Node.js 20+ (Bun only for tests).
+
+```bash
+git clone https://github.com/comicchang/magpie-a6api-router.git
+cd magpie-a6api-router
+
+# 1. Install the plugin into MacPi
+magpie plugin add "$PWD"
+
+# 2. Create a private env file
+install -m 600 .env.example ~/.config/magpie/a6api.env
+$EDITOR ~/.config/magpie/a6api.env          # fill A6API_API_KEY and console auth
+
+# 3. Point the plugin at it
+magpie plugin options "A6API Router" '{"port":3481,"envFile":"'"$HOME"'/.config/magpie/a6api.env"}'
+
+# 4. Open MacPi and reload the plugin
+```
+
+Open the **A6API Router** page in MacPi, or <http://127.0.0.1:3481/>. The page shows local state immediately; the scheduler refreshes the snapshot in the background. The refresh button runs the same read-only snapshot job immediately.
+
+Full instructions: [docs/INSTALL.md](docs/INSTALL.md).
+
+### Let an agent do it
+
+Copy the prompt in [docs/AGENT-INSTALL.md](docs/AGENT-INSTALL.md) to a coding agent. It inspects the host, installs the plugin, creates a private env file, verifies the configuration, and stops before any write-side optimization.
+
+---
+
+## Configuration at a glance
+
+```bash
+A6API_API_KEY=sk-...
+A6API_CONSOLE_API_KEY=...            # Bearer console key
+# or: A6API_CONSOLE_SESSION=... + A6API_CONSOLE_UID=...
+A6API_MODELS=model-a,model-b         # optional; otherwise profiles/omp/models.yml
+A6API_ACTIVE_MODEL_WINDOW_S=21600
+```
+
+Plugin options:
+
+```json
+{
+  "port": 3481,
+  "envFile": "~/.config/magpie/a6api.env",
+  "models": "model-a,model-b",
+  "scheduleOff": false,
+  "statusStaleAfterSec": 1800
+}
+```
+
+Full reference: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
+---
+
+## How it works
+
+```text
+MacPi host
+  └─ A6API Router plugin (index.mjs)
+       ├─ local HTTP server 127.0.0.1:3481
+       │    ├─ GET  /api/status              local snapshot only
+       │    ├─ POST /api/status/refresh      explicit snapshot job
+       │    ├─ GET  /api/billing-protection  local billing state only
+       │    └─ GET  /usage-data.js           local usage.jsonl projection
+       ├─ scheduler ──> a6api_maintenance.py
+       │    └─ a6api-status every 10 min     snapshot + account cards
+       └─ Python engine (engine/)
+            ├─ account registry and fail-over
+            ├─ market refresh and channel scoring
+            ├─ pool planning and quarantine
+            └─ passive billing guard
+```
+
+The page reads local state and never auto-fetches A6API. Background work is the scheduler's job; the UI stays cheap.
+
+Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+---
+
+## Scoring and deviation
+
+Every channel gets one final score:
+
+```text
+S = eff_cost / success × ttft_factor × tps_factor
+```
+
+lower is better. `eff_cost` is the cache-adjusted effective cost for a standard workload (100k input, 4k output, 80% reusable, 100% cache discount). `success` is the reliability posterior mean. Both latency factors are bounded.
+
+Routing deviation:
+
+```text
+g = S_pool / S_opt - 1                  # current pool best vs market best
+R = 1 - S_opt / S_pool = g / (1 + g)    # replacement gain
+```
+
+`g ≤ 5%` is the optimal band. A 10% replacement gain corresponds to `g ≥ 11.11%`, not 10%.
+
+Full formulas and thresholds: [docs/ALGORITHMS.md](docs/ALGORITHMS.md).
+
+---
+
+## Safety model
+
+- HTTP server binds `127.0.0.1`, checks `Host` and `Origin`, requires CSRF on writes.
+- Secrets stay in the env file or MacPi's account store; never in market caches, score caches, or logs.
+- State and cache files are atomic and `0600`.
+- `DOTAI_A6_ROUTE_APPLY=0` keeps every write stage read-only; `scheduleOff` stops the scheduler.
+- Kill switches: `~/.cache/dotai/a6api-maintenance.disabled`, `~/.cache/dotai/billing-guard.disabled`.
+
+See [SECURITY.md](SECURITY.md).
+
+---
+
+## Development
+
+```bash
+bun test index.test.mjs page/usage-panel-logic.test.mjs
+python3 -m pytest tests -q
+python3 -m compileall -q engine scripts
+```
+
+The Python engine is a strict three-layer DAG. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE). A6API is a third-party service; this project is an independent client and is not affiliated with A6API.

@@ -1,0 +1,25 @@
+name: Bug report
+description: Something is broken or displays the wrong value
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Include the page, CLI command, and exact error text.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Plugin version / commit
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: macOS version, MacPi version, Python version, Node version. Do not paste keys.
