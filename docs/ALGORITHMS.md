@@ -100,7 +100,7 @@ A 10% replacement gain equals `g ≥ 11.11%`, not 10%. The page shows the ratio 
 Health and optimality are separate:
 
 - health `ok`: all pool members have market evidence;
-- health `partial`: some members are absent from the market snapshot (they can still be scheduled);
+- health `partial`: some members are absent from the market snapshot, or a member is currently ineligible; those members can still be scheduled, so optimality uses only eligible members;
 - health `empty` / `unknown`: no members, or member face unreadable.
 
 A channel can be in the pool and still unhealthy; do not hide that behind a green deviation badge.

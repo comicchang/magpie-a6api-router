@@ -36,7 +36,7 @@ Per model:
 - deviation ratio `S_pool / S_opt` (shown as ×) and `gapPct = (ratio - 1) × 100`;
 - replacement gain `R = 1 - S_opt / S_pool`;
 - verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` `deviated` (displayed as optimizable), missing evidence unknown;
-- health: `ok`, `partial` (some members absent from the market snapshot), `empty`, `unknown`;
+- health: `ok`, `partial` (a member is absent from the market snapshot or currently ineligible), `empty`, `unknown`;
 - reasons: `optimal_not_in_pool`, `pool_order_gap`, `score_incomplete`, `empty_pool`, and so on.
 
 Expand a model to see every channel:
