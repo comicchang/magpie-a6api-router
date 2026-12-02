@@ -144,11 +144,11 @@ python3 scripts/a6api_status.py --json
 
 The first command must show your accounts with masked keys. The second performs network reads; if it returns per-surface errors, the rest of the dashboard still works and the errors are reported in place.
 
-## 8. Optional: run the scheduler
+## 8. Scheduler and write safety
 
-The scheduler is hosted by the plugin process. It wakes every 60 seconds and runs `a6api_maintenance.py`; each stage inside has its own due time.
+The scheduler is hosted by the plugin process and **starts with the plugin by default** (`scheduleOff` false). It wakes every 60 seconds and runs `a6api_maintenance.py`; each stage inside has its own due time.
 
-By default, write-side stages are enabled. To keep everything read-only during the first days:
+Write-side stages are **enabled by default**. To keep everything read-only during the first days, set `scheduleOff:true` until you are ready, and/or disable writes in the env file:
 
 ```bash
 # in the env file

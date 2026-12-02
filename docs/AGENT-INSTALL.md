@@ -21,7 +21,8 @@ Steps:
    - Single account: A6API_API_KEY and either A6API_CONSOLE_API_KEY or A6API_CONSOLE_SESSION + A6API_CONSOLE_UID.
    - Multiple accounts: A6API_ACCOUNTS plus A6API_ACCOUNT_<ID>_MODEL_TOKEN / _CONSOLE_API_KEY / _CONSOLE_UID.
 5. Set plugin options with the env file path:
-   magpie plugin options "A6API Router" '{"port":3481,"envFile":"<absolute path>"}'
+   magpie plugin options "A6API Router" '{"port":3481,"envFile":"<absolute path>","scheduleOff":true}'
+   Keep `scheduleOff:true` until the user explicitly authorizes route writes and scheduler activation.
    If no model scope is configured, copy the shipped example or set A6API_MODELS:
    cp profiles/omp/models.yml.example profiles/omp/models.yml
 6. Verify without writing to A6API (the env export is required for the Python CLI):
@@ -36,7 +37,7 @@ Steps:
 
 Safety:
 - Do not run `route-members`, `route-latency`, `route-bait`, or `apply`.
-- Do not change `DOTAI_A6_ROUTE_APPLY` unless the user asks.
+- Do not change `DOTAI_A6_ROUTE_APPLY` or enable the scheduler unless the user asks.
 - Do not print raw keys, cookies, or account IDs.
 - If a step fails, stop and report the exact command, exit code, and stderr. Do not silently switch ports or providers.
 ```
@@ -60,7 +61,8 @@ Safety:
    - 单账号：A6API_API_KEY，以及 A6API_CONSOLE_API_KEY 或 A6API_CONSOLE_SESSION + A6API_CONSOLE_UID。
    - 多账号：A6API_ACCOUNTS，以及 A6API_ACCOUNT_<ID>_MODEL_TOKEN / _CONSOLE_API_KEY / _CONSOLE_UID。
 5. 设置插件选项，传入环境文件绝对路径：
-   magpie plugin options "A6API Router" '{"port":3481,"envFile":"<绝对路径>"}'
+   magpie plugin options "A6API Router" '{"port":3481,"envFile":"<绝对路径>","scheduleOff":true}'
+   在用户明确授权路由写入并启用调度器之前，保持 `scheduleOff:true`。
    如果没有配置模型范围，复制仓库自带示例，或设置 A6API_MODELS：
    cp profiles/omp/models.yml.example profiles/omp/models.yml
 6. 只读验证（Python CLI 需要先导出环境文件）：
@@ -75,7 +77,7 @@ Safety:
 
 安全：
 - 不要执行 route-members、route-latency、route-bait 或 apply。
-- 除非用户明确要求，不要修改 DOTAI_A6_ROUTE_APPLY。
+- 除非用户明确要求，不要修改 DOTAI_A6_ROUTE_APPLY 或启用调度器。
 - 不要打印原始 key、cookie 或账号 ID。
 - 任一步失败就停下，报告准确命令、退出码和 stderr；不要静默换端口或换供应商。
 ```
