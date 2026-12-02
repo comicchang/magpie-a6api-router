@@ -229,11 +229,12 @@ function channelRows(channels, poolSet = new Set()) {
   return channels.map((c) => {
     const eligible = c.eligible;
     const inPool = poolSet.has(c.channel);
+    const unknown = (c.unknown || []).filter(Boolean);
     const status = eligible === false
       ? badge((c.reasons || []).join(",") || "淘汰", "bad")
       : eligible === true
-        ? badge("合格", "ok")
-        : badge((c.unknown || []).join(",") || "证据缺", "muted");
+        ? (unknown.length ? badge(`合格 · 证据缺 ${unknown.join(",")}`, "muted") : badge("合格", "ok"))
+        : badge(unknown.join(",") || "证据缺", "muted");
     const pool = inPool ? badge("池内", "ok") : "";
     return `<tr class="${eligible === false ? "row-out" : ""}">
       <td class="num">${esc(c.rank ?? "—")}</td>

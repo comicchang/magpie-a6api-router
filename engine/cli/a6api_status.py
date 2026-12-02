@@ -258,6 +258,13 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
                 return None
             return min(100.0, max(0.0, float(raw) / 100))
 
+        # 0 样本的 0% / 0ms 是“没有证据”，不是“测到 0”；UI 必须显示 —。
+        samples = x.get("sample_count")
+        no_samples = (isinstance(samples, (int, float))
+                      and not isinstance(samples, bool) and float(samples) <= 0)
+        ttft = x.get("p50_ttft_ms")
+        if isinstance(ttft, (int, float)) and not isinstance(ttft, bool) and float(ttft) <= 0:
+            ttft = None
         return {
             "model": x.get("model_name"),
             "channel": x.get("channel_id"),
@@ -266,9 +273,10 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
             "in": _price("input_price_micros"),
             "out": _price("output_price_micros"),
             "cacheRead": _price("cache_read_price_micros"),
-            "hit24": _pct("cache_hit_rate_24h"),
-            "succ": _pct("recent_success_rate"),
-            "ttft": x.get("p50_ttft_ms"),
+            "hit24": None if no_samples else _pct("cache_hit_rate_24h"),
+            "succ": None if no_samples else _pct("recent_success_rate"),
+            "ttft": None if no_samples else ttft,
+            "sampleCount": samples,
         }
 
     rows = [row(x) for x in channels]
