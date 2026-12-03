@@ -153,7 +153,7 @@ def _record_day(record: dict) -> str:
     return beijing_day(_parse_ts(record["ts"]))
 
 
-_ORDINAL_CHARGE_ID = re.compile(r"\A[^:\s]+:charge:\d+\z")
+_ORDINAL_CHARGE_ID = re.compile(r"\A[^:\s]+:charge:\d+\Z")
 
 
 def ordinal_charge_id(value: Any) -> bool:
