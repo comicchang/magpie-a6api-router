@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.2] - 2026-12-03
+
+### Fixed
+
+- A channel-only downgrade can no longer open a model-scope 429 while the pool still has a healthy channel.
+- `honest_expensive` joins the pool-only reasons: it is repaired at L1 and never opens a model circuit.
+- Pool-only reasons are matched by exact reason, not by a `"cache"` substring.
+- Existing A6API model-scope `honest_expensive` circuits are released with `released_by=scope_correction`.
+
 ## [0.3.1] - 2026-12-03
 
 ### Fixed

@@ -5511,14 +5511,16 @@ def _plan_model(st, diag) -> dict:
         """
         tgt_station = (target or {}).get("station_id") or station
         tgt_model = (target or {}).get("model") or model
-        # 渠道池站的纯缓存渠道证据（cache_collapse / cache_degradation / cache_breach）
-        # 只能走 L1 池沉底/出池，绝不能升级为整模型 429：relay seam 只认 model/station，
-        # 一条 model 电路会直接杀死所有 Agent 会话，而平台选路根本看不到渠道身份。
-        cache_channel_evidence = any("cache" in str(r).lower() for r in (reasons or ()))
+        # 池内证据理由（cache 家族 / honest_expensive）只能走 L1 池沉底/出池，
+        # 绝不能升级为整模型 429：relay seam 只认 model/station，一条 model 电路会
+        # 直接杀死所有 Agent 会话，而平台选路根本看不到渠道身份。
+        pool_only_channel_evidence = any(
+            str(r).strip().lower() in _guard().CHANNEL_EVIDENCE_REASONS
+            for r in (reasons or ()))
         if (tgt_station == station
                 and adapters.supports_channels(tgt_station, st.get("fallback"))
                 and diag.get("channel_only_repair")
-                and cache_channel_evidence):
+                and pool_only_channel_evidence):
             decision["circuit_blocked"] = "channel_scoped_reason"
             decision["notes"].append("circuit_skip:channel_scoped_reason")
             return None
@@ -5579,15 +5581,16 @@ def _plan_model(st, diag) -> dict:
         and _has_active_allow_channel(st["verdicts"], model, ctx)
     )
     urgent_target = None
-    cache_channel_repair = (
+    pool_only_channel_repair = (
         channel_pool_station
         and channel_only_repair
-        and any("cache" in str(r).lower() for r in (reasons or ()))
+        and any(str(r).strip().lower() in _guard().CHANNEL_EVIDENCE_REASONS
+                for r in (reasons or ()))
     )
     if diag["urgent"]:
-        if cache_channel_repair:
-            # 渠道池站的纯缓存证据（无论池内是否还有活跃 allow 渠道）都只走 L1 池
-            # 沉底/出池；没有健康渠道时也绝不升级为整模型 429，只留 L0 告警。
+        if pool_only_channel_repair:
+            # 池内证据（无论池内是否还有活跃 allow 渠道）都只走 L1 池沉底/出池；
+            # 没有健康渠道时也绝不升级为整模型 429，只留 L0 告警。
             decision["notes"].append("channel_only_urgent_deferred_to_l1")
         elif has_healthy_channel:
             decision["notes"].append("channel_only_urgent_deferred_to_l1")
@@ -6188,9 +6191,10 @@ def _plan_model(st, diag) -> dict:
             return decision
 
     # ---- L4：没有可承受/兼容替代（或替代被护栏拒绝）→ 最小精确电路
-    # 例外 1：多渠道池（A6API）的纯缓存渠道证据只走 L1 池沉底/出池；无论池内是否
-    # 还有活跃 allow 渠道，都不升级为整模型 429（单渠道降级不得杀死所有 Agent 会话）。
-    if cache_channel_repair and incomparable_price is None:
+    # 例外 1：只要池内还有活跃 allow 渠道，任何渠道级降级都不得升级为整模型 429；
+    # 池内证据（cache 家族 / honest_expensive）即使池已耗尽也只走 L1/L0。
+    # 其余“不可信渠道”证据（黑名单/无报价/身份异常）在池耗尽后才允许 last-resort 电路。
+    if (has_healthy_channel or pool_only_channel_repair) and incomparable_price is None:
         decision["layer"] = "L0_observe"
         status = "l1_pool_healthy" if has_healthy_channel else "pool_exhausted_no_circuit"
         decision["notes"].append(status)
@@ -6201,8 +6205,9 @@ def _plan_model(st, diag) -> dict:
             "blocked_by": None if has_healthy_channel else "channel_signal_cannot_open_model_circuit",
             "cost_before_usd": current["cost_usd"],
             "cost_basis": current["basis"],
-            "note": ("渠道池站的纯渠道证据只走 L1 池沉底/出池；"
-                     "无论池内是否还有活跃 allow 渠道，都不升级为整模型 L4 429"),
+            "note": ("渠道池仍有健康 allow 渠道：渠道级降级不升级整模型 L4 429"
+                     if has_healthy_channel else
+                     "池内证据只走 L1 池沉底/出池；池耗尽也不升级整模型 L4 429"),
             "evidence_cursor": cursor,
         }
         if not has_healthy_channel:

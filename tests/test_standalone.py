@@ -401,21 +401,22 @@ def test_no_personal_identifiers_or_real_keys_in_tracked_sources() -> None:
         assert match is None, f"{path.relative_to(REPO)} looks like it contains a real API key"
 
 
-def test_channel_cache_reason_cannot_open_model_breaker() -> None:
+def test_pool_only_channel_reason_cannot_open_model_breaker() -> None:
     from scripts.libs import billing_guard as bg
 
-    action = {
-        "kind": "breaker", "scope": "model", "station_id": "a6api",
-        "provider_id": "A6API", "model": "model-a",
-        "reason": "cache_collapse", "evidence_refs": ["model-a:100"],
-        "evidence_cursor": "1",
-    }
-    try:
-        bg.validate_action(action)
-    except bg.ActionInvalid as exc:
-        assert "channel_scoped_reason_not_executable" in str(exc)
-    else:
-        raise AssertionError("cache channel evidence opened a model breaker")
+    for reason in ("cache_collapse", "honest_expensive"):
+        action = {
+            "kind": "breaker", "scope": "model", "station_id": "a6api",
+            "provider_id": "A6API", "model": "model-a",
+            "reason": reason, "evidence_refs": ["model-a:100"],
+            "evidence_cursor": "1",
+        }
+        try:
+            bg.validate_action(action)
+        except bg.ActionInvalid as exc:
+            assert "channel_scoped_reason_not_executable" in str(exc)
+        else:
+            raise AssertionError(f"{reason} opened a model breaker")
 
 
 def test_channel_cache_model_circuit_is_released_by_scope_correction(tmp_path) -> None:
@@ -429,6 +430,8 @@ def test_channel_cache_model_circuit_is_released_by_scope_correction(tmp_path) -
              "model": "model-a", "state": "open", "reason": "cache_collapse"},
             {"scope": "model", "station_id": "a6api", "provider_id": "A6API",
              "model": "model-b", "state": "open", "reason": "debt_402_watch"},
+            {"scope": "model", "station_id": "a6api", "provider_id": "A6API",
+             "model": "model-d", "state": "open", "reason": "honest_expensive"},
             {"scope": "model", "station_id": "other", "provider_id": "Other",
              "model": "model-c", "state": "open", "reason": "cache_collapse"},
         ],
@@ -440,4 +443,6 @@ def test_channel_cache_model_circuit_is_released_by_scope_correction(tmp_path) -
     assert entries[0]["state"] == "released"
     assert entries[0]["released_by"] == "scope_correction"
     assert entries[1]["state"] == "open"
-    assert entries[2]["state"] == "open"
+    assert entries[2]["state"] == "released"
+    assert entries[2]["released_by"] == "scope_correction"
+    assert entries[3]["state"] == "open"

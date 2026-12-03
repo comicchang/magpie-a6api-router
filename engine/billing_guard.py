@@ -155,10 +155,11 @@ ACTION_SCOPES = ("channel", "supplier", "model", "station", "global")
 COST_BASES = ("settled", "estimated", "unknown")
 CHANNEL_SCOPES = ("channel", "supplier")         # 只允许 A6API 站内渠道/供货商
 A6API_STATION = "a6api"
-# 渠道级证据理由：只能驱动 L1 池沉底/出池，绝不能发布整模型 429。
+# 池内证据理由：只能驱动 L1 池沉底/出池，绝不能发布整模型 429。
 # relay seam 只带 provider/model，model 级电路会直接杀死所有 Agent 会话。
+# honest_expensive 只是相对贵，不是渠道不可信；预算/账户闸另管。
 CHANNEL_EVIDENCE_REASONS = frozenset((
-    "cache_collapse", "cache_degradation", "cache_breach",
+    "cache_collapse", "cache_degradation", "cache_breach", "honest_expensive",
 ))
 
 # 绑定名硬 deny（契约 §3.3 L3，2026-11-15 定案）：**跨模型**动作一律不产，即使有人把名字

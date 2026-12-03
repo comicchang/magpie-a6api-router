@@ -230,16 +230,16 @@ The guard is passive: it consumes evidence that already exists.
 | L4 | exact circuit | open a precise breaker |
 | L5 | structured refusal | no safe action; report why |
 
-One route gets at most one lowest-feasible action per tick. Urgent funding cases try a route switch first; a circuit is the last resort when no qualified target exists. Cache-collapse evidence is pool-only and never opens a model circuit.
+One route gets at most one lowest-feasible action per tick. Urgent funding cases try a route switch first; a circuit is the last resort when no qualified target exists. Pool-only channel evidence never opens a model circuit.
 
 ### Circuit boundary
 
 The relay only sees `provider/model`; it cannot identify the A6API channel that served a request. A model-scope breaker therefore stops every agent session for that model, not one upstream channel.
 
-- Channel evidence (`cache_collapse`, `cache_degradation`, `cache_breach`) is repaired at L1: demote or remove that channel from the pool.
-- It never opens a model-scope breaker. If no healthy channel remains, the guard keeps serving the degraded route and emits a `channel_pool_exhausted` L0 alert.
-- Model/station/global circuits remain for funding, quota, and other model-wide failures.
-- Existing A6API model-scope cache circuits are released with `released_by=scope_correction`.
+- **Pool-only reasons** (`cache_collapse`, `cache_degradation`, `cache_breach`, `honest_expensive`) are repaired at L1: demote or remove that channel from the pool. They never open a model-scope breaker. If the pool is exhausted, the guard keeps serving the degraded route and emits a `channel_pool_exhausted` L0 alert.
+- **Condemned channel reasons** (`state_blacklist`, `unlisted_no_quote`, price/identity quarantine) may open a model-scope breaker only after L1-L3 have no qualified target and no healthy channel remains. They never open one while a healthy channel is serving.
+- **Account/station reasons** (`debt_*`, quota, balance, runway) remain valid model/station/global circuit reasons.
+- Existing A6API model-scope pool-only circuits are released with `released_by=scope_correction`.
 
 ### Price evidence
 
