@@ -487,9 +487,40 @@ function renderRouting(d) {
 }
 
 const OPTIMIZE_BTN_TITLE = "冷/热模型全部收敛到市场最优；10 分钟冷却";
+const OPTIMIZE_LABEL = "全部优化";
+const OPTIMIZE_CONFIRM_LABEL = "确认全部优化";
+const OPTIMIZE_CONFIRM_MS = 5000;
+
+let optimizeModelTotal = 0;
+let optimizeConfirmTimer = null;
+let optimizeConfirmStatus = "";
+
+/** 全部优化是写操作：第一次点击只武装 5 秒确认窗，第二次才发请求。 */
+function resetOptimizeConfirm(trigger, statusEl) {
+  if (optimizeConfirmTimer) {
+    clearTimeout(optimizeConfirmTimer);
+    optimizeConfirmTimer = null;
+  }
+  if (trigger) {
+    if (trigger.dataset) delete trigger.dataset.confirm;
+    const label = trigger.querySelector?.(".btn-label") || null;
+    if (label) label.textContent = OPTIMIZE_LABEL;
+  }
+  if (statusEl) statusEl.textContent = optimizeConfirmStatus;
+  optimizeConfirmStatus = "";
+}
+
+/** 待优化模型数：优先数页面上的手动按钮，回退到最近一次渲染的模型数。 */
+function optimizeModelTotalCount() {
+  const viaDom = typeof document !== "undefined" && typeof document.querySelectorAll === "function"
+    ? document.querySelectorAll("button[data-optimize]").length
+    : 0;
+  return viaDom || optimizeModelTotal;
+}
 
 /** 全部优化按钮：冷却/进行中置灰，否则恢复可点；不改 label 文案。 */
 function renderOptimizeButton(d) {
+  optimizeModelTotal = Object.keys(d?.routing?.byModel || {}).length;
   const btn = typeof document !== "undefined" ? document.getElementById("optimize") : null;
   if (!btn) return;
   const opt = d.optimize || {};
@@ -709,6 +740,32 @@ export async function optimizeRoutes(models = [], f = defaultFetch, trigger = nu
       : "正在优化，请等待完成";
     if (statusEl) statusEl.textContent = msg;
     return;
+  }
+  if (trigger && trigger.id === "optimize") {
+    if (trigger.dataset?.confirm === "1") {
+      // 确认窗内第二次点击：撤掉提示，走正常优化路径。
+      resetOptimizeConfirm(trigger, statusEl);
+    } else {
+      // 重新武装前清掉旧计时器，但保留当前状态文案作为回滚值。
+      if (optimizeConfirmTimer) {
+        clearTimeout(optimizeConfirmTimer);
+        optimizeConfirmTimer = null;
+      }
+      if (trigger.dataset) trigger.dataset.confirm = "1";
+      const label = trigger.querySelector?.(".btn-label") || null;
+      if (label) label.textContent = OPTIMIZE_CONFIRM_LABEL;
+      if (statusEl) {
+        optimizeConfirmStatus = statusEl.textContent || "";
+        statusEl.textContent = `将优化全部 ${optimizeModelTotalCount()} 个模型；5 秒内再次点击确认`;
+      }
+      optimizeConfirmTimer = setTimeout(() => {
+        optimizeConfirmTimer = null;
+        if (trigger.dataset?.confirm !== "1") return;
+        resetOptimizeConfirm(trigger, statusEl);
+      }, OPTIMIZE_CONFIRM_MS);
+      optimizeConfirmTimer?.unref?.();
+      return;
+    }
   }
   if (optimizeInFlight) return;
   optimizeInFlight = true;

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.4] - 2026-12-03
+
+### Added
+
+- Two-step confirmation for **全部优化**: the first click arms a 5-second confirmation and estimates the model count; the second click performs the write. Per-model optimization stays immediate.
+- `docs/GLOSSARY.md`: `S`, pool vs market, deviation/replacement gain, Pareto boundary, snapshot freshness, and optimize cooldown.
+- `dotai/docs/INDEX.md` now points product documentation to the public plugin docs and marks root `a6api-*` files as internal engineering records.
+
+### Changed
+
+- README and FEATURES chart description now states aggregate counts only; selected chips keep the only per-channel identity.
+
 ## [0.3.3] - 2026-12-03
 
 Release theme: the routing chart now reports aggregate counts instead of per-channel identity, optimize cooldowns are visible before a click, and a partial optimize write is reported as a failure rather than a success.

@@ -366,6 +366,195 @@ describe("a6api-router/page/app.js optimize cooldown", () => {
   });
 });
 
+describe("a6api-router/page/app.js all-optimize confirmation", () => {
+  const stubPage = (models = ["model-a", "model-b"]) => {
+    const els = new Map();
+    const events = [];
+    const get = (id) => {
+      if (!els.has(id)) {
+        const attrs = new Map();
+        const label = { textContent: "全部优化" };
+        const el = {
+          id,
+          textContent: "",
+          innerHTML: "",
+          title: "",
+          dataset: {},
+          classList: { add() {}, remove() {} },
+          setAttribute: (k, v) => attrs.set(k, String(v)),
+          getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+          removeAttribute: (k) => attrs.delete(k),
+          addEventListener: (ev, fn) => events.push({ id, ev, fn }),
+          querySelector: (sel) => (id === "optimize" && sel === ".btn-label" ? label : null),
+          querySelectorAll: () => [],
+        };
+        el.label = label;
+        els.set(id, el);
+      }
+      return els.get(id);
+    };
+    const routingButtons = models.map((m) => ({ dataset: { optimize: m } }));
+    return {
+      get,
+      events,
+      doc: {
+        getElementById: get,
+        querySelector: () => null,
+        querySelectorAll: (sel) => (sel === "button[data-optimize]" ? routingButtons : []),
+      },
+    };
+  };
+
+  const makeFetch = () => {
+    const calls = [];
+    const env = {
+      ok: true,
+      stale: false,
+      imported_at: "2026-12-03T00:00:00.000Z",
+      source: { kind: "local-snapshot", age_s: 3, stale: false },
+      data: {
+        routing: {
+          byModel: {
+            "model-a": { verdict: "optimal", health: "ok", mode: "pool", memberCount: 2 },
+            "model-b": { verdict: "optimal", health: "ok", mode: "pool", memberCount: 2 },
+          },
+        },
+        optimize: { cooldown_s: 600, busy: false, all_remaining_s: 0, models: {} },
+      },
+    };
+    const f = async (url) => {
+      calls.push(String(url));
+      const body = String(url).includes("/api/status") ? env : { ok: true, data: {} };
+      return { ok: true, status: 200, json: async () => body };
+    };
+    return { calls, f, optimizeCalls: () => calls.filter((u) => u.includes("/api/optimize")) };
+  };
+
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  it("arms on the first all-models click and sends exactly one request on the second", async () => {
+    const stub = stubPage();
+    const { f, optimizeCalls } = makeFetch();
+    const prev = globalThis.document;
+    globalThis.document = stub.doc;
+    try {
+      boot(f, { setInterval: () => 0 });
+      await flush();
+      const click = stub.events.find((e) => e.id === "optimize" && e.ev === "click");
+      const all = stub.get("optimize");
+      const status = stub.get("optimize-status");
+
+      click.fn();
+      expect(optimizeCalls()).toHaveLength(0);
+      expect(all.dataset.confirm).toBe("1");
+      expect(all.label.textContent).toBe("确认全部优化");
+      expect(status.textContent).toBe("将优化全部 2 个模型；5 秒内再次点击确认");
+
+      click.fn();
+      await flush();
+      expect(optimizeCalls()).toHaveLength(1);
+      expect(all.dataset.confirm).toBeUndefined();
+      expect(all.label.textContent).toBe("全部优化");
+    } finally {
+      if (prev === undefined) delete globalThis.document;
+      else globalThis.document = prev;
+    }
+  });
+
+  it("resets the armed label and status when the 5s window lapses without a request", async () => {
+    const stub = stubPage();
+    const { f, optimizeCalls } = makeFetch();
+    const prev = globalThis.document;
+    const realSetTimeout = globalThis.setTimeout;
+    let armed = null;
+    globalThis.setTimeout = (fn, ms, ...rest) => {
+      if (ms === 5000) {
+        armed = fn;
+        const handle = realSetTimeout(() => {}, 60000);
+        handle.unref?.();
+        return handle;
+      }
+      return realSetTimeout(fn, ms, ...rest);
+    };
+    globalThis.document = stub.doc;
+    try {
+      boot(f, { setInterval: () => 0 });
+      await new Promise((r) => realSetTimeout(r, 0));
+      const click = stub.events.find((e) => e.id === "optimize" && e.ev === "click");
+      const all = stub.get("optimize");
+      click.fn();
+      expect(typeof armed).toBe("function");
+      expect(all.dataset.confirm).toBe("1");
+
+      armed();
+      expect(all.dataset.confirm).toBeUndefined();
+      expect(all.label.textContent).toBe("全部优化");
+      expect(stub.get("optimize-status").textContent).toBe("");
+      expect(optimizeCalls()).toHaveLength(0);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      if (prev === undefined) delete globalThis.document;
+      else globalThis.document = prev;
+    }
+  });
+
+  it("cooldown guard wins: a disabled all-models click never arms confirmation", async () => {
+    const stub = stubPage();
+    const { f, optimizeCalls } = makeFetch();
+    const prev = globalThis.document;
+    globalThis.document = stub.doc;
+    try {
+      boot(f, { setInterval: () => 0 });
+      await flush();
+      const all = stub.get("optimize");
+      all.setAttribute("aria-disabled", "true");
+      all.dataset.cooldown = "240";
+      const click = stub.events.find((e) => e.id === "optimize" && e.ev === "click");
+
+      click.fn();
+      await flush();
+      expect(optimizeCalls()).toHaveLength(0);
+      expect(all.dataset.confirm).toBeUndefined();
+      expect(all.label.textContent).toBe("全部优化");
+      expect(stub.get("optimize-status").textContent).toBe("冷却中，4 分钟后可再试");
+    } finally {
+      if (prev === undefined) delete globalThis.document;
+      else globalThis.document = prev;
+    }
+  });
+
+  it("per-model click still sends immediately", async () => {
+    const stub = stubPage();
+    const { f, optimizeCalls } = makeFetch();
+    const prev = globalThis.document;
+    globalThis.document = stub.doc;
+    try {
+      boot(f, { setInterval: () => 0 });
+      await flush();
+      const click = stub.events.find((e) => e.id === "routing" && e.ev === "click");
+      const btn = {
+        dataset: { optimize: "model-b" },
+        classList: { add() {}, remove() {} },
+        getAttribute: () => null,
+        setAttribute() {},
+        removeAttribute() {},
+        querySelector: () => null,
+      };
+      click.fn({
+        target: { closest: (sel) => (sel === "button[data-optimize]" ? btn : null) },
+        preventDefault() {},
+        stopPropagation() {},
+      });
+      await flush();
+      expect(optimizeCalls()).toHaveLength(1);
+      expect(optimizeCalls()[0]).toContain("models=model-b");
+    } finally {
+      if (prev === undefined) delete globalThis.document;
+      else globalThis.document = prev;
+    }
+  });
+});
+
 describe("a6api-router/page/app.js cooldown source contract", () => {
   const src = readFileSync(join(import.meta.dir, "app.js"), "utf8");
 
