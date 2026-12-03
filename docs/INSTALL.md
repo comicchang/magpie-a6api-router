@@ -1,10 +1,10 @@
 # Install
 
-This guide installs the A6API Router plugin into **MacPi**. It does not install MacPi.
+This guide installs the A6API Router plugin into **Magpie**. It does not install Magpie.
 
-## 1. What MacPi is, and what it gives you
+## 1. What Magpie is, and what it gives you
 
-MacPi is the macOS app (CLI: `magpie`) that sits in front of your coding agents. It provides:
+Magpie is the macOS app (CLI: `magpie`) that sits in front of your coding agents. It provides:
 
 - **A local gateway** — one OpenAI-compatible endpoint (`127.0.0.1:3425/v1`) shared by every agent.
 - **A provider and account registry** — one place to sign in to model services and keep their keys.
@@ -13,11 +13,11 @@ MacPi is the macOS app (CLI: `magpie`) that sits in front of your coding agents.
 - **Per-agent model selection** — different models and effort levels per agent.
 - **A model catalog** — what each agent can see and choose.
 
-MacPi is a separate product. Install it from its own release channel and finish its first-run setup before continuing. This repository only adds an A6API page, a usage panel, and A6API automation to that host.
+Magpie is a separate product. Install it from its own release channel and finish its first-run setup before continuing. This repository only adds an A6API page, a usage panel, and A6API automation to that host.
 
 ## 2. What this plugin adds
 
-After the plugin is enabled, MacPi gains:
+After the plugin is enabled, Magpie gains:
 
 - an **A6API Router** page: catalog, quota, balances, channel market, cache/latency leaders, billing protection;
 - an **A6API Usage** panel: full per-model and per-account breakdown;
@@ -26,14 +26,14 @@ After the plugin is enabled, MacPi gains:
 - **multi-account fail-over** with cooldowns and strict credential isolation;
 - **a passive billing guard** with budget gates and circuit breakers.
 
-The plugin does not carry inference traffic. MacPi or a relay plugin remains the data plane.
+The plugin does not carry inference traffic. Magpie or a relay plugin remains the data plane.
 
 ## 3. Prerequisites
 
 | Requirement | Notes |
 |---|---|
 | macOS | The plugin is developed and tested on macOS. |
-| MacPi | Installed and signed in. The `magpie` CLI must be on `PATH`. |
+| Magpie | Installed and signed in. The `magpie` CLI must be on `PATH`. |
 | Python | 3.10 or newer. `python3 --version` must work. Set `MAGPIE_PYTHON` if you use a non-default interpreter. |
 | Node.js | 20 or newer for the plugin host. Bun is optional and only used for tests. |
 | A6API account | An inference key (`sk-...`) and one console credential (Bearer key, or session cookie + UID). |
@@ -46,13 +46,13 @@ cd magpie-a6api-router
 magpie plugin add "$PWD"
 ```
 
-Check that MacPi sees it:
+Check that Magpie sees it:
 
 ```bash
 magpie plugin list
 ```
 
-The display name comes from `package.json` → `magpie.name`, which is **A6API Router**. If your MacPi version shows the package name instead, use `magpie-a6api-router` in the commands below.
+The display name comes from `package.json` → `magpie.name`, which is **A6API Router**. If your Magpie version shows the package name instead, use `magpie-a6api-router` in the commands below.
 
 ## 5. Configure credentials
 
@@ -121,7 +121,7 @@ cp profiles/omp/models.yml.example profiles/omp/models.yml
 
 ## 7. Start and verify
 
-1. Open MacPi.
+1. Open Magpie.
 2. Reload or re-enable the plugin (`magpie plugin on "A6API Router"` is idempotent).
 3. Open the **A6API Router** page in the sidebar, or visit <http://127.0.0.1:3481/>.
 
@@ -171,7 +171,7 @@ git pull --ff-only
 magpie plugin update
 ```
 
-Restart or reload MacPi if the plugin host does not hot-reload. Your env file is outside the repository and is not touched.
+Restart or reload Magpie if the plugin host does not hot-reload. Your env file is outside the repository and is not touched.
 
 ## 10. Uninstall
 

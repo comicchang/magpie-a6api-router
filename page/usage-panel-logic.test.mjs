@@ -382,3 +382,30 @@ describe("a6api-router/page/app.js cooldown source contract", () => {
     expect(guard).toBeLessThan(optimize.indexOf("optimizeInFlight = true"));
   });
 });
+
+describe("a6api-router/page/app.js route chart aggregate contract", () => {
+  const src = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+
+  it("routeScatter aggregates selected/not-selected/ineligible counts and carries them in <desc>", () => {
+    const scatter = src.slice(src.indexOf("function routeScatter("), src.indexOf("function poolChips("));
+    expect(scatter).toContain("notSelected");
+    expect(scatter).toContain("badSelected");
+    expect(scatter).toContain("<desc>");
+    expect(scatter).toContain("aria-label=\"${esc(chartSummary)}\"");
+  });
+
+  it("routeScatter base points and selected rings carry no per-channel title or label", () => {
+    const scatter = src.slice(src.indexOf("function routeScatter("), src.indexOf("function poolChips("));
+    const dots = scatter.slice(scatter.indexOf("const dots = ordered.map"), scatter.indexOf('}).join("");'));
+    expect(dots).not.toContain("<title>");
+    expect(dots).not.toContain("plot-label");
+    expect(scatter).not.toContain("<title>");
+  });
+
+  it("poolChips keeps only the selected channel id and cost/TTFT", () => {
+    const chips = src.slice(src.indexOf("function poolChips("), src.indexOf("function renderRouting("));
+    expect(chips).toContain("<b>#${esc(m.channel)}</b>");
+    expect(chips).not.toContain("<title>");
+    expect(chips).not.toContain("supplierShort");
+  });
+});

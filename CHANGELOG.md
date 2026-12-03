@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.3] - 2026-12-03
+
+Release theme: the routing chart now reports aggregate counts instead of per-channel identity, optimize cooldowns are visible before a click, and a partial optimize write is reported as a failure rather than a success.
+
+### Added
+
+- Routing chart summary counts: market channels, selected channels, channels not selected or missing coordinates, and any ineligible channel found in the pool. Channel IDs and per-point hover tooltips are gone; the chart is read at a glance.
+- `/api/status.optimize`: account-scoped cooldown state (`cooldown_s`, `busy`, `all_remaining_s`, per-model remaining) on status-bearing responses. The page now disables per-model and all-model optimize buttons during cooldown/busy instead of discovering the state after a click.
+- Documented the `optimize` response contract and the `optimize.json` ledger in `docs/ARCHITECTURE.md` and `docs/CONFIGURATION.md`.
+
+### Changed
+
+- Routing detail is one distribution: grey market quotes, blue selected channels, and one gold cost/TTFT Pareto boundary. Eligibility colors, dual frontiers, pool-best stars, and quadrant shading are removed.
+- Status, reasons, and the optimize action are one block; routing and health reasons are merged into readable Chinese text.
+- Branding is unified to **Magpie** everywhere; earlier spellings were input-method artifacts.
+
+### Fixed
+
+- An optimize apply that exits non-zero no longer reports success. Partial writes return `partial: true`, refresh the snapshot, and do not consume the success cooldown.
+- Optimize runs are single-flight across the plugin process and bound to the snapshot's account to avoid cross-account writes.
+
 ## [0.3.2] - 2026-12-03
 
 ### Fixed

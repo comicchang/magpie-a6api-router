@@ -38,7 +38,7 @@ Per model:
 - verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` `deviated` (displayed as optimizable), missing evidence unknown;
 - health: `ok`, `partial` (a member is absent from the market snapshot or currently ineligible), `empty`, `unknown`;
 - reasons include health evidence (member missing from market, ineligible member, empty pool, unreadable member face) and routing evidence (market-best channel not in pool, pool order not converged, score incomplete); the page merges them into one readable status line.
-- expand a model for a 2D distribution: grey dots = all quotable supplier channels, blue rings = current pool selections, gold curve = cost/TTFT Pareto frontier. Eligibility colors, pool-best stars, and separate eligible/pool frontiers are intentionally omitted. Chips list only the selected channels, cost, and TTFT.
+- expand a model for an aggregate 2D distribution: grey dots = all quotable channels, blue rings = current pool selections, gold curve = cost/TTFT Pareto frontier. The chart answers only four aggregate questions — how many quotes have coordinates, how many are selected, how many are not selected or missing coordinates, and whether any ineligible channel slipped into the pool — via the header line and SVG `<desc>`/`aria-label`. Eligibility colors, per-channel tooltips or labels, pool-best stars, and separate eligible/pool frontiers are intentionally omitted. Chips list only the selected channel id, cost, and TTFT.
 
 The score is the unified composite `S` from `rank_candidates`, the same function that drives pool decisions. The four-pillar `rank_channels` diagnostic is a separate plan/pin view and does not set the dashboard score. The page formats `S`; it does not recompute it.
 
@@ -95,4 +95,4 @@ Scheduled stages:
 
 ## 7. Scope
 
-The plugin observes, ranks, and configures A6API. It does not proxy inference traffic, store prompts, or replace MacPi's gateway.
+The plugin observes, ranks, and configures A6API. It does not proxy inference traffic, store prompts, or replace Magpie's gateway.

@@ -2,13 +2,13 @@
 
 [中文](README.zh-CN.md) · [Install](docs/INSTALL.md) · [Configuration](docs/CONFIGURATION.md) · [Features](docs/FEATURES.md) · [Algorithms](docs/ALGORITHMS.md) · [Architecture](docs/ARCHITECTURE.md) · [Operations](docs/OPERATIONS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Agent install](docs/AGENT-INSTALL.md)
 
-A **MacPi** plugin for A6API: market intelligence, route-deviation analysis, and real usage evidence in one local dashboard.
+A **Magpie** plugin for A6API: market intelligence, route-deviation analysis, and real usage evidence in one local dashboard.
 
 ![A6API Router dashboard](docs/assets/dashboard.png)
 
 *Screenshot uses synthetic demo data.*
 
-> **MacPi** is the macOS app (CLI: `magpie`) that puts every coding agent behind one local OpenAI-compatible gateway. It hosts providers and plugins, keeps accounts signed in, records usage, and selects models per agent. MacPi is installed separately. This repository is a plugin, not a MacPi installer.
+> **Magpie** is the macOS app (CLI: `magpie`) that puts every coding agent behind one local OpenAI-compatible gateway. It hosts providers and plugins, keeps accounts signed in, records usage, and selects models per agent. Magpie is installed separately. This repository is a plugin, not a Magpie installer.
 
 ---
 
@@ -29,7 +29,7 @@ The dashboard is organized around what you actually need to decide:
 - current pool's best channel vs the best eligible channel in the whole market;
 - deviation ratio `S_pool / S_opt` (shown as ×), gap `g = ratio - 1`, `gapPct = g × 100`, replacement gain `R = 1 - S_opt / S_pool`;
 - verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` deviated (shown as “optimizable”), missing evidence unknown;
-- expand a model for a 2D view: grey dots = supplier channel quotes, blue rings = current pool selections, gold curve = cost/TTFT Pareto frontier; chips list only the selected channels, cost, and TTFT.
+- expand a model for an aggregate 2D view: grey dots = quotable channels, blue rings = current pool selections, gold curve = cost/TTFT Pareto frontier. The chart header and `<desc>` report only totals: quotable quotes, selected, not selected, members missing coordinates, and ineligible channels that slipped into the pool. Per-channel tooltips and labels are omitted; chips carry only the selected channel id, cost, and TTFT.
 
 ### 3. What did we actually call?
 
@@ -42,7 +42,7 @@ The supporting design is in [docs/FEATURES.md](docs/FEATURES.md) and [docs/ALGOR
 
 ---
 
-## What MacPi gives you
+## What Magpie gives you
 
 - one local gateway (`127.0.0.1:3425/v1`) for every agent;
 - a provider and account registry;
@@ -60,19 +60,19 @@ The supporting design is in [docs/FEATURES.md](docs/FEATURES.md) and [docs/ALGOR
 - **Multi-account fail-over** — ordered accounts, cooldowns, strict credential isolation.
 - **Billing protection** — passive event ledger, budget gates, circuits, runway alerts.
 
-The plugin does not proxy inference traffic. MacPi or your relay plugin remains the data plane.
+The plugin does not proxy inference traffic. Magpie or your relay plugin remains the data plane.
 
 ---
 
 ## Quick start
 
-Prerequisites: macOS, MacPi installed, Python 3.10+, Node.js 20+ (Bun only for tests).
+Prerequisites: macOS, Magpie installed, Python 3.10+, Node.js 20+ (Bun only for tests).
 
 ```bash
 git clone https://github.com/comicchang/magpie-a6api-router.git
 cd magpie-a6api-router
 
-# 1. Install the plugin into MacPi
+# 1. Install the plugin into Magpie
 magpie plugin add "$PWD"
 
 # 2. Create a private env file
@@ -82,10 +82,10 @@ $EDITOR ~/.config/magpie/a6api.env          # fill A6API_API_KEY and console aut
 # 3. Point the plugin at it
 magpie plugin options "A6API Router" '{"port":3481,"envFile":"'"$HOME"'/.config/magpie/a6api.env"}'
 
-# 4. Open MacPi and reload the plugin
+# 4. Open Magpie and reload the plugin
 ```
 
-Open the **A6API Router** page in MacPi, or <http://127.0.0.1:3481/>. The page shows local state immediately; the scheduler refreshes the snapshot in the background. The refresh button runs the same read-only snapshot job immediately.
+Open the **A6API Router** page in Magpie, or <http://127.0.0.1:3481/>. The page shows local state immediately; the scheduler refreshes the snapshot in the background. The refresh button runs the same read-only snapshot job immediately.
 
 Full instructions: [docs/INSTALL.md](docs/INSTALL.md).
 
@@ -124,7 +124,7 @@ Full reference: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 ## How it works
 
 ```text
-MacPi host
+Magpie host
   └─ A6API Router plugin (index.mjs)
        ├─ local HTTP server 127.0.0.1:3481
        │    ├─ GET  /api/status              local snapshot only
@@ -174,7 +174,7 @@ Full formulas and thresholds: [docs/ALGORITHMS.md](docs/ALGORITHMS.md).
 ## Safety model
 
 - HTTP server binds `127.0.0.1`, checks `Host` and `Origin`, requires CSRF on writes.
-- Secrets stay in the env file or MacPi's account store; never in market caches, score caches, or logs.
+- Secrets stay in the env file or Magpie's account store; never in market caches, score caches, or logs.
 - State and cache files are atomic and `0600`.
 - `DOTAI_A6_ROUTE_APPLY=0` keeps route-members/quarantine writes read-only; billing-guard has its own executor gate (`--apply --enable-executors` plus `~/.cache/dotai/billing-guard.executors-on`). `scheduleOff` stops the scheduler; `~/.cache/dotai/billing-guard.disabled` stops billing actions.
 - Kill switches: `~/.cache/dotai/a6api-maintenance.disabled`, `~/.cache/dotai/billing-guard.disabled`.

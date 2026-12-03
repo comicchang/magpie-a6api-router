@@ -16,7 +16,7 @@ Include the affected version, the command or page, the observed behavior, and th
 
 ## Secrets
 
-- Credentials live in the private env file or MacPi's account store.
+- Credentials live in the private env file or Magpie's account store.
 - Market snapshots, score caches, billing ledgers, and logs never contain keys, cookies, or account IDs.
 - CLI output masks secrets.
 

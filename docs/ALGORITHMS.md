@@ -8,7 +8,7 @@ Three evidence families never mix:
 
 | Family | Source | Used for |
 |---|---|---|
-| `route_event` | MacPi routing logs | request counts, latency, failures, served-model identity |
+| `route_event` | Magpie routing logs | request counts, latency, failures, served-model identity |
 | `charge_event` | A6API charge snapshot | settled spend, request charges, price evidence |
 | `price_observation` | relay observations and market snapshots | listed prices only |
 

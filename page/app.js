@@ -322,12 +322,6 @@ function paretoFrontier(points) {
   return front;
 }
 
-function supplierShort(c) {
-  const raw = String(c?.desc || c?.supplier || "").trim();
-  if (!raw || /^Channel ID\s+\d+$/i.test(raw)) return "";
-  return raw.length > 12 ? `${raw.slice(0, 12)}…` : raw;
-}
-
 /** 单模型 2D 证据图：x=有效成本（越左越便宜），y=首字延迟（越下越快）。
  *  只保留三种信息：报价分布、当前已选中、成本/首字最优边界。 */
 function routeScatter(model, r, channels) {
@@ -355,7 +349,9 @@ function routeScatter(model, r, channels) {
 
   const pool = new Set((r.members || []).map((m) => Number(m.channel)));
   const selected = pts.filter((c) => pool.has(Number(c.channel)));
+  const notSelected = Math.max(0, pts.length - selected.length);
   const missing = Math.max(0, (r.members || []).length - selected.length);
+  const badSelected = selected.filter((c) => c.eligible === false).length;
   const frontier = paretoFrontier(pts);
   const frontierPath = frontier.length > 1
     ? `M ${frontier.map((c) => `${xOf(c.x).toFixed(1)} ${yOf(c.y).toFixed(1)}`).join(" L ")}`
@@ -372,25 +368,25 @@ function routeScatter(model, r, channels) {
     ...yTicks.map((v) => `<line x1="${L}" y1="${yOf(v).toFixed(1)}" x2="${L + pw}" y2="${yOf(v).toFixed(1)}" />`),
   ].join("");
 
-  let poolLabelIndex = 0;
   const dots = ordered.map((c) => {
-    const cid = Number(c.channel);
-    const isPool = pool.has(cid);
+    const isPool = pool.has(Number(c.channel));
     const x = xOf(c.x).toFixed(1), y = yOf(c.y).toFixed(1);
-    const labelOffset = isPool ? (poolLabelIndex++ % 2) * 11 : 0;
-    const title = `#${c.channel} ${c.desc || c.supplier || ""} · 成本 ${fmtScore(c.effCost)} · 首字 ${fmtMs(c.ttft)} · 分 ${fmtScore(c.score)}`;
     return `<g class="plot-p ${isPool ? "pool" : "base"}">
       ${isPool ? `<circle class="plot-halo" cx="${x}" cy="${y}" r="7" />` : ""}
-      <circle class="plot-dot" cx="${x}" cy="${y}" r="${isPool ? 3.4 : 2.6}"><title>${esc(title)}</title></circle>
-      ${isPool ? `<text class="plot-label" x="${(Number(x) + 7).toFixed(1)}" y="${(Number(y) - 5 - labelOffset).toFixed(1)}">#${esc(c.channel)}</text>` : ""}
+      <circle class="plot-dot" cx="${x}" cy="${y}" r="${isPool ? 3.4 : 2.6}" />
     </g>`;
   }).join("");
 
+  const chartSummary = `可报价 ${total} 个，可落点 ${pts.length} 个，已选中 ${selected.length}，未选中 ${notSelected}`
+    + `${missing ? `，缺坐标 ${missing}` : ""}${badSelected ? `，混入不合格 ${badSelected}` : ""}`
+    + `；金色折线为成本×首字 Pareto 边界，越靠左下越便宜越快。`;
+
   return `<div class="scatter-wrap">
-    <div class="scatter-head"><b>${esc(model)}</b><span>${pts.length}${total !== pts.length ? `/${total}` : ""} 个可落点报价（不筛资格） · 已选中 ${selected.length}${missing ? `（${missing} 个缺少坐标）` : ""} · 前沿 = 成本×首字 Pareto（非综合分）</span>
+    <div class="scatter-head"><b>${esc(model)}</b><span>可报价 ${total} 个 · 可落点 ${pts.length} · 已选中 ${selected.length} · 未选中 ${notSelected}${missing ? ` · 缺坐标 ${missing}` : ""}${badSelected ? ` · 混入不合格 ${badSelected}` : ""} · 前沿 = 成本×首字 Pareto（非综合分）</span>
       <span class="plot-legend"><i class="lg base"></i>报价 <i class="lg ring"></i>已选中 <i class="lg line best"></i>Pareto 边界</span>
     </div>
-    <svg class="scatter" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(model)} 报价分布、已选中与最优边界">
+    <svg class="scatter" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(chartSummary)}">
+      <desc>${esc(chartSummary)}</desc>
       <g class="plot-grid">${grid}</g>
       <path class="plot-frontier best" d="${frontierPath}" />${frontierPoint}
       <g class="plot-axis">
@@ -412,8 +408,8 @@ function poolChips(r, channels) {
   if (!members.length) return `<div class="route-hint">池内暂无成员。</div>`;
   return `<div class="pool-chips">${members.map((m) => {
     const c = byChannel.get(Number(m.channel));
-    return `<span class="pool-chip" title="${esc(c ? (c.desc || c.supplier || "") : "无市场数据")}">
-      <b>#${esc(m.channel)}</b> ${supplierShort(c) ? `<span>${esc(supplierShort(c))}</span>` : ""}
+    return `<span class="pool-chip">
+      <b>#${esc(m.channel)}</b>
       ${c ? `<span>${fmtScore(c.effCost)} · ${fmtMs(c.ttft)}</span>` : `<span class="muted">无市场数据</span>`}
     </span>`;
   }).join("")}</div>`;

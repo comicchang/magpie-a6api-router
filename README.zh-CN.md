@@ -2,13 +2,13 @@
 
 [English](README.md) · [安装](docs/INSTALL.zh-CN.md) · [配置](docs/CONFIGURATION.md) · [功能](docs/FEATURES.md) · [算法](docs/ALGORITHMS.md) · [架构](docs/ARCHITECTURE.md) · [运维](docs/OPERATIONS.md) · [排障](docs/TROUBLESHOOTING.md) · [Agent 一键安装](docs/AGENT-INSTALL.md)
 
-**MacPi** 的 A6API 插件：一个本地看板，回答三个问题——市场怎么样、我们的路由离最优差多少、实际调用走了哪些渠道。
+**Magpie** 的 A6API 插件：一个本地看板，回答三个问题——市场怎么样、我们的路由离最优差多少、实际调用走了哪些渠道。
 
 ![A6API Router 看板](docs/assets/dashboard.png)
 
 *截图为合成演示数据。*
 
-> **MacPi** 是 macOS 上的模型网关应用（命令行入口 `magpie`）。它把各个编码 Agent 统一接到本机 OpenAI 兼容网关，托管供应商与插件、保存账号登录态、记录用量，并按 Agent 选择模型。MacPi 由用户自行安装；本仓库只提供插件。
+> **Magpie** 是 macOS 上的模型网关应用（命令行入口 `magpie`）。它把各个编码 Agent 统一接到本机 OpenAI 兼容网关，托管供应商与插件、保存账号登录态、记录用量，并按 Agent 选择模型。Magpie 由用户自行安装；本仓库只提供插件。
 
 ---
 
@@ -40,7 +40,7 @@
 
 ---
 
-## MacPi 负责什么
+## Magpie 负责什么
 
 - 本机统一网关 `127.0.0.1:3425/v1`；
 - 供应商与账号注册表；
@@ -58,19 +58,19 @@
 - **多账号容灾**：有序账号、冷却、自动切换、严格凭据隔离。
 - **账单防护**：被动事件账本、预算闸、熔断、runway 告警。
 
-插件不代理推理流量。数据面仍由 MacPi（或 relay 插件）负责。
+插件不代理推理流量。数据面仍由 Magpie（或 relay 插件）负责。
 
 ---
 
 ## 快速开始
 
-前置条件：macOS、已安装 MacPi、Python 3.10+、Node.js 20+（Bun 只用于测试）。
+前置条件：macOS、已安装 Magpie、Python 3.10+、Node.js 20+（Bun 只用于测试）。
 
 ```bash
 git clone https://github.com/comicchang/magpie-a6api-router.git
 cd magpie-a6api-router
 
-# 1. 把插件装进 MacPi
+# 1. 把插件装进 Magpie
 magpie plugin add "$PWD"
 
 # 2. 建私有环境文件
@@ -80,10 +80,10 @@ $EDITOR ~/.config/magpie/a6api.env          # 填 A6API_API_KEY 和控制台凭�
 # 3. 让插件读取它
 magpie plugin options "A6API Router" '{"port":3481,"envFile":"'"$HOME"'/.config/magpie/a6api.env"}'
 
-# 4. 打开 MacPi，重载插件
+# 4. 打开 Magpie，重载插件
 ```
 
-在 MacPi 侧边栏打开 **A6API Router**，或访问 <http://127.0.0.1:3481/>。页面立即显示本地快照；后台每 10 分钟刷新。页面上的刷新按钮会立即跑一次同样的只读快照任务。
+在 Magpie 侧边栏打开 **A6API Router**，或访问 <http://127.0.0.1:3481/>。页面立即显示本地快照；后台每 10 分钟刷新。页面上的刷新按钮会立即跑一次同样的只读快照任务。
 
 完整说明见 [docs/INSTALL.zh-CN.md](docs/INSTALL.zh-CN.md)。
 
@@ -122,7 +122,7 @@ A6API_ACTIVE_MODEL_WINDOW_S=21600
 ## 工作方式
 
 ```text
-MacPi 宿主
+Magpie 宿主
   └─ A6API Router 插件（index.mjs）
        ├─ 本机 HTTP 服务 127.0.0.1:3481
        │    ├─ GET  /api/status              只读本地快照
@@ -172,7 +172,7 @@ R = 1 - S_opt / S_pool = g / (1 + g)    # 替换收益
 ## 安全边界
 
 - HTTP 服务只监听 `127.0.0.1`，校验 `Host`、`Origin`，写操作需要 CSRF token。
-- 密钥只存在环境文件或 MacPi 账号存储中，不写入市场缓存、评分缓存或日志。
+- 密钥只存在环境文件或 Magpie 账号存储中，不写入市场缓存、评分缓存或日志。
 - 状态与缓存文件原子写，权限 `0600`。
 - `DOTAI_A6_ROUTE_APPLY=0` 只关闭成员/渠道封禁写入；账单防护另有执行器闸（`--apply --enable-executors` + `~/.cache/dotai/billing-guard.executors-on`）。`scheduleOff` 停调度器；`~/.cache/dotai/billing-guard.disabled` 停账单动作。
 - kill switch：`~/.cache/dotai/a6api-maintenance.disabled`、`~/.cache/dotai/billing-guard.disabled`。

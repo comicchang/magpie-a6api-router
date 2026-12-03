@@ -1,11 +1,11 @@
 # Architecture
 
-The plugin is a MacPi host module plus a Python engine. The host owns the page, the local HTTP server, and the scheduler; the engine owns accounts, market data, ranking, pool writes, and billing evidence.
+The plugin is a Magpie host module plus a Python engine. The host owns the page, the local HTTP server, and the scheduler; the engine owns accounts, market data, ranking, pool writes, and billing evidence.
 
 ## 1. Components
 
 ```text
-MacPi host
+Magpie host
   └─ index.mjs                         plugin entry
        ├─ local HTTP server            127.0.0.1:3481
        ├─ page/                        dashboard and usage panel

@@ -1,10 +1,10 @@
 # 安装
 
-本文把 A6API Router 插件装进 **MacPi**。本文不安装 MacPi。
+本文把 A6API Router 插件装进 **Magpie**。本文不安装 Magpie。
 
-## 1. MacPi 是什么，它提供什么
+## 1. Magpie 是什么，它提供什么
 
-MacPi 是 macOS 上的模型网关应用（命令行入口 `magpie`），位于编码 Agent 和模型服务之间：
+Magpie 是 macOS 上的模型网关应用（命令行入口 `magpie`），位于编码 Agent 和模型服务之间：
 
 - **本机网关**：一个 OpenAI 兼容入口 `127.0.0.1:3425/v1`，所有 Agent 共用。
 - **供应商与账号注册表**：集中登录模型服务、保存密钥。
@@ -13,11 +13,11 @@ MacPi 是 macOS 上的模型网关应用（命令行入口 `magpie`），位于�
 - **按 Agent 选模型**：不同 Agent 使用不同模型和思考强度。
 - **模型目录**：决定每个 Agent 能看到哪些模型。
 
-MacPi 是独立产品，请先从它自己的发布渠道安装并完成首次设置。本仓库只给它增加一个 A6API 页面、一个用量面板和 A6API 自动化。
+Magpie 是独立产品，请先从它自己的发布渠道安装并完成首次设置。本仓库只给它增加一个 A6API 页面、一个用量面板和 A6API 自动化。
 
 ## 2. 这个插件补什么
 
-启用后，MacPi 增加：
+启用后，Magpie 增加：
 
 - **A6API Router 页面**：目录、配额、余额、渠道市场、缓存/延迟排行、账单防护。
 - **A6API 用量面板**：按模型和账号拆分完整用量。
@@ -26,14 +26,14 @@ MacPi 是独立产品，请先从它自己的发布渠道安装并完成首次�
 - **多账号容灾**：冷却、自动切换、严格凭据隔离。
 - **被动账单防护**：预算闸、熔断、余额 runway 告警。
 
-插件不承载推理流量。数据面仍由 MacPi（或 relay 插件）负责。
+插件不承载推理流量。数据面仍由 Magpie（或 relay 插件）负责。
 
 ## 3. 前置条件
 
 | 条件 | 说明 |
 |---|---|
 | macOS | 当前只在 macOS 开发与验证。 |
-| MacPi | 已安装并登录；`magpie` 命令在 `PATH` 中。 |
+| Magpie | 已安装并登录；`magpie` 命令在 `PATH` 中。 |
 | Python | 3.10+；`python3 --version` 可用。非默认解释器用 `MAGPIE_PYTHON` 指定。 |
 | Node.js | 20+，插件宿主需要。Bun 只用于跑测试。 |
 | A6API 账号 | 推理 key（`sk-...`）和控制台凭据（Bearer key，或 session cookie + UID）。 |
@@ -46,13 +46,13 @@ cd magpie-a6api-router
 magpie plugin add "$PWD"
 ```
 
-确认 MacPi 看到它：
+确认 Magpie 看到它：
 
 ```bash
 magpie plugin list
 ```
 
-显示名来自 `package.json` 的 `magpie.name`，即 **A6API Router**。如果你的 MacPi 显示包名，用 `magpie-a6api-router` 代替下面命令里的显示名。
+显示名来自 `package.json` 的 `magpie.name`，即 **A6API Router**。如果你的 Magpie 显示包名，用 `magpie-a6api-router` 代替下面命令里的显示名。
 
 ## 5. 配置凭据
 
@@ -121,7 +121,7 @@ cp profiles/omp/models.yml.example profiles/omp/models.yml
 
 ## 7. 启动与验证
 
-1. 打开 MacPi。
+1. 打开 Magpie。
 2. 重载或重新启用插件（`magpie plugin on "A6API Router"` 是幂等的）。
 3. 在侧边栏打开 **A6API Router**，或访问 <http://127.0.0.1:3481/>。
 
@@ -171,7 +171,7 @@ git pull --ff-only
 magpie plugin update
 ```
 
-如果宿主没有热重载，重启或重载 MacPi。环境文件在仓库外，不会被覆盖。
+如果宿主没有热重载，重启或重载 Magpie。环境文件在仓库外，不会被覆盖。
 
 ## 10. 卸载
 

@@ -1,15 +1,15 @@
 # Agent install
 
-Copy one prompt below to a coding agent on the MacPi machine.
+Copy one prompt below to a coding agent on the Magpie machine.
 
 ## English prompt
 
 ```text
-You are installing the A6API Router plugin for MacPi (the `magpie` app).
+You are installing the A6API Router plugin for Magpie (the `magpie` app).
 
 Context:
-- MacPi is already installed. Do not install, bundle, restart, or modify MacPi itself.
-- This repository is a MacPi plugin, not a MacPi installer.
+- Magpie is already installed. Do not install, bundle, restart, or modify Magpie itself.
+- This repository is a Magpie plugin, not a Magpie installer.
 - The plugin never proxies inference traffic. It observes A6API, ranks channels, and maintains A6API pool state.
 
 Steps:
@@ -45,11 +45,11 @@ Safety:
 ## 中文提示词
 
 ```text
-你在 MacPi（命令行 `magpie`）机器上安装 A6API Router 插件。
+你在 Magpie（命令行 `magpie`）机器上安装 A6API Router 插件。
 
 背景：
-- MacPi 已经安装好。不要安装、打包、重启或修改 MacPi 本身。
-- 本仓库是 MacPi 插件，不是 MacPi 安装器。
+- Magpie 已经安装好。不要安装、打包、重启或修改 Magpie 本身。
+- 本仓库是 Magpie 插件，不是 Magpie 安装器。
 - 插件不代理推理流量，只观察 A6API、给渠道打分、维护 A6API 池状态。
 
 步骤：

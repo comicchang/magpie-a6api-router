@@ -22,4 +22,4 @@ body:
     id: env
     attributes:
       label: Environment
-      description: macOS version, MacPi version, Python version, Node version. Do not paste keys.
+      description: macOS version, Magpie version, Python version, Node version. Do not paste keys.

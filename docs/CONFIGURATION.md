@@ -1,6 +1,6 @@
 # Configuration
 
-All configuration is local. Secrets belong in an env file outside the repository or in MacPi's account store, never in this repository.
+All configuration is local. Secrets belong in an env file outside the repository or in Magpie's account store, never in this repository.
 
 ## 1. Plugin options
 
@@ -68,7 +68,7 @@ Example:
 
 Credential isolation is strict: a non-primary account never falls back to the legacy single-account variables.
 
-### MacPi account store
+### Magpie account store
 
 The plugin can also read `~/.config/magpie/plugin-auth.json`:
 
@@ -100,7 +100,7 @@ Override the path with `DOTAI_A6API_PLUGIN_AUTH_FILE`; disable merging with `DOT
 | `DOTAI_A6_OPTIMIZE_ALL_MODELS` | `0` | `1` ignores the active-model window and covers every configured model. |
 | `DOTAI_A6API_SCOPE_NO_MAGPIE` | `0` | `1` skips Magpie provider picks when resolving models. |
 
-If `A6API_MODELS` is unset, the engine reads `profiles/omp/models.yml` and takes `providers.A6API.models[].id`. If that file is absent, it falls back to MacPi's provider picks.
+If `A6API_MODELS` is unset, the engine reads `profiles/omp/models.yml` and takes `providers.A6API.models[].id`. If that file is absent, it falls back to Magpie's provider picks.
 
 ## 4. Endpoints and paths
 
@@ -156,7 +156,7 @@ Start from `routing-policy.example.json`. An empty `short_context_channels` map 
 | `DOTAI_A6_ROUTE_APPLY` | `1` | `0` keeps pool membership and quarantine stages read-only. |
 | `DOTAI_A6_JOBS` | `1` | `0` disables the scheduler. |
 | `DOTAI_A6_MAINT_BUDGET_S` | `1050` | Per-round maintenance budget. |
-| `DOTAI_A6API_DISABLE_PLUGIN_AUTH` | `0` | `1` ignores MacPi's `plugin-auth.json`. |
+| `DOTAI_A6API_DISABLE_PLUGIN_AUTH` | `0` | `1` ignores Magpie's `plugin-auth.json`. |
 
 Kill switches:
 
