@@ -76,6 +76,7 @@ Unknown evidence is marked `unknown`, not treated as good or bad. TTFT is the on
 ### Dashboard deviation
 
 The dashboard consumes the engine's final `S`; it never recomputes the score in JavaScript.
+The route-detail chart is a descriptive view, not another score: x = effective cost under the standard 100k-input + 4k-output workload, y = first-token latency (log scale), grey dots = all quotable channels, blue rings = current pool selections, and the gold curve = cost/TTFT Pareto frontier. The frontier does not include the composite `S`; use the routing table for `S`-based decisions.
 
 ```
 deviation = S_pool / S_opt              # ratio, compared with 1 and shown as ×

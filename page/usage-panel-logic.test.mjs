@@ -13,6 +13,7 @@ import {
   renderA6apiAccountsHtml,
   renderA6apiModelsHtml,
 } from "./usage-panel-logic.mjs";
+import { boot, formatOptimizeCooldown, load, optimizeRoutes } from "./app.js";
 
 describe("a6api-router/page/usage-panel-logic.mjs", () => {
   describe("sidecar domain usage (window.__MAGPIE_DOMAIN_USAGE__)", () => {
@@ -183,5 +184,201 @@ describe("a6api-router/page/usage-panel-logic.mjs", () => {
       expect(html).toContain(`<script src="http://127.0.0.1:3481/usage-data.js?domain=a6api"></script>`);
       expect(html).toContain(`<script src="usage-panel-logic.js"></script>`);
     });
+  });
+});
+
+describe("a6api-router/page/app.js optimize cooldown", () => {
+  it("formats remaining seconds into a short label and clamps invalid input", () => {
+    expect(formatOptimizeCooldown(0)).toBe("");
+    expect(formatOptimizeCooldown(-5)).toBe("");
+    expect(formatOptimizeCooldown(null)).toBe("");
+    expect(formatOptimizeCooldown(undefined)).toBe("");
+    expect(formatOptimizeCooldown("abc")).toBe("");
+    expect(formatOptimizeCooldown(1)).toBe("不到 1 分钟");
+    expect(formatOptimizeCooldown(59)).toBe("不到 1 分钟");
+    expect(formatOptimizeCooldown(60)).toBe("1 分钟");
+    expect(formatOptimizeCooldown(600)).toBe("10 分钟");
+    expect(formatOptimizeCooldown(3600)).toBe("1 小时");
+    expect(formatOptimizeCooldown(7200)).toBe("2 小时");
+    expect(formatOptimizeCooldown(3660)).toBe("2 小时");
+    expect(formatOptimizeCooldown(Infinity)).toBe("");
+    expect(formatOptimizeCooldown("")).toBe("");
+  });
+
+  it("shows cooldown before click and a disabled click never calls fetch", async () => {
+    const stubPage = () => {
+      const els = new Map();
+      const events = [];
+      const get = (id) => {
+        if (!els.has(id)) {
+          const attrs = new Map();
+          els.set(id, {
+            id,
+            textContent: "",
+            innerHTML: "",
+            title: "",
+            dataset: {},
+            classList: { add() {}, remove() {} },
+            setAttribute: (k, v) => attrs.set(k, String(v)),
+            getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+            removeAttribute: (k) => attrs.delete(k),
+            addEventListener: (ev, fn) => events.push({ id, ev, fn }),
+            querySelector: () => null,
+            querySelectorAll: () => [],
+          });
+        }
+        return els.get(id);
+      };
+      return {
+        get,
+        events,
+        doc: {
+          getElementById: get,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+        },
+      };
+    };
+
+    const env = {
+      ok: true,
+      stale: false,
+      imported_at: "2026-12-03T00:00:00.000Z",
+      source: { kind: "local-snapshot", age_s: 3, stale: false },
+      data: {
+        routing: {
+          byModel: {
+            "model-a": { verdict: "optimal", health: "ok", mode: "pool", memberCount: 2 },
+            "model-b": { verdict: "optimal", health: "ok", mode: "pool", memberCount: 2 },
+          },
+        },
+        optimize: {
+          cooldown_s: 600,
+          busy: false,
+          all_remaining_s: 240,
+          models: { "model-a": 600 },
+        },
+      },
+    };
+
+    const calls = [];
+    const f = async (url) => {
+      calls.push(String(url));
+      const body = String(url).includes("/api/status") ? env : { ok: true, data: {} };
+      return { ok: true, status: 200, json: async () => body };
+    };
+
+    const stub = stubPage();
+    const prev = globalThis.document;
+    globalThis.document = stub.doc;
+    try {
+      boot(f, { setInterval: () => 0 });
+      await new Promise((r) => setTimeout(r, 0));
+      const routeHtml = stub.get("routing").innerHTML;
+      expect(routeHtml).toContain('data-optimize="model-a"');
+      expect(routeHtml).toContain('aria-disabled="true"');
+      expect(routeHtml).toContain('data-cooldown="600"');
+      expect(routeHtml).toContain("冷却中，10 分钟后可再试");
+      // 未冷却的模型保持常规提示/动作
+      expect(routeHtml).toContain("点击手动优化 model-b");
+
+      const all = stub.get("optimize");
+      expect(all.getAttribute("aria-disabled")).toBe("true");
+      expect(all.title).toContain("4 分钟后可再试");
+
+      // 点击冷却中的模型按钮：只回显原因，不发请求
+      const btn = {
+        dataset: { optimize: "model-a", cooldown: "600" },
+        classList: { add() {}, remove() {} },
+        getAttribute: (k) => (k === "aria-disabled" ? "true" : null),
+        setAttribute() {},
+        removeAttribute() {},
+        querySelector: () => null,
+      };
+      const click = stub.events.find((e) => e.id === "routing" && e.ev === "click");
+      const before = calls.filter((u) => u.includes("/api/optimize")).length;
+      click.fn({
+        target: { closest: (sel) => (sel === "button[data-optimize]" ? btn : null) },
+        preventDefault() {},
+        stopPropagation() {},
+      });
+      expect(calls.filter((u) => u.includes("/api/optimize"))).toHaveLength(before);
+      expect(stub.get("optimize-status").textContent).toBe("冷却中，10 分钟后可再试");
+
+      // 直接调用同样短路；#optimize-status 缺失时也不抛
+      await optimizeRoutes(["model-a"], f, btn);
+      expect(calls.filter((u) => u.includes("/api/optimize"))).toHaveLength(before);
+      globalThis.document = { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] };
+      await expect(optimizeRoutes(["model-a"], f, btn)).resolves.toBeUndefined();
+      expect(calls.filter((u) => u.includes("/api/optimize"))).toHaveLength(before);
+    } finally {
+      if (prev === undefined) delete globalThis.document;
+      else globalThis.document = prev;
+    }
+  });
+
+  it("reflects busy state on the all-models button without touching its label", async () => {
+    const els = new Map();
+    const get = (id) => {
+      if (!els.has(id)) {
+        const attrs = new Map();
+        els.set(id, {
+          id,
+          textContent: "全部优化",
+          innerHTML: "",
+          title: "",
+          dataset: {},
+          classList: { add() {}, remove() {} },
+          setAttribute: (k, v) => attrs.set(k, String(v)),
+          getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+          removeAttribute: (k) => attrs.delete(k),
+          addEventListener() {},
+          querySelector: () => null,
+          querySelectorAll: () => [],
+        });
+      }
+      return els.get(id);
+    };
+    const prev = globalThis.document;
+    globalThis.document = { getElementById: get, querySelector: () => null, querySelectorAll: () => [] };
+    try {
+      const f = async (url) => ({
+        ok: true,
+        status: 200,
+        json: async () => (String(url).includes("/api/status")
+          ? {
+            ok: true,
+            imported_at: "2026-12-03T00:00:00.000Z",
+            source: { age_s: 1, stale: false },
+            data: { optimize: { cooldown_s: 600, busy: true, all_remaining_s: 0, models: {} } },
+          }
+          : { ok: true, data: {} }),
+      });
+      await load(f);
+      const all = get("optimize");
+      expect(all.getAttribute("aria-disabled")).toBe("true");
+      expect(all.title).toContain("正在优化");
+      expect(all.textContent).toBe("全部优化");
+    } finally {
+      if (prev === undefined) delete globalThis.document;
+      else globalThis.document = prev;
+    }
+  });
+});
+
+describe("a6api-router/page/app.js cooldown source contract", () => {
+  const src = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+
+  it("renderRouting marks cooled models with aria-disabled/data-cooldown, and optimizeRoutes short-circuits on it", () => {
+    const routing = src.slice(src.indexOf("function renderRouting(d)"), src.indexOf("const OPTIMIZE_BTN_TITLE"));
+    expect(routing).toContain('aria-disabled="true"');
+    expect(routing).toContain("data-cooldown");
+    expect(src).toContain("renderOptimizeButton(d)");
+    expect(src).toContain('btn.title = OPTIMIZE_BTN_TITLE');
+
+    const optimize = src.slice(src.indexOf("export async function optimizeRoutes"), src.indexOf("export async function refreshBillingRemote"));
+    const guard = optimize.indexOf('getAttribute?.("aria-disabled")');
+    expect(guard).toBeGreaterThan(-1);
+    expect(guard).toBeLessThan(optimize.indexOf("optimizeInFlight = true"));
   });
 });

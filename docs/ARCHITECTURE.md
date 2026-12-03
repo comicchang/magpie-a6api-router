@@ -46,6 +46,7 @@ Runtime options are handed to the Python layer through environment variables (`e
 | `/api/billing-protection` | GET | Local billing state, filtered to A6API and global circuits. |
 | `/api/status` | GET | Local snapshot, `no-store`. |
 | `/api/status/refresh` | POST | Runs `a6api_status.py --json --write-snapshot`, then returns the new snapshot. |
+| `/api/optimize` | GET/POST | Pool convergence for every model or `models=a,b`; CSRF token required. Returns `status` plus the shared `optimize` field. |
 | `/usage-data.js` | GET | Local `usage.jsonl` projection. `domain=all` requires a CSRF token. |
 
 Security rules:
@@ -57,6 +58,25 @@ Security rules:
 - responses are `no-store` and `nosniff`.
 
 The refresh path is the only route that performs remote reads. The page and its timers never fetch A6API directly.
+
+### Status response envelope and `optimize`
+
+`/api/status`, `/api/status/refresh`, and every `/api/optimize` response that carries a `status` object share one envelope:
+
+```text
+{ ok, stale, imported_at, source: { kind: "local-snapshot", age_s, stale }, data }
+```
+
+Each such response also carries a response-only `optimize` object. The host composes it at read time from the cooldown ledger `optimize.json` (next to `status.json`) and its own in-flight marker; it is never written into `status.json`.
+
+| Field | Meaning |
+|---|---|
+| `cooldown_s` | Fixed all-models cooldown (`OPTIMIZE_COOLDOWN_S`, `600`). |
+| `busy` | An optimize run is in flight on this host. |
+| `all_remaining_s` | Seconds left on the all-models cooldown, from the ledger's `last_at`; `0` when free. |
+| `models` | Map of model to remaining per-model seconds, from the ledger's `by_model`; `0` (or omitted) when free. |
+
+The field is account-scoped against the snapshot's `data.accountId`. For account `acct`, `models` contains bare `model` keys plus `"acct:model"` entries belonging to that account; keys prefixed with other accounts are dropped. With no `accountId`, only bare keys appear. The page uses the field to pre-disable optimize buttons while a cooldown or run is active; the authoritative gate remains the `/api/optimize` check, which answers `cooldown` (with `retry_after_s`) or `busy`.
 
 ## 4. Engine layers
 

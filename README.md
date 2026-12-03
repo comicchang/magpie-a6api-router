@@ -29,7 +29,7 @@ The dashboard is organized around what you actually need to decide:
 - current pool's best channel vs the best eligible channel in the whole market;
 - deviation ratio `S_pool / S_opt` (shown as ×), gap `g = ratio - 1`, `gapPct = g × 100`, replacement gain `R = 1 - S_opt / S_pool`;
 - verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` deviated (shown as “optimizable”), missing evidence unknown;
-- expand a model to see every channel's score, rank, prices, cache, success, TTFT, reasons, and whether it is in the pool.
+- expand a model for a 2D view: grey dots = supplier channel quotes, blue rings = current pool selections, gold curve = cost/TTFT Pareto frontier; chips list only the selected channels, cost, and TTFT.
 
 ### 3. What did we actually call?
 

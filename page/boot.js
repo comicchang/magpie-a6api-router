@@ -21,6 +21,8 @@
 
   const q = new URLSearchParams();
   if (theme) q.set("theme", theme);
+  // 子页面由 service 代理托管，bridge.js 不在其路径下；把服务基址显式传过去。
+  if (service) q.set("service", service);
   const qs = q.toString();
   const base = service ? service.replace(/\/$/, "") + "/app" : "http://127.0.0.1:" + port + "/app";
   const target = qs ? base + "?" + qs : base;

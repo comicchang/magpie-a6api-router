@@ -654,6 +654,167 @@ describe("账单防护端点（本地只读，只筛 a6api）", () => {
     }
   });
 
+  it("侧边栏兼容：/app.js 以 classic 提供（去掉 export），页面不再用 module", async () => {
+    const srv = await start({ port: 0 });
+    try {
+      const base = `http://127.0.0.1:${srv.port}`;
+      const html = await (await fetch(`${base}/app`)).text();
+      const js = await (await fetch(`${base}/app.js`)).text();
+      expect(html).not.toContain('type="module"');
+      expect(js).not.toMatch(/^export\s/m);
+      expect(js).toContain("function esc(");
+      const cb = await fetch(`${base}/api/status?callback=cb`);
+      expect(cb.headers.get("content-type")).toContain("text/javascript");
+      expect(await cb.text()).toMatch(/^cb\(/);
+    } finally {
+      // shared singleton：不要在这里 close，后续用例还要复用
+    }
+  });
+
+  it("/api/optimize：一键全部 + 单模型 + 冷却，不执行真实平台写之外的分支", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "a6api-opt-repo-"));
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    const argvFile = join(repo, "argv.json");
+    writeFileSync(join(repo, "scripts", "a6api_route_pin.py"),
+      `import json, pathlib, sys\npathlib.Path(${JSON.stringify(argvFile)}).write_text(json.dumps(sys.argv[1:]))\nprint("apply ok")\n`);
+    writeFileSync(join(repo, "scripts", "a6api_status.py"), `import json\nprint(json.dumps({"routing": {"byModel": {}}}))\n`);
+    const prevRepo = process.env.DOTAI_REPO;
+    const prevSnap = process.env.A6API_ROUTER_STATUS_SNAPSHOT;
+    process.env.DOTAI_REPO = repo;
+    process.env.A6API_ROUTER_STATUS_SNAPSHOT = join(repo, "status.json");
+    try {
+      const srv = await start({ port: 0 });
+      const base = `http://127.0.0.1:${srv.port}`;
+      const all = await (await fetch(`${base}/api/optimize?t=${srv.csrfToken}`)).json();
+      expect(all.ok).toBe(true);
+      const argv = JSON.parse(readFileSync(argvFile, "utf8"));
+      expect(argv).toContain("apply");
+      expect(argv).toContain("--all-models");
+      expect(argv).toContain("--demand-window");
+      const again = await (await fetch(`${base}/api/optimize?t=${srv.csrfToken}`)).json();
+      expect(again.ok).toBe(false);
+      expect(again.error).toBe("cooldown");
+      const one = await (await fetch(`${base}/api/optimize?models=model-a&t=${srv.csrfToken}`)).json();
+      expect(one.ok).toBe(true);
+      const singleArgv = JSON.parse(readFileSync(argvFile, "utf8"));
+      expect(singleArgv).toContain("--models");
+      expect(singleArgv).toContain("model-a");
+    } finally {
+      if (prevRepo === undefined) delete process.env.DOTAI_REPO;
+      else process.env.DOTAI_REPO = prevRepo;
+      if (prevSnap === undefined) delete process.env.A6API_ROUTER_STATUS_SNAPSHOT;
+      else process.env.A6API_ROUTER_STATUS_SNAPSHOT = prevSnap;
+    }
+  });
+
+  it("/api/optimize：apply 非零退出不得伪装成功，失败不消耗成功冷却", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "a6api-opt-fail-repo-"));
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    writeFileSync(join(repo, "scripts", "a6api_route_pin.py"),
+      `import sys\nprint("FAILED 1 个:")\nprint("  - model-a: boom")\nsys.exit(1)\n`);
+    writeFileSync(join(repo, "scripts", "a6api_status.py"), `import json\nprint(json.dumps({"routing": {"byModel": {}}}))\n`);
+    const prevRepo = process.env.DOTAI_REPO;
+    const prevSnap = process.env.A6API_ROUTER_STATUS_SNAPSHOT;
+    process.env.DOTAI_REPO = repo;
+    process.env.A6API_ROUTER_STATUS_SNAPSHOT = join(repo, "status.json");
+    try {
+      const srv = await start({ port: 0 });
+      const base = `http://127.0.0.1:${srv.port}`;
+      const first = await (await fetch(`${base}/api/optimize?t=${srv.csrfToken}`)).json();
+      expect(first.ok).toBe(false);
+      expect(first.partial).toBe(true);
+      expect(first.error).toContain("apply 失败");
+      expect(first.failedModels).toContain("model-a");
+      const state = JSON.parse(readFileSync(join(repo, "optimize.json"), "utf8"));
+      expect(state.last_ok).toBe(false);
+      expect(state.last_at).toBeUndefined();
+      const second = await (await fetch(`${base}/api/optimize?t=${srv.csrfToken}`)).json();
+      expect(second.ok).toBe(false);
+      expect(second.error).not.toBe("cooldown");
+    } finally {
+      if (prevRepo === undefined) delete process.env.DOTAI_REPO;
+      else process.env.DOTAI_REPO = prevRepo;
+      if (prevSnap === undefined) delete process.env.A6API_ROUTER_STATUS_SNAPSHOT;
+      else process.env.A6API_ROUTER_STATUS_SNAPSHOT = prevSnap;
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("/api/status：全量优化成功后带 optimize 冷却（cooldown_s=600，all_remaining_s>0）", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "a6api-opt-status-"));
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    writeFileSync(join(repo, "scripts", "a6api_route_pin.py"), `print("apply ok")\n`);
+    writeFileSync(join(repo, "scripts", "a6api_status.py"), `import json\nprint(json.dumps({"routing": {"byModel": {}}}))\n`);
+    const prevRepo = process.env.DOTAI_REPO;
+    const prevSnap = process.env.A6API_ROUTER_STATUS_SNAPSHOT;
+    process.env.DOTAI_REPO = repo;
+    process.env.A6API_ROUTER_STATUS_SNAPSHOT = join(repo, "status.json");
+    try {
+      const srv = await start({ port: 0 });
+      const base = `http://127.0.0.1:${srv.port}`;
+      const all = await (await fetch(`${base}/api/optimize?t=${srv.csrfToken}`)).json();
+      expect(all.ok).toBe(true);
+      expect(all.status.optimize.all_remaining_s).toBeGreaterThan(0);
+      const status = await (await fetch(`${base}/api/status`)).json();
+      expect(status.optimize.cooldown_s).toBe(600);
+      expect(status.optimize.busy).toBe(false);
+      expect(status.optimize.all_remaining_s).toBeGreaterThan(0);
+    } finally {
+      if (prevRepo === undefined) delete process.env.DOTAI_REPO;
+      else process.env.DOTAI_REPO = prevRepo;
+      if (prevSnap === undefined) delete process.env.A6API_ROUTER_STATUS_SNAPSHOT;
+      else process.env.A6API_ROUTER_STATUS_SNAPSHOT = prevSnap;
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("/api/status：单模型优化成功后 models 带该模型剩余冷却", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "a6api-opt-single-"));
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    writeFileSync(join(repo, "scripts", "a6api_route_pin.py"), `print("apply ok")\n`);
+    writeFileSync(join(repo, "scripts", "a6api_status.py"), `import json\nprint(json.dumps({"routing": {"byModel": {}}}))\n`);
+    const prevRepo = process.env.DOTAI_REPO;
+    const prevSnap = process.env.A6API_ROUTER_STATUS_SNAPSHOT;
+    process.env.DOTAI_REPO = repo;
+    process.env.A6API_ROUTER_STATUS_SNAPSHOT = join(repo, "status.json");
+    try {
+      const srv = await start({ port: 0 });
+      const base = `http://127.0.0.1:${srv.port}`;
+      const one = await (await fetch(`${base}/api/optimize?models=model-a&t=${srv.csrfToken}`)).json();
+      expect(one.ok).toBe(true);
+      const status = await (await fetch(`${base}/api/status`)).json();
+      expect(status.optimize.models["model-a"]).toBeGreaterThan(0);
+    } finally {
+      if (prevRepo === undefined) delete process.env.DOTAI_REPO;
+      else process.env.DOTAI_REPO = prevRepo;
+      if (prevSnap === undefined) delete process.env.A6API_ROUTER_STATUS_SNAPSHOT;
+      else process.env.A6API_ROUTER_STATUS_SNAPSHOT = prevSnap;
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("/api/status：optimize.models 按快照 accountId 隔离，不串别的账号冷却", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "a6api-opt-acct-"));
+    const snap = join(dir, "status.json");
+    const nowS = Math.floor(Date.now() / 1000);
+    writeFileSync(snap, JSON.stringify({ accountId: "acct-a" }));
+    writeFileSync(join(dir, "optimize.json"),
+      JSON.stringify({ by_model: { "acct-a:model-a": nowS, "acct-b:model-b": nowS } }));
+    const prevSnap = process.env.A6API_ROUTER_STATUS_SNAPSHOT;
+    process.env.A6API_ROUTER_STATUS_SNAPSHOT = snap;
+    try {
+      const srv = await start({ port: 0 });
+      const base = `http://127.0.0.1:${srv.port}`;
+      const status = await (await fetch(`${base}/api/status`)).json();
+      expect(Object.keys(status.optimize.models)).toEqual(["model-a"]);
+      expect(status.optimize.models["model-a"]).toBeGreaterThan(0);
+    } finally {
+      if (prevSnap === undefined) delete process.env.A6API_ROUTER_STATUS_SNAPSHOT;
+      else process.env.A6API_ROUTER_STATUS_SNAPSHOT = prevSnap;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("POST /api/status/refresh：唯一回源入口（GET 零 spawn，POST 带 --write-snapshot）", async () => {
     const repo = mkdtempSync(join(tmpdir(), "a6api-status-repo-"));
     mkdirSync(join(repo, "scripts"), { recursive: true });
@@ -713,11 +874,16 @@ describe("账单防护端点（本地只读，只筛 a6api）", () => {
       expect(back.data).toEqual({ catalog: { modelCount: 7 }, market: { channelCount: 3 } });
       expect(back.source.age_s).toBeLessThan(60);
 
-      // GET 打 refresh 端点 → 405，且不再 spawn（argv 不被改写）
+      // GET 打 refresh 端点但无 token → 403，且不再 spawn（argv 不被改写）
       const before = readFileSync(argvFile, "utf8");
       const bad = await fetch(`${base}/api/status/refresh`);
-      expect(bad.status).toBe(405);
+      expect(bad.status).toBe(403);
       expect(readFileSync(argvFile, "utf8")).toBe(before);
+
+      // 带 CSRF 的 GET 供 sandbox iframe 的 JSONP 使用
+      const getRefresh = await fetch(`${base}/api/status/refresh?t=${srv.csrfToken}`);
+      expect(getRefresh.status).toBe(200);
+      expect((await getRefresh.json()).ok).toBe(true);
     } finally {
       if (prevRepo === undefined) delete process.env.DOTAI_REPO;
       else process.env.DOTAI_REPO = prevRepo;
@@ -876,6 +1042,7 @@ describe("页面启动（零远端）与快照新鲜度", () => {
       if (!els.has(id)) {
         els.set(id, {
           id, textContent: "", innerHTML: "", title: "", dataset: {},
+          setAttribute() {}, getAttribute() { return null }, removeAttribute() {},
           addEventListener: (ev, fn) => clicks.push({ id, ev, fn }),
         });
       }
@@ -967,7 +1134,7 @@ describe("页面启动（零远端）与快照新鲜度", () => {
       expect(calls.map(([u]) => u).sort()).toEqual(["/api/billing-protection", "/api/status"]);
       expect(timers.map((t) => t.ms)).toEqual([300000]);
       // 两个按钮都只绑本地动作
-      expect(stub.clicks.map((c) => c.id).sort()).toEqual(["refresh", "refresh-billing"]);
+      expect(stub.clicks.map((c) => c.id).sort()).toEqual(["optimize", "refresh", "refresh-billing", "routing"]);
 
       // 无快照：显式提示 + 占位卡片（不伪装实时）
       expect(stub.el("status-freshness").textContent).toContain("无状态快照");

@@ -178,10 +178,13 @@ Delete the file to re-enable.
 | Account fail-over state | `<state>/billing-guard/a6api-accounts-state.json` (`0600`) | Never |
 | Write gate | `<state>/billing-guard/route_write_state[.<account>].json` (`0600`) | Never |
 | Status snapshot | `<cache>/a6api-router/status.json` (`0600`) | Never |
+| Optimize cooldown ledger | `<cache>/a6api-router/optimize.json` (`0600`) | Never |
 | Maintenance state | `<cache>/a6api-maintenance/state.json` (`0600`) | Never |
 | Scheduler completions | `<cache>/a6api-sched/completions.jsonl` (`0600`) | Never |
 
 `<state>` follows `MAGPIE_BILLING_STATE_DIR` / `MAGPIE_STATE_DIR`; `<cache>` follows `MAGPIE_CACHE_DIR`. The billing guard may take precedence from `MAGPIE_BILLING_STATE_DIR` or `BILLING_GUARD_STATE_DIR`.
+
+`optimize.json` is the cooldown ledger, written by the local HTTP host when `/api/optimize` runs: `last_at` for all-models runs, `by_model["<account>:<model>"]` for single-model runs, plus the last result metadata. It sits next to the status snapshot, so overriding `statusSnapshotPath` or `A6API_ROUTER_STATUS_SNAPSHOT` moves both. It is deliberately separate from `status.json`. Status-bearing responses (`/api/status`, `/api/status/refresh`, and `/api/optimize` responses with `status`) compose a response-only `optimize` field from it — `cooldown_s`, `busy`, `all_remaining_s`, and per-model `models` — scoped to the snapshot's `data.accountId` so the page can pre-disable buttons without reading the ledger. The ledger is never merged into the snapshot, and the server-side `/api/optimize` gate remains authoritative.
 
 ## 8. Advanced tuning
 

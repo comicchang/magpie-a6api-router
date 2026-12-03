@@ -36,6 +36,13 @@
     <div class="panel-head">
       <h2 id="routing-title">路由优化</h2>
       <span class="sub">池内最优 vs 全市场最优；偏差 = 池内最优分 / 市场最优分</span>
+      <div class="panel-actions">
+        <button id="optimize" class="btn-primary" type="button" title="冷/热模型全部收敛到市场最优；10 分钟冷却" aria-label="全部优化">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg>
+          <span class="btn-label">全部优化</span>
+        </button>
+        <span id="optimize-status" class="sub" role="status" aria-live="polite"></span>
+      </div>
     </div>
     <div id="routing-legend" class="legend"></div>
     <div id="routing" class="panel-body"></div>
@@ -53,6 +60,6 @@
   <p id="note" class="note"></p>
 </main>
 
-<script type="module" src="app.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

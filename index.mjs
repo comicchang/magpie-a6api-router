@@ -144,6 +144,87 @@ export function statusSnapshotPath(options = {}) {
     || join(defaultCacheBaseDir(), "a6api-router", "status.json")
 }
 
+/** 一键优化冷却：同一台机器 10 分钟内只允许一次全量成员收敛，防手动连点。 */
+export const OPTIMIZE_COOLDOWN_S = 600
+const optimizeInFlight = new Map()
+const OPTIMIZE_BUSY_KEY = "__optimize__"
+
+function optimizeStatePath(options = {}) {
+  return join(dirname(statusSnapshotPath(options)), "optimize.json")
+}
+
+function readOptimizeState(path) {
+  try {
+    const data = JSON.parse(readFileSync(path, "utf8"))
+    return data && typeof data === "object" ? data : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeOptimizeState(path, data) {
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
+    writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 })
+    renameSync(tmp, path)
+  } catch {
+    /* 冷却账本写失败不阻断本次优化 */
+  }
+}
+
+/** 一键优化冷却态 → 响应字段（纯读 optimize.json；只读，可单测）。
+ *
+ * 契约：`{cooldown_s, busy, all_remaining_s, models:{<model>: <remaining_s>}}`
+ * - 全量冷却看 `last_at`，单模型冷却看 `by_model`；剩余秒数 <= 0 视为空闲（不入表）。
+ * - 账号隔离：快照 `data.accountId` 在场时，只认裸键与 `<accountId>:` 前缀键，
+ *   其它账号的带前缀键一律不串账；无 accountId 时只认裸键。
+ * - `busy` 取进程内单飞标记（同一插件进程），不含跨进程锁。 */
+export function optimizeStatus(options = {}, snapshot = null, nowS = Math.floor(Date.now() / 1000)) {
+  const state = readOptimizeState(optimizeStatePath(options))
+  const rawAccount = String(snapshot?.data?.accountId || "").trim()
+  const accountId = /^[A-Za-z0-9._-]{1,64}$/.test(rawAccount) ? rawAccount : ""
+  const remaining = (last) => {
+    const lastS = Number(last || 0)
+    if (!Number.isFinite(lastS) || lastS <= 0) return 0
+    return Math.max(0, OPTIMIZE_COOLDOWN_S - (nowS - lastS))
+  }
+  const models = {}
+  const note = (name, last) => {
+    const left = remaining(last)
+    if (left > 0 && left > (models[name] || 0)) models[name] = left
+  }
+  const byModel = state.by_model && typeof state.by_model === "object" ? state.by_model : {}
+  const accountPrefix = accountId ? `${accountId}:` : ""
+  for (const [key, value] of Object.entries(byModel)) {
+    if (!key) continue
+    if (accountPrefix && key.startsWith(accountPrefix)) {
+      for (const name of key.slice(accountPrefix.length).split(",")) {
+        const model = name.trim()
+        if (model) note(model, value)
+      }
+      continue
+    }
+    if (key.includes(":")) continue // 其它账号（或无账号上下文时的带前缀键）：不串账
+    for (const name of key.split(",")) {
+      const model = name.trim()
+      if (model) note(model, value)
+    }
+  }
+  return {
+    cooldown_s: OPTIMIZE_COOLDOWN_S,
+    busy: optimizeInFlight.has(OPTIMIZE_BUSY_KEY),
+    all_remaining_s: remaining(state.last_at),
+    models,
+  }
+}
+
+/** 把 `optimize` 挂到状态快照包上（只读，不改写快照文件；信封其它字段原样）。 */
+export function withOptimizeStatus(body, options) {
+  if (!body || typeof body !== "object") return body
+  return { ...body, optimize: optimizeStatus(options, body) }
+}
+
 /** 原子写快照（目录 0700 / 文件 0600）：临时文件 + rename，半写永不成为可读快照。
  * 内容严格等于该次 CLI 的 JSON 输出（不掺服务端元数据；imported_at 取文件 mtime）。 */
 function writeStatusSnapshot(path, data) {
@@ -512,7 +593,7 @@ const STATIC_ROUTES = new Map([
   ["/app", { file: "app.html", type: "text/html; charset=utf-8", injectCsrf: true }],
   ["/app.html", { file: "app.html", type: "text/html; charset=utf-8", injectCsrf: true }],
   ["/index.html", { file: "index.html", type: "text/html; charset=utf-8" }],
-  ["/app.js", { file: "app.js", type: "text/javascript; charset=utf-8" }],
+  ["/app.js", { file: "app.js", type: "text/javascript; charset=utf-8", classic: true }],
   ["/boot.js", { file: "boot.js", type: "text/javascript; charset=utf-8" }],
   ["/style.css", { file: "style.css", type: "text/css; charset=utf-8" }],
   ["/icon.svg", { file: "icon.svg", type: "image/svg+xml" }],
@@ -520,6 +601,25 @@ const STATIC_ROUTES = new Map([
   ["/usage-panel.js", { file: "usage-panel.js", type: "text/javascript; charset=utf-8" }],
   ["/usage-panel-logic.js", { file: "usage-panel-logic.js", type: "text/javascript; charset=utf-8" }],
 ])
+
+function wantsJsonp(url) {
+  const callback = url.searchParams.get("callback") || ""
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(callback) ? callback : ""
+}
+
+function sendApiBody(res, url, body, extraHeaders = {}) {
+  const callback = wantsJsonp(url)
+  if (callback) {
+    res.writeHead(200, {
+      "content-type": "text/javascript; charset=utf-8",
+      "cache-control": "no-store",
+      ...extraHeaders,
+    }).end(`${callback}(${JSON.stringify(body)})`)
+    return
+  }
+  res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...extraHeaders })
+    .end(JSON.stringify(body))
+}
 
 function serve(port, options) {
   const csrfToken =
@@ -570,8 +670,7 @@ function serve(port, options) {
           } catch (err) {
             body = { ok: false, error: String(err?.message || err).slice(0, 200), data: null }
           }
-          res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
-            .end(JSON.stringify(body))
+          sendApiBody(res, url, body)
           return
         }
         if (url.pathname === "/api/status") {
@@ -587,17 +686,17 @@ function serve(port, options) {
           } catch (err) {
             body = refreshFailure(path, String(err?.message || err))
           }
-          res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
-            .end(JSON.stringify(body))
+          sendApiBody(res, url, withOptimizeStatus(body, options))
           return
         }
         if (url.pathname === "/api/status/refresh") {
           setApiCors()
-          if (req.method !== "POST") {
+          if (req.method !== "POST" && req.method !== "GET") {
             res.writeHead(405, { "content-type": "application/json" }).end(JSON.stringify({ ok: false, error: "method not allowed" }))
             return
           }
-          if (csrfToken && !verifyCsrfToken(String(req.headers["x-magpie-token"] || ""), csrfToken)) {
+          const refreshToken = req.headers["x-magpie-token"] || url.searchParams.get("t") || ""
+          if (csrfToken && !verifyCsrfToken(String(refreshToken), csrfToken)) {
             res.writeHead(403, { "content-type": "application/json" })
               .end(JSON.stringify({ ok: false, error: "forbidden: invalid or missing CSRF token" }))
             return
@@ -609,19 +708,144 @@ function serve(port, options) {
             : { error: "dotai repo not found（设 DOTAI_REPO）" }
           if (typeof cli?.error === "string" && cli.error !== "") {
             res.writeHead(502, { "content-type": "application/json", "cache-control": "no-store" })
-              .end(JSON.stringify(refreshFailure(path, cli.error)))
+              .end(JSON.stringify(withOptimizeStatus(refreshFailure(path, cli.error), options)))
             return
           }
           try {
             writeStatusSnapshot(path, cli)
           } catch (err) {
             res.writeHead(502, { "content-type": "application/json", "cache-control": "no-store" })
-              .end(JSON.stringify(refreshFailure(path, `快照写入失败：${String(err?.message || err)}`)))
+              .end(JSON.stringify(withOptimizeStatus(refreshFailure(path, `快照写入失败：${String(err?.message || err)}`), options)))
             return
           }
-          res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
-            .end(JSON.stringify(readStatusSnapshot({ path, staleAfterSec: options?.statusStaleAfterSec })))
+          sendApiBody(res, url, withOptimizeStatus(
+            readStatusSnapshot({ path, staleAfterSec: options?.statusStaleAfterSec }), options))
           return
+        }
+        if (url.pathname === "/api/optimize") {
+          setApiCors()
+          if (req.method !== "POST" && req.method !== "GET") {
+            res.writeHead(405, { "content-type": "application/json" }).end(JSON.stringify({ ok: false, error: "method not allowed" }))
+            return
+          }
+          const token = req.headers["x-magpie-token"] || url.searchParams.get("t") || ""
+          if (csrfToken && !verifyCsrfToken(String(token), csrfToken)) {
+            res.writeHead(403, { "content-type": "application/json" })
+              .end(JSON.stringify({ ok: false, error: "forbidden: invalid or missing CSRF token" }))
+            return
+          }
+          const statePath = optimizeStatePath(options)
+          const state = readOptimizeState(statePath)
+          const nowS = Math.floor(Date.now() / 1000)
+          const rawModels = String(url.searchParams.get("models") || "").trim()
+          const models = rawModels
+            ? rawModels.split(",").map((m) => m.trim()).filter(Boolean).slice(0, 32)
+            : []
+          if (models.some((m) => !/^[A-Za-z0-9._:\/-]+$/.test(m) || m.length > 128)) {
+            sendApiBody(res, url, { ok: false, error: "invalid model" })
+            return
+          }
+          const single = models.length > 0
+          const snapPath = statusSnapshotPath(options)
+          const snap = readStatusSnapshot({ path: snapPath, staleAfterSec: options?.statusStaleAfterSec })
+          const snapAccount = String(snap?.data?.accountId || "").trim()
+          const accountId = /^[A-Za-z0-9._-]{1,64}$/.test(snapAccount) ? snapAccount : null
+          const accountKey = accountId ? `${accountId}:` : ""
+          const stateKey = single ? `${accountKey}${models.join(",")}` : `${accountKey}__all__`
+          if (optimizeInFlight.has(OPTIMIZE_BUSY_KEY)) {
+            sendApiBody(res, url, { ok: false, error: "busy", message: "该范围正在优化，请等待完成" })
+            return
+          }
+          const last = single
+            ? Number((state.by_model || {})[stateKey] || 0)
+            : Number(state.last_at || 0)
+          const wait = OPTIMIZE_COOLDOWN_S - (nowS - last)
+          if (Number.isFinite(last) && last > 0 && wait > 0) {
+            sendApiBody(res, url, {
+              ok: false, error: "cooldown", retry_after_s: wait,
+              message: `刚优化过${single ? ` ${stateKey}` : ""}，${Math.ceil(wait / 60)} 分钟后再试`,
+            })
+            return
+          }
+          optimizeInFlight.set(OPTIMIZE_BUSY_KEY, nowS)
+          try {
+          const repo = findRepo()
+          if (!repo) {
+            sendApiBody(res, url, { ok: false, error: "dotai repo not found（设 DOTAI_REPO）" })
+            return
+          }
+          // 冷+热都收敛：全量用 --all-models；单条用 --models；--demand-window 0 不按请求窗口裁剪。
+          const scopeArgs = single
+            ? ["--models", models.join(",")]
+            : ["--all-models"]
+          const accountArgs = accountId ? ["--account", accountId] : []
+          const result = await runPython(repo, "a6api_route_pin.py",
+            ["apply", ...scopeArgs, ...accountArgs, "--demand-window", "0", "--max-add", "8", "--max-remove", "8"],
+            300_000)
+          const exitCode = Number(result.code ?? 0)
+          const applyError = result.error
+            || (exitCode !== 0 ? `apply 失败（exit ${exitCode}）` : null)
+          const failedModels = [...String(result.stdout || "").matchAll(/^\s*-\s+([^:]+):/gm)]
+            .map((m) => m[1].trim()).filter(Boolean).slice(0, 32)
+          const doneS = Math.floor(Date.now() / 1000)
+          const byModel = state.by_model && typeof state.by_model === "object" ? { ...state.by_model } : {}
+          if (single && !applyError) byModel[stateKey] = doneS
+          const nextState = {
+            ...state,
+            last_ok: !applyError,
+            last_error: applyError ? String(applyError).slice(0, 300) : "",
+            last_tail: String(result.stdout || "").slice(-600),
+          }
+          if (single) nextState.by_model = byModel
+          else if (!applyError) nextState.last_at = doneS
+          writeOptimizeState(statePath, nextState)
+          // 即使 apply 只写入了一部分，也要重建快照，不能把旧池当成优化结果。
+          const cli = await runCli(repo, ["--json", "--write-snapshot", ...accountArgs], 120_000)
+          if (typeof cli?.error === "string" && cli.error !== "") {
+            const prefix = applyError ? `${applyError}；` : ""
+            sendApiBody(res, url, {
+              ok: false,
+              partial: Boolean(applyError),
+              failedModels,
+              error: `${prefix}状态快照刷新失败：${cli.error}`,
+            })
+            return
+          }
+          const path = statusSnapshotPath(options)
+          try {
+            writeStatusSnapshot(path, cli)
+          } catch (err) {
+            const prefix = applyError ? `${applyError}；` : ""
+            sendApiBody(res, url, {
+              ok: false,
+              partial: Boolean(applyError),
+              failedModels,
+              error: `${prefix}状态快照写入失败：${String(err?.message || err)}`,
+            })
+            return
+          }
+          if (applyError) {
+            const detail = failedModels.length ? `：${failedModels.join(", ")}` : ""
+            sendApiBody(res, url, {
+              ok: false,
+              partial: true,
+              failedModels,
+              error: `${applyError}${detail}`,
+              status: withOptimizeStatus(
+                readStatusSnapshot({ path, staleAfterSec: options?.statusStaleAfterSec }), options),
+            })
+            return
+          }
+          sendApiBody(res, url, {
+            ok: true,
+            optimize: { last_at: doneS, cooldown_s: OPTIMIZE_COOLDOWN_S, models, accountId },
+            status: withOptimizeStatus(
+              readStatusSnapshot({ path, staleAfterSec: options?.statusStaleAfterSec }), options),
+          })
+          return
+          } finally {
+            optimizeInFlight.delete(OPTIMIZE_BUSY_KEY)
+          }
         }
         if (url.pathname === "/usage-data.js") {
           if (req.method !== "GET") {
@@ -662,7 +886,13 @@ function serve(port, options) {
           res.writeHead(200, headers).end(injectCsrfMeta(readFileSync(assetPath, "utf8"), csrfToken))
           return
         }
-        res.writeHead(200, headers).end(readFileSync(assetPath))
+        let body = readFileSync(assetPath, "utf8")
+        if (spec.classic) {
+          // Magpie 侧边栏在 sandbox iframe 中打开页面：ES module 会因 opaque origin
+          // 触发 CORS 而被拦，普通脚本不会；同一份源码去掉 export 后按 classic 提供。
+          body = body.replace(/^export\s+/gm, "")
+        }
+        res.writeHead(200, headers).end(body)
       } catch (err) {
         if (!res.headersSent) {
           res.writeHead(500, { "content-type": "application/json" })
@@ -809,14 +1039,6 @@ export default {
   id: "magpie-a6api-router",
   server: async (input, options) => {
     ensureHostShutdown()
-    // Plugin options are the only portable way to hand configuration to a GUI host:
-    // a MacPi app launched from Finder never inherits the user's shell environment.
-    if (typeof options?.envFile === "string" && options.envFile.trim()) {
-      process.env.MAGPIE_ENV_FILE = options.envFile.trim()
-    }
-    if (typeof options?.models === "string" && options.models.trim()) {
-      process.env.A6API_MODELS = options.models.trim()
-    }
     // Non-blocking startup so Magpie host.js sequential init never stalls during hot-reload.
     void start({ listenRetryWindowMs: 1500, ...(options || {}) })
     if (activeSchedulerTimers.length === 0) {

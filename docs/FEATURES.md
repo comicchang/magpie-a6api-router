@@ -37,20 +37,8 @@ Per model:
 - replacement gain `R = 1 - S_opt / S_pool`;
 - verdict: `g ≤ 5%` optimal, `R < 10%` acceptable, `R ≥ 10%` `deviated` (displayed as optimizable), missing evidence unknown;
 - health: `ok`, `partial` (a member is absent from the market snapshot or currently ineligible), `empty`, `unknown`;
-- reasons: `optimal_not_in_pool`, `pool_order_gap`, `score_incomplete`, `empty_pool`, and so on.
-
-Expand a model to see every channel:
-
-| Column | Meaning |
-|---|---|
-| rank | rank by final score within the model |
-| channel / supplier | channel identity |
-| input / output / cache read | USD per 1M tokens |
-| hit | market cache-hit rate |
-| success | recent success rate |
-| TTFT | P50 first token |
-| S | final score, lower is better |
-| status | eligible / eliminated reason / missing evidence; pool members are badged |
+- reasons include health evidence (member missing from market, ineligible member, empty pool, unreadable member face) and routing evidence (market-best channel not in pool, pool order not converged, score incomplete); the page merges them into one readable status line.
+- expand a model for a 2D distribution: grey dots = all quotable supplier channels, blue rings = current pool selections, gold curve = cost/TTFT Pareto frontier. Eligibility colors, pool-best stars, and separate eligible/pool frontiers are intentionally omitted. Chips list only the selected channels, cost, and TTFT.
 
 The score is the unified composite `S` from `rank_candidates`, the same function that drives pool decisions. The four-pillar `rank_channels` diagnostic is a separate plan/pin view and does not set the dashboard score. The page formats `S`; it does not recompute it.
 

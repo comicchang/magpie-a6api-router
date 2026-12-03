@@ -2,11 +2,34 @@
  * Local-only by default. The only remote read is the explicit refresh button. */
 "use strict";
 
+const defaultFetch = (...args) => fetch(...args);
+
 const ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
 export function esc(value) {
   return String(value ?? "—").replace(/[&<>"']/g, (c) => ESC_MAP[c]);
 }
+
+/** Magpie 侧边栏把页面放进 iframe，origin 是 3430 的服务代理；API 必须走同一服务前缀。 */
+const SERVICE_BASE = (() => {
+  try {
+    const fromQuery = typeof location !== "undefined"
+      ? new URLSearchParams(location.search).get("service") || ""
+      : "";
+    const fromBridge = typeof window !== "undefined" ? window.magpie?.service : "";
+    const s = fromQuery || fromBridge || "";
+    if (typeof s === "string" && /^https?:\/\//.test(s)) {
+      const url = new URL(s, location.href);
+      // 只信同源 service；URL 查询参数可能被外部链接伪造，不能把本地快照发到外站。
+      if (url.origin === location.origin) return s.replace(/\/$/, "");
+    }
+  } catch { /* 非浏览器测试 */ }
+  return "";
+})();
+
+/** 没有 service 前缀时保持相对 URL（直接 3481 打开与单元测试）。 */
+const apiPath = (path) => (SERVICE_BASE ? `${SERVICE_BASE}${path}` : path);
+let optimizeInFlight = false;
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 
@@ -62,10 +85,20 @@ function verdictOf(value) {
 }
 
 const VERDICT_LABEL = { optimal: "最优带", acceptable: "可接受", deviated: "可优化", unknown: "证据不足" };
+const VERDICT_ICON = { optimal: "✓", acceptable: "!", deviated: "✕", unknown: "?" };
 const VERDICT_CLASS = { optimal: "ok", acceptable: "warn", deviated: "bad", unknown: "muted" };
+const HEALTH_LABEL = { ok: "正常", partial: "部分异常", empty: "空池", unknown: "不可读" };
+const MODE_LABEL = { manual: "手动池", auto: "自动池" };
 
 function badge(text, cls = "") {
   return `<span class="badge ${cls}">${esc(text)}</span>`;
+}
+
+function buttonIcon(kind) {
+  if (kind === "manual") {
+    return `<svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h7M15 7h5M4 17h5M13 17h7M4 12h16"/><circle cx="13" cy="7" r="2"/><circle cx="11" cy="17" r="2"/></svg>`;
+  }
+  return `<svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg>`;
 }
 
 function card(title, main, sub) {
@@ -113,14 +146,34 @@ export function protectionRow(bp) {
         .join("")}</div></div>`;
 }
 
-async function loadProtection(f = fetch) {
+function jsonp(path) {
+  return new Promise((resolve, reject) => {
+    const name = `__a6api_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+    const script = document.createElement("script");
+    const done = (fn, value) => {
+      delete window[name];
+      script.remove();
+      fn(value);
+    };
+    window[name] = (data) => done(resolve, data);
+    script.onerror = () => done(reject, new Error(`script load failed: ${script.src}`));
+    script.src = `${path}${path.includes("?") ? "&" : "?"}callback=${name}`;
+    document.head.appendChild(script);
+  });
+}
+
+async function loadProtection(f = defaultFetch) {
   const el = document.getElementById("protection");
   if (!el) return;
   try {
-    const res = await f("/api/billing-protection");
+    const res = await f(apiPath("/api/billing-protection"));
     el.innerHTML = protectionRow(await res.json());
   } catch (e) {
-    el.innerHTML = protectionRow({ data: { error: String(e) } });
+    try {
+      el.innerHTML = protectionRow(await jsonp(apiPath("/api/billing-protection")));
+    } catch (e2) {
+      el.innerHTML = protectionRow({ data: { error: String(e2 || e) } });
+    }
   }
 }
 
@@ -207,10 +260,12 @@ function renderMarket(d) {
     </tr>`;
   }).join("");
   el.innerHTML = `<div class="market-meta">${esc(market.channelCount ?? "—")} 渠道 · ${esc(market.modelCount ?? "—")} 模型 · 可疑指纹 ${esc((market.suspicious || []).length)}</div>
-    <table class="data-table compact">
-      <thead><tr><th>模型</th><th class="num">渠道/合格</th><th>有效成本/工作负载</th><th>最高缓存</th><th>最快首字</th><th>最低输入价</th><th>成功率中位</th><th>P50 首字</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table>`;
+    <div class="table-scroll">
+      <table class="data-table compact">
+        <thead><tr><th>模型</th><th class="num">渠道/合格</th><th>有效成本/工作负载</th><th>最高缓存</th><th>最快首字</th><th>最低输入价</th><th>成功率中位</th><th>P50 首字</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
 }
 
 function routeBar(dev) {
@@ -222,34 +277,146 @@ function routeBar(dev) {
   return `<span class="devbar ${cls}"><span style="width:${pct.toFixed(1)}%"></span></span>`;
 }
 
-function channelRows(channels, poolSet = new Set()) {
-  if (!Array.isArray(channels) || !channels.length) {
-    return `<tr><td colspan="11" class="muted">市场快照无该模型渠道行</td></tr>`;
+/** 去掉 `optimal_not_in_pool` 这类实现细节；把证据码翻成用户能读的短句。 */
+function reasonLabel(reason) {
+  const raw = String(reason ?? "").trim();
+  if (!raw) return "";
+  const fixed = {
+    score_incomplete: "评分证据不足",
+    pool_members_ineligible: "池内成员不合格",
+    member_face_unreadable: "成员信息不可读",
+    empty_pool: "池内暂无成员",
+    optimal_not_in_pool: "市场最优渠道未入池",
+    pool_order_gap: "池内最优仍落后于市场最优",
+  };
+  if (fixed[raw]) return fixed[raw];
+  if (raw.startsWith("members_ineligible:")) {
+    return `池内不合格 ${raw.slice(19).split(",").filter(Boolean).map((x) => `#${x}`).join(" ")}`;
   }
-  return channels.map((c) => {
-    const eligible = c.eligible;
-    const inPool = poolSet.has(c.channel);
-    const unknown = (c.unknown || []).filter(Boolean);
-    const status = eligible === false
-      ? badge((c.reasons || []).join(",") || "淘汰", "bad")
-      : eligible === true
-        ? (unknown.length ? badge(`合格 · 证据缺 ${unknown.join(",")}`, "muted") : badge("合格", "ok"))
-        : badge(unknown.join(",") || "证据缺", "muted");
-    const pool = inPool ? badge("池内", "ok") : "";
-    return `<tr class="${eligible === false ? "row-out" : ""}">
-      <td class="num">${esc(c.rank ?? "—")}</td>
-      <td>#${esc(c.channel)}</td>
-      <td class="supplier">${esc(c.supplier || "—")}</td>
-      <td class="num">${fmtScore(c.in)}</td>
-      <td class="num">${fmtScore(c.out)}</td>
-      <td class="num">${fmtScore(c.cacheRead)}</td>
-      <td class="num">${fmtPct(c.hit24)}</td>
-      <td class="num">${fmtPct(c.succ)}</td>
-      <td class="num">${fmtMs(c.ttft)}</td>
-      <td class="num"${c.scoreSource === "display" ? ' title="展示分（非决策依据）"' : c.scoreSource === "decision" ? ' title="决策分"' : ""}><b>${fmtScore(c.score)}</b>${c.scoreSource === "display" ? '<span class="score-tag">展示</span>' : ""}</td>
-      <td>${pool} ${status}</td>
-    </tr>`;
+  if (raw.startsWith("members_not_in_market:")) {
+    return `池内不在市场 ${raw.slice(22).split(",").filter(Boolean).map((x) => `#${x}`).join(" ")}`;
+  }
+  return "状态待确认";
+}
+
+function reasonsText(reasons) {
+  const seen = new Set();
+  return (reasons || []).map(reasonLabel).filter((text) => {
+    if (!text || seen.has(text)) return false;
+    seen.add(text);
+    return true;
+  }).join(" · ");
+}
+
+/** 同时最小化成本与首字延迟的 Pareto 前沿；返回值按成本升序，可直接连成曲线。 */
+function paretoFrontier(points) {
+  const ordered = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
+  let bestY = Infinity;
+  const front = [];
+  for (const p of ordered) {
+    if (p.y < bestY) {
+      front.push(p);
+      bestY = p.y;
+    }
+  }
+  return front;
+}
+
+function supplierShort(c) {
+  const raw = String(c?.desc || c?.supplier || "").trim();
+  if (!raw || /^Channel ID\s+\d+$/i.test(raw)) return "";
+  return raw.length > 12 ? `${raw.slice(0, 12)}…` : raw;
+}
+
+/** 单模型 2D 证据图：x=有效成本（越左越便宜），y=首字延迟（越下越快）。
+ *  只保留三种信息：报价分布、当前已选中、成本/首字最优边界。 */
+function routeScatter(model, r, channels) {
+  const pts = (channels || []).map((c) => ({
+    ...c,
+    x: num(c.effCost),
+    y: num(c.ttft),
+  })).filter((c) => c.x != null && c.x > 0 && c.y != null && c.y > 0);
+  if (!pts.length) return `<div class="empty">该模型缺少「有效成本 / 首字延迟」二维证据，无法落点。</div>`;
+
+  const W = 760, H = 320, L = 56, R = 18, T = 18, B = 40;
+  const pw = W - L - R, ph = H - T - B;
+  const xs = pts.map((c) => c.x), ys = pts.map((c) => c.y);
+  let xMin = Math.min(...xs), xMax = Math.max(...xs);
+  let yMin = Math.min(...ys), yMax = Math.max(...ys);
+  if (xMax <= xMin) { xMin *= 0.8; xMax *= 1.2; }
+  if (yMax <= yMin) { yMin = Math.max(1, yMin - 100); yMax += 100; }
+  let lx0 = Math.log10(xMin), lx1 = Math.log10(xMax);
+  let ly0 = Math.log10(yMin), ly1 = Math.log10(yMax);
+  const xPad = Math.max(0.015, (lx1 - lx0) * 0.04);
+  const yPad = Math.max(0.015, (ly1 - ly0) * 0.04);
+  lx0 -= xPad; lx1 += xPad; ly0 -= yPad; ly1 += yPad;
+  const xOf = (v) => L + ((Math.log10(v) - lx0) / (lx1 - lx0)) * pw;
+  const yOf = (v) => T + ph - ((Math.log10(v) - ly0) / (ly1 - ly0)) * ph;
+
+  const pool = new Set((r.members || []).map((m) => Number(m.channel)));
+  const selected = pts.filter((c) => pool.has(Number(c.channel)));
+  const missing = Math.max(0, (r.members || []).length - selected.length);
+  const frontier = paretoFrontier(pts);
+  const frontierPath = frontier.length > 1
+    ? `M ${frontier.map((c) => `${xOf(c.x).toFixed(1)} ${yOf(c.y).toFixed(1)}`).join(" L ")}`
+    : "";
+  const frontierPoint = frontier.length === 1
+    ? `<g class="plot-frontier-single"><circle class="plot-frontier-point" cx="${xOf(frontier[0].x).toFixed(1)}" cy="${yOf(frontier[0].y).toFixed(1)}" r="4" /><text class="plot-frontier-label" x="${(xOf(frontier[0].x) + 7).toFixed(1)}" y="${(yOf(frontier[0].y) - 6).toFixed(1)}">Pareto</text></g>`
+    : "";
+  const total = (channels || []).length;
+  const ordered = [...pts].sort((a, b) => Number(pool.has(Number(a.channel))) - Number(pool.has(Number(b.channel))));
+  const xTicks = [0, 1 / 3, 2 / 3, 1].map((t) => 10 ** (lx0 + (lx1 - lx0) * t));
+  const yTicks = [0, 1 / 3, 2 / 3, 1].map((t) => 10 ** (ly0 + (ly1 - ly0) * t));
+  const grid = [
+    ...xTicks.map((v) => `<line x1="${xOf(v).toFixed(1)}" y1="${T}" x2="${xOf(v).toFixed(1)}" y2="${T + ph}" />`),
+    ...yTicks.map((v) => `<line x1="${L}" y1="${yOf(v).toFixed(1)}" x2="${L + pw}" y2="${yOf(v).toFixed(1)}" />`),
+  ].join("");
+
+  let poolLabelIndex = 0;
+  const dots = ordered.map((c) => {
+    const cid = Number(c.channel);
+    const isPool = pool.has(cid);
+    const x = xOf(c.x).toFixed(1), y = yOf(c.y).toFixed(1);
+    const labelOffset = isPool ? (poolLabelIndex++ % 2) * 11 : 0;
+    const title = `#${c.channel} ${c.desc || c.supplier || ""} · 成本 ${fmtScore(c.effCost)} · 首字 ${fmtMs(c.ttft)} · 分 ${fmtScore(c.score)}`;
+    return `<g class="plot-p ${isPool ? "pool" : "base"}">
+      ${isPool ? `<circle class="plot-halo" cx="${x}" cy="${y}" r="7" />` : ""}
+      <circle class="plot-dot" cx="${x}" cy="${y}" r="${isPool ? 3.4 : 2.6}"><title>${esc(title)}</title></circle>
+      ${isPool ? `<text class="plot-label" x="${(Number(x) + 7).toFixed(1)}" y="${(Number(y) - 5 - labelOffset).toFixed(1)}">#${esc(c.channel)}</text>` : ""}
+    </g>`;
   }).join("");
+
+  return `<div class="scatter-wrap">
+    <div class="scatter-head"><b>${esc(model)}</b><span>${pts.length}${total !== pts.length ? `/${total}` : ""} 个可落点报价（不筛资格） · 已选中 ${selected.length}${missing ? `（${missing} 个缺少坐标）` : ""} · 前沿 = 成本×首字 Pareto（非综合分）</span>
+      <span class="plot-legend"><i class="lg base"></i>报价 <i class="lg ring"></i>已选中 <i class="lg line best"></i>Pareto 边界</span>
+    </div>
+    <svg class="scatter" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(model)} 报价分布、已选中与最优边界">
+      <g class="plot-grid">${grid}</g>
+      <path class="plot-frontier best" d="${frontierPath}" />${frontierPoint}
+      <g class="plot-axis">
+        <line x1="${L}" y1="${T + ph}" x2="${L + pw}" y2="${T + ph}" />
+        <line x1="${L}" y1="${T}" x2="${L}" y2="${T + ph}" />
+      </g>
+      ${xTicks.map((v) => `<text class="tick" x="${xOf(v).toFixed(1)}" y="${T + ph + 16}">${fmtScore(v)}</text>`).join("")}
+      ${yTicks.map((v) => `<text class="tick y" x="${L - 8}" y="${(yOf(v) + 3).toFixed(1)}">${Math.round(v)}</text>`).join("")}
+      <text class="axis-name" x="${L + pw / 2}" y="${H - 3}">有效成本（USD / 10万输入 + 4k输出）</text>
+      <text class="axis-name y" x="12" y="${T + ph / 2}" transform="rotate(-90 12 ${T + ph / 2})">首字延迟 ms（对数，越下越快）</text>
+      ${dots}
+    </svg>
+  </div>`;
+}
+
+function poolChips(r, channels) {
+  const byChannel = new Map((channels || []).map((c) => [Number(c.channel), c]));
+  const members = r.members || [];
+  if (!members.length) return `<div class="route-hint">池内暂无成员。</div>`;
+  return `<div class="pool-chips">${members.map((m) => {
+    const c = byChannel.get(Number(m.channel));
+    return `<span class="pool-chip" title="${esc(c ? (c.desc || c.supplier || "") : "无市场数据")}">
+      <b>#${esc(m.channel)}</b> ${supplierShort(c) ? `<span>${esc(supplierShort(c))}</span>` : ""}
+      ${c ? `<span>${fmtScore(c.effCost)} · ${fmtMs(c.ttft)}</span>` : `<span class="muted">无市场数据</span>`}
+    </span>`;
+  }).join("")}</div>`;
 }
 
 function renderRouting(d) {
@@ -257,6 +424,7 @@ function renderRouting(d) {
   const legend = document.getElementById("routing-legend");
   if (!el) return;
   const routing = d.routing || {};
+  const opt = d.optimize || {};
   if (legend) {
     legend.innerHTML = `${badge("偏差 ≤5% 最优带", "ok")} ${badge("替换收益 <10% 可接受", "warn")} ${badge("替换收益 ≥10% 可优化", "bad")} ${badge("证据不足", "muted")}`;
   }
@@ -265,6 +433,9 @@ function renderRouting(d) {
     return;
   }
   const entries = Object.entries(routing.byModel || {});
+  const openModels = typeof el.querySelectorAll === "function"
+    ? new Set([...el.querySelectorAll("details.route[open]")].map((node) => node.dataset.model))
+    : new Set();
   if (!entries.length) {
     el.innerHTML = `<div class="empty">没有订阅池数据（检查控制台凭据与 /api/subscriptions）</div>`;
     return;
@@ -277,31 +448,66 @@ function renderRouting(d) {
     const current = r.poolBestScore == null ? "—" : fmtScore(r.poolBestScore);
     const optimal = r.optimalScore == null ? "—" : fmtScore(r.optimalScore);
     const dev = num(r.deviation);
-    const reasons = (r.reasons || []).join(", ");
+    const reasons = reasonsText([...(r.reasons || []), ...(r.healthReasons || [])]);
     const health = String(r.health || "ok");
     const healthCls = health === "ok" ? "ok" : health === "partial" ? "warn" : "muted";
-    const poolSet = new Set((r.members || []).map((m) => m.channel));
-    return `<details class="route ${VERDICT_CLASS[verdict]}">
+    const healthLabel = HEALTH_LABEL[health] || health;
+    const remain = Number(opt.models?.[model] || 0);
+    const busy = opt.busy === true;
+    const cooling = remain > 0 || busy;
+    const coolTitle = remain > 0
+      ? `冷却中，${formatOptimizeCooldown(remain)}后可再试`
+      : "正在优化，请等待完成";
+    return `<details class="route ${VERDICT_CLASS[verdict]}" data-model="${esc(model)}">
       <summary>
         <span class="route-model">${esc(model)}</span>
-        <span>${badge(`${health} · ${r.mode || "unknown"}`, healthCls)} ${r.memberCount ?? "—"} 成员</span>
+        <span>${badge(`${healthLabel} · ${MODE_LABEL[r.mode] || r.mode || "未知"}`, healthCls)} ${r.memberCount ?? "—"} 成员</span>
         <span>池 #${esc(r.poolBestChannel ?? "—")} <b>${current}</b></span>
         <span>最优 #${esc(r.optimalChannel ?? "—")} <b>${optimal}</b></span>
-        <span class="route-dev">${dev == null ? "—" : `${dev.toFixed(3)}×`} ${routeBar(dev)}</span>
+        <span class="route-dev" title="池内最优分 / 市场最优分${dev == null ? "：当前证据不一致，不计算" : ""}">${dev == null ? "—" : `${dev.toFixed(3)}×`} ${routeBar(dev)}</span>
         <span class="route-gap">收益 ${fmtGap(r.replacementGainPct)}</span>
-        <span>${badge(VERDICT_LABEL[verdict], VERDICT_CLASS[verdict])}</span>
-        <span class="muted route-reason">${esc(reasons)}</span>
+        <button class="route-status status-action" type="button" data-optimize="${esc(model)}"${cooling ? ` aria-disabled="true" data-cooldown="${remain}"` : ""}
+          title="${cooling ? esc(coolTitle) : `点击手动优化 ${esc(model)}（10 分钟冷却）`}"
+          aria-label="状态 ${VERDICT_LABEL[verdict]}${reasons ? `，${reasons}` : ""}；点击手动优化 ${esc(model)}">
+          <span class="status-head">
+            ${badge(`${VERDICT_ICON[verdict]} ${VERDICT_LABEL[verdict]}`, VERDICT_CLASS[verdict])}
+            <span class="status-cue">${buttonIcon("manual")}<span class="cue-label">优化</span></span>
+          </span>
+          ${reasons ? `<span class="status-reason" title="${esc(reasons)}">${esc(reasons)}</span>` : ""}
+        </button>
       </summary>
       <div class="route-body">
-        <div class="route-hint">池内成员：${(r.members || []).map((m) => `#${esc(m.channel)}${m.inMarket ? "" : "（不在市场快照）"}`).join(" · ") || "—"}</div>
-        <table class="data-table channels">
-          <thead><tr><th class="num">#</th><th>渠道</th><th>供应商</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读</th><th class="num">命中</th><th class="num">成功率</th><th class="num">首字</th><th class="num">S</th><th>状态</th></tr></thead>
-          <tbody>${channelRows((d.market?.byModel?.[model] || {}).channels, poolSet)}</tbody>
-        </table>
+        ${routeScatter(model, r, (d.market?.byModel?.[model] || {}).channels)}
+        ${poolChips(r, (d.market?.byModel?.[model] || {}).channels)}
       </div>
     </details>`;
   }).join("");
-  el.innerHTML = `<div class="route-head"><span>模型</span><span>健康/池</span><span>池内最优</span><span>全市场最优</span><span>偏差</span><span>替换收益</span><span>判定</span><span>原因</span></div>${rows}`;
+  el.innerHTML = `<div class="route-head"><span>模型</span><span>健康/池</span><span>池内最优</span><span>全市场最优</span><span>偏差 = 池内 / 市场</span><span>替换收益</span><span>状态 / 原因 / 优化</span></div>${rows}`;
+  if (typeof el.querySelectorAll === "function") {
+    for (const node of el.querySelectorAll("details.route")) {
+      if (openModels.has(node.dataset.model)) node.open = true;
+    }
+  }
+}
+
+const OPTIMIZE_BTN_TITLE = "冷/热模型全部收敛到市场最优；10 分钟冷却";
+
+/** 全部优化按钮：冷却/进行中置灰，否则恢复可点；不改 label 文案。 */
+function renderOptimizeButton(d) {
+  const btn = typeof document !== "undefined" ? document.getElementById("optimize") : null;
+  if (!btn) return;
+  const opt = d.optimize || {};
+  const left = num(opt.all_remaining_s) ?? 0;
+  const busy = opt.busy === true;
+  if (busy || left > 0) {
+    btn.setAttribute("aria-disabled", "true");
+    btn.dataset.cooldown = left > 0 ? String(left) : "";
+    btn.title = left > 0 ? `冷却中，${formatOptimizeCooldown(left)}后可再试` : "正在优化，请等待完成";
+  } else {
+    btn.removeAttribute("aria-disabled");
+    delete btn.dataset.cooldown;
+    btn.title = OPTIMIZE_BTN_TITLE;
+  }
 }
 
 const SOURCE_LABEL = {
@@ -329,6 +535,15 @@ function fmtDuration(seconds) {
   const d = s / 86400;
   const r = Math.round(d);
   return d >= 10 || Math.abs(d - r) < 0.1 ? `${r}天` : `${d.toFixed(1)}天`;
+}
+
+/** 优化冷却剩余秒数 → 简短中文；无效或 ≤0 返回空串（不提示冷却）。 */
+export function formatOptimizeCooldown(seconds) {
+  const s = Number(seconds);
+  if (!Number.isFinite(s) || s <= 0) return "";
+  if (s < 60) return "不到 1 分钟";
+  if (s < 3600) return `${Math.ceil(s / 60)} 分钟`;
+  return `${Math.ceil(s / 3600)} 小时`;
 }
 
 function fmtClock(value) {
@@ -467,35 +682,146 @@ function render(env, doc = document) {
   renderSummary(d);
   renderMarket(d);
   renderRouting(d);
+  renderOptimizeButton(d);
   renderUsage(d);
 }
 
-export async function load(f = fetch) {
+export async function load(f = defaultFetch, force = false) {
+  if (optimizeInFlight && !force) return;
   void loadProtection(f);
   let env;
   try {
-    const res = await f("/api/status");
+    const res = await f(apiPath("/api/status"));
     env = await res.json();
   } catch (e) {
-    env = { ok: false, stale: true, data: null, source: { kind: "local-snapshot", age_s: null, stale: true }, error: String(e && e.message ? e.message : e) };
+    try {
+      env = await jsonp(apiPath("/api/status"));
+    } catch (e2) {
+      env = { ok: false, stale: true, data: null, source: { kind: "local-snapshot", age_s: null, stale: true }, error: String(e2 || e) };
+    }
   }
   render(env);
 }
 
-export async function refreshBillingRemote(f = fetch) {
+export async function optimizeRoutes(models = [], f = defaultFetch, trigger = null) {
+  const statusEl = typeof document !== "undefined" ? document.getElementById("optimize-status") : null;
+  if (trigger && trigger.getAttribute?.("aria-disabled") === "true") {
+    // 冷却中/进行中的按钮不再发请求：只把原因回显到 #optimize-status。
+    const coolS = Number(trigger.dataset?.cooldown);
+    const msg = Number.isFinite(coolS) && coolS > 0
+      ? `冷却中，${formatOptimizeCooldown(coolS)}后可再试`
+      : "正在优化，请等待完成";
+    if (statusEl) statusEl.textContent = msg;
+    return;
+  }
+  if (optimizeInFlight) return;
+  optimizeInFlight = true;
+  const buttons = typeof document !== "undefined" && typeof document.querySelectorAll === "function"
+    ? [...document.querySelectorAll("button[data-optimize], #optimize")]
+    : [];
+  for (const b of buttons) {
+    b.setAttribute("aria-disabled", "true");
+    b.dataset.busy = "1";
+  }
+  const status = statusEl;
+  const busyText = models.length ? `正在手动优化 ${models[0]}…` : "正在优化全部模型…";
+  if (status) status.textContent = busyText;
+  let cue = null;
+  let cueLabel = null;
+  let cueText = "";
+  let btnLabel = null;
+  let btnText = "";
+  if (trigger) {
+    trigger.classList.add("is-pending");
+    trigger.setAttribute("aria-busy", "true");
+    cue = trigger.querySelector(".status-cue");
+    cueLabel = cue?.querySelector(".cue-label") || null;
+    if (cueLabel) {
+      cueText = cueLabel.textContent;
+      cueLabel.textContent = "优化中…";
+    }
+    btnLabel = trigger.querySelector(".btn-label") || null;
+    if (btnLabel) {
+      btnText = btnLabel.textContent;
+      btnLabel.textContent = "优化中…";
+    }
+  }
+  const csrf = document.querySelector?.('meta[name="magpie-csrf"]')?.getAttribute?.("content") || "";
+  const params = new URLSearchParams();
+  if (csrf) params.set("t", csrf);
+  if (models.length) params.set("models", models.join(","));
+  try {
+    let body;
+    if (SERVICE_BASE && typeof document !== "undefined") {
+      body = await jsonp(`${apiPath("/api/optimize")}?${params}`);
+    } else {
+      const res = await f(`${apiPath("/api/optimize")}?${params}`, {
+        method: "POST",
+        headers: csrf ? { "x-magpie-token": csrf } : {},
+      });
+      body = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(body?.error || `HTTP ${res.status}`);
+    }
+    if (body?.ok === false) {
+      const err = new Error(body?.message || body?.error || "optimize failed");
+      err.code = body?.error;
+      err.retryAfterS = body?.retry_after_s;
+      err.partial = Boolean(body?.partial);
+      throw err;
+    }
+    if (status) status.textContent = models.length ? `已优化 ${models[0]}` : "已优化全部模型";
+    if (body?.status) render(body.status);
+    else await load(f, true);
+  } catch (e) {
+    const msg = String(e?.message || e).slice(0, 160);
+    const cooling = e?.code === "cooldown" || e?.code === "busy" || /刚优化过|正在优化|冷却/.test(msg);
+    if (status) status.textContent = cooling ? msg : `优化失败：${msg}`;
+    if (e?.partial) await load(f, true);
+  } finally {
+    optimizeInFlight = false;
+    for (const b of buttons) {
+      // 冷却中的按钮保持置灰：finally 只清本轮的 busy 态。
+      delete b.dataset.busy;
+      const cool = Number(b.dataset.cooldown || b.getAttribute?.("data-cooldown") || 0);
+      if (Number.isFinite(cool) && cool > 0) {
+        b.setAttribute("aria-disabled", "true");
+      } else {
+        b.removeAttribute("aria-disabled");
+        if (b.id === "optimize") b.title = OPTIMIZE_BTN_TITLE;
+      }
+    }
+    if (trigger) {
+      trigger.classList.remove("is-pending");
+      trigger.removeAttribute("aria-busy");
+      if (cueLabel) cueLabel.textContent = cueText || "优化";
+      if (btnLabel) btnLabel.textContent = btnText || "全部优化";
+    }
+  }
+}
+
+export async function refreshBillingRemote(f = defaultFetch) {
   const btn = document.getElementById("refresh-billing");
   if (!btn || btn.dataset.pending === "1") return;
   btn.dataset.pending = "1";
   const old = btn.textContent;
   btn.textContent = "刷新中…";
+  const csrf = typeof document !== "undefined"
+    ? document.querySelector?.('meta[name="magpie-csrf"]')?.getAttribute?.("content") || ""
+    : "";
   try {
-    const csrf = typeof document !== "undefined"
-      ? document.querySelector?.('meta[name="magpie-csrf"]')?.getAttribute?.("content") || ""
-      : "";
-    const fetchOpts = csrf ? { method: "POST", headers: { "x-magpie-token": csrf } } : { method: "POST" };
-    const res = await f("/api/status/refresh", fetchOpts);
-    const body = await res.json().catch(() => null);
-    if (!res.ok || body?.ok === false) throw new Error(body?.error || `HTTP ${res.status}`);
+    let body;
+    if (SERVICE_BASE && typeof document !== "undefined") {
+      // 侧边栏 iframe 是 opaque origin，POST 会被 CORS/预检拦住；用带 CSRF 的 JSONP。
+      body = await jsonp(`${apiPath("/api/status/refresh")}?t=${encodeURIComponent(csrf)}`);
+    } else {
+      const fetchOpts = csrf ? { method: "POST", headers: { "x-magpie-token": csrf } } : { method: "POST" };
+      const res = await f(apiPath("/api/status/refresh"), fetchOpts);
+      body = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(body?.error || `HTTP ${res.status}`);
+    }
+    if (body?.ok === false) throw new Error(body?.error || "refresh failed");
+    const st = document.getElementById("billing-refresh-status");
+    if (st) st.textContent = "已刷新";
     await load(f);
   } catch (e) {
     const msg = String(e && e.message ? e.message : e);
@@ -514,10 +840,20 @@ export async function refreshBillingRemote(f = fetch) {
   }
 }
 
-export function boot(f = fetch, timers = { setInterval }) {
+export function boot(f = defaultFetch, timers = { setInterval }) {
   document.getElementById("refresh").addEventListener("click", () => void load(f));
   const rb = document.getElementById("refresh-billing");
   if (rb) rb.addEventListener("click", () => void refreshBillingRemote(f));
+  const ob = document.getElementById("optimize");
+  if (ob) ob.addEventListener("click", () => void optimizeRoutes([], f, ob));
+  const routing = document.getElementById("routing");
+  if (routing) routing.addEventListener("click", (event) => {
+    const btn = event.target?.closest?.("button[data-optimize]");
+    if (!btn) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void optimizeRoutes([btn.dataset.optimize], f, btn);
+  });
   void load(f);
   timers.setInterval(() => void load(f), 300000);
 }
