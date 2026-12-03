@@ -1,6 +1,6 @@
 {
   "name": "magpie-a6api-router",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Magpie plugin for A6API: multi-account fail-safe routing, active-model pool optimization, market-price refresh, and a local billing-protection dashboard.",
   "type": "module",
   "main": "index.mjs",

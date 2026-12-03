@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.5] - 2026-12-03
+
+### Changed
+
+- Refreshed dashboard, routing, and usage screenshots from synthetic demo data; no real channel IDs, prices, or account labels.
+- Verified first install from a clean clone in an isolated Magpie home: `magpie plugin add` loads the page and starts the local service.
+
 ## [0.3.4] - 2026-12-03
 
 ### Added
