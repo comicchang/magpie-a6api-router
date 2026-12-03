@@ -1,6 +1,6 @@
 # A6API Router
 
-[English](README.md) · [安装](docs/INSTALL.zh-CN.md) · [配置](docs/CONFIGURATION.md) · [功能](docs/FEATURES.md) · [算法](docs/ALGORITHMS.md) · [架构](docs/ARCHITECTURE.md) · [运维](docs/OPERATIONS.md) · [排障](docs/TROUBLESHOOTING.md) · [Agent 一键安装](docs/AGENT-INSTALL.md)
+[English](README.md) · [安装](docs/INSTALL.zh-CN.md) · [配置](docs/CONFIGURATION.md) · [功能](docs/FEATURES.md) · [算法](docs/ALGORITHMS.md) · [架构](docs/ARCHITECTURE.md) · [运维](docs/OPERATIONS.md) · [排障](docs/TROUBLESHOOTING.md) · [术语](docs/GLOSSARY.md) · [Agent 一键安装](docs/AGENT-INSTALL.md)
 
 **Magpie** 的 A6API 插件：一个本地看板，回答三个问题——市场怎么样、我们的路由离最优差多少、实际调用走了哪些渠道。
 

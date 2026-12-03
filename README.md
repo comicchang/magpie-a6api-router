@@ -1,6 +1,6 @@
 # A6API Router
 
-[中文](README.zh-CN.md) · [Install](docs/INSTALL.md) · [Configuration](docs/CONFIGURATION.md) · [Features](docs/FEATURES.md) · [Algorithms](docs/ALGORITHMS.md) · [Architecture](docs/ARCHITECTURE.md) · [Operations](docs/OPERATIONS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Agent install](docs/AGENT-INSTALL.md)
+[中文](README.zh-CN.md) · [Install](docs/INSTALL.md) · [Configuration](docs/CONFIGURATION.md) · [Features](docs/FEATURES.md) · [Algorithms](docs/ALGORITHMS.md) · [Architecture](docs/ARCHITECTURE.md) · [Operations](docs/OPERATIONS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Glossary](docs/GLOSSARY.md) · [Agent install](docs/AGENT-INSTALL.md)
 
 A **Magpie** plugin for A6API: market intelligence, route-deviation analysis, and real usage evidence in one local dashboard.
 
