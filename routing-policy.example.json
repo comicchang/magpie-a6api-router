@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "short_context_channels": {
-    "deepseek-v4.1-flash-1017": [5276, 5343]
+    "deepseek-v4.1-flash-1017": [1234, 5678]
   },
   "cache_floors": {
     "*": {

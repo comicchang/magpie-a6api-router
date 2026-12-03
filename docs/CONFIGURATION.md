@@ -126,7 +126,7 @@ The historical `dotai` directory names are kept for compatibility with existing 
 {
   "schema_version": 1,
   "short_context_channels": {
-    "model-id": [5276, 5343]
+    "model-id": [1234, 5678]
   },
   "cache_floors": {
     "*": {

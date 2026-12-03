@@ -381,7 +381,7 @@ def market_stats(rows: Iterable[Mapping[str, Any]], model: str,
       · cache_median_bps / cache_mean_bps —— 24h 缓存命中率（仅有效行）
       · ttft_median_ms / ttft_mean_ms / known —— 有效 ttft 的中位/均值
       · sample —— 前 top_n 条：{channel_id, ratio, cache_bps, ttft_ms, tps,
-        supplier, samples, confict}
+        supplier, samples, conflict}
     """
     rows = [row for row in rows if isinstance(row, Mapping)
             and row.get("model_name") == model]
