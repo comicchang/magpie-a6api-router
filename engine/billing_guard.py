@@ -155,6 +155,11 @@ ACTION_SCOPES = ("channel", "supplier", "model", "station", "global")
 COST_BASES = ("settled", "estimated", "unknown")
 CHANNEL_SCOPES = ("channel", "supplier")         # 只允许 A6API 站内渠道/供货商
 A6API_STATION = "a6api"
+# 渠道级证据理由：只能驱动 L1 池沉底/出池，绝不能发布整模型 429。
+# relay seam 只带 provider/model，model 级电路会直接杀死所有 Agent 会话。
+CHANNEL_EVIDENCE_REASONS = frozenset((
+    "cache_collapse", "cache_degradation", "cache_breach",
+))
 
 # 绑定名硬 deny（契约 §3.3 L3，2026-11-15 定案）：**跨模型**动作一律不产，即使有人把名字
 # 写进 policy.cross_model_allow 也不放行——Oracle 不换模型、reviewer 不做代码审查换脑、
@@ -2092,6 +2097,11 @@ def validate_action(action, *, policy_revision=""):
     # 迫使调用方提升到 model/station 精确目标。记账类 finding（alert 等）不受影响。
     if scope in CHANNEL_SCOPES and (kind in SWITCH_KINDS or kind == "breaker"):
         raise ActionInvalid("channel_scope_not_executable:{0}".format(kind))
+    # 渠道级证据不得升级为 A6API 整模型 breaker：那是把单个上游渠道的降级变成所有
+    # Agent 会话的 429。纯渠道证据只能走 L1 池沉底/出池。
+    if (kind == "breaker" and scope == "model" and station_id == A6API_STATION
+            and reason.strip() in CHANNEL_EVIDENCE_REASONS):
+        raise ActionInvalid("channel_scoped_reason_not_executable:{0}".format(reason.strip()))
     # switch/breaker 精确性
     if kind in SWITCH_KINDS:
         if locator is None:

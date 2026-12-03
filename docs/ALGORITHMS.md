@@ -230,7 +230,16 @@ The guard is passive: it consumes evidence that already exists.
 | L4 | exact circuit | open a precise breaker |
 | L5 | structured refusal | no safe action; report why |
 
-One route gets at most one lowest-feasible action per tick. Urgent funding or cache-collapse cases try a route switch first; a circuit is the last resort when no qualified target exists.
+One route gets at most one lowest-feasible action per tick. Urgent funding cases try a route switch first; a circuit is the last resort when no qualified target exists. Cache-collapse evidence is pool-only and never opens a model circuit.
+
+### Circuit boundary
+
+The relay only sees `provider/model`; it cannot identify the A6API channel that served a request. A model-scope breaker therefore stops every agent session for that model, not one upstream channel.
+
+- Channel evidence (`cache_collapse`, `cache_degradation`, `cache_breach`) is repaired at L1: demote or remove that channel from the pool.
+- It never opens a model-scope breaker. If no healthy channel remains, the guard keeps serving the degraded route and emits a `channel_pool_exhausted` L0 alert.
+- Model/station/global circuits remain for funding, quota, and other model-wide failures.
+- Existing A6API model-scope cache circuits are released with `released_by=scope_correction`.
 
 ### Price evidence
 

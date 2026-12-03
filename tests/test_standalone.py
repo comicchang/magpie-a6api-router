@@ -399,3 +399,45 @@ def test_no_personal_identifiers_or_real_keys_in_tracked_sources() -> None:
             assert token not in text, f"{path.relative_to(REPO)} contains {token!r}"
         match = real_key.search(text)
         assert match is None, f"{path.relative_to(REPO)} looks like it contains a real API key"
+
+
+def test_channel_cache_reason_cannot_open_model_breaker() -> None:
+    from scripts.libs import billing_guard as bg
+
+    action = {
+        "kind": "breaker", "scope": "model", "station_id": "a6api",
+        "provider_id": "A6API", "model": "model-a",
+        "reason": "cache_collapse", "evidence_refs": ["model-a:100"],
+        "evidence_cursor": "1",
+    }
+    try:
+        bg.validate_action(action)
+    except bg.ActionInvalid as exc:
+        assert "channel_scoped_reason_not_executable" in str(exc)
+    else:
+        raise AssertionError("cache channel evidence opened a model breaker")
+
+
+def test_channel_cache_model_circuit_is_released_by_scope_correction(tmp_path) -> None:
+    from scripts import a6api_billing_guard as ag
+
+    circuits = tmp_path / "circuits.json"
+    circuits.write_text(json.dumps({
+        "schema_version": 2, "revision": 19,
+        "entries": [
+            {"scope": "model", "station_id": "a6api", "provider_id": "A6API",
+             "model": "model-a", "state": "open", "reason": "cache_collapse"},
+            {"scope": "model", "station_id": "a6api", "provider_id": "A6API",
+             "model": "model-b", "state": "open", "reason": "debt_402_watch"},
+            {"scope": "model", "station_id": "other", "provider_id": "Other",
+             "model": "model-c", "state": "open", "reason": "cache_collapse"},
+        ],
+    }), encoding="utf-8")
+    out = ag.release_channel_scoped_model_circuits(
+        circuits, now=1_812_600_000.0, local_open=True)
+    assert out["changed"] is True
+    entries = json.loads(circuits.read_text(encoding="utf-8"))["entries"]
+    assert entries[0]["state"] == "released"
+    assert entries[0]["released_by"] == "scope_correction"
+    assert entries[1]["state"] == "open"
+    assert entries[2]["state"] == "open"

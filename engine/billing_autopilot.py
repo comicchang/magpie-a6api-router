@@ -5511,6 +5511,17 @@ def _plan_model(st, diag) -> dict:
         """
         tgt_station = (target or {}).get("station_id") or station
         tgt_model = (target or {}).get("model") or model
+        # 渠道池站的纯缓存渠道证据（cache_collapse / cache_degradation / cache_breach）
+        # 只能走 L1 池沉底/出池，绝不能升级为整模型 429：relay seam 只认 model/station，
+        # 一条 model 电路会直接杀死所有 Agent 会话，而平台选路根本看不到渠道身份。
+        cache_channel_evidence = any("cache" in str(r).lower() for r in (reasons or ()))
+        if (tgt_station == station
+                and adapters.supports_channels(tgt_station, st.get("fallback"))
+                and diag.get("channel_only_repair")
+                and cache_channel_evidence):
+            decision["circuit_blocked"] = "channel_scoped_reason"
+            decision["notes"].append("circuit_skip:channel_scoped_reason")
+            return None
         if not tgt_station:
             # 站身份未知（无动作站/无唯一 verdict 站/无回退表声明）：绝不默认 a6api——
             # 在别站的路由上发布 a6api 电路会拒错站。只外显，不发布。
@@ -5568,10 +5579,17 @@ def _plan_model(st, diag) -> dict:
         and _has_active_allow_channel(st["verdicts"], model, ctx)
     )
     urgent_target = None
+    cache_channel_repair = (
+        channel_pool_station
+        and channel_only_repair
+        and any("cache" in str(r).lower() for r in (reasons or ()))
+    )
     if diag["urgent"]:
-        if has_healthy_channel:
-            # 多渠道站（A6API）仅个别渠道降权（如单渠道 cache_collapse），池内仍有活跃健康
-            # allow 渠道可用：不越过 L1/L2/L3 直接拉起整模型 L4 429 熔断。
+        if cache_channel_repair:
+            # 渠道池站的纯缓存证据（无论池内是否还有活跃 allow 渠道）都只走 L1 池
+            # 沉底/出池；没有健康渠道时也绝不升级为整模型 429，只留 L0 告警。
+            decision["notes"].append("channel_only_urgent_deferred_to_l1")
+        elif has_healthy_channel:
             decision["notes"].append("channel_only_urgent_deferred_to_l1")
         else:
             # 足证紧急（§3.1 顺序）：**先**解析合格目标并把决定权交给下面的层序（L1 池 →
@@ -6170,20 +6188,32 @@ def _plan_model(st, diag) -> dict:
             return decision
 
     # ---- L4：没有可承受/兼容替代（或替代被护栏拒绝）→ 最小精确电路
-    # 例外 1：多渠道池（A6API）仅个别渠道降权/出池，且池内仍有活跃健康 allow 渠道时，
-    # 不把单渠道降权升级成整模型 429 熔断（避免个别坏渠道误杀整条健康模型流量）。
-    if has_healthy_channel:
+    # 例外 1：多渠道池（A6API）的纯缓存渠道证据只走 L1 池沉底/出池；无论池内是否
+    # 还有活跃 allow 渠道，都不升级为整模型 429（单渠道降级不得杀死所有 Agent 会话）。
+    if cache_channel_repair and incomparable_price is None:
         decision["layer"] = "L0_observe"
-        decision["notes"].append("l1_pool_healthy")
+        status = "l1_pool_healthy" if has_healthy_channel else "pool_exhausted_no_circuit"
+        decision["notes"].append(status)
         decision["deferred"] = {
             "route_key": route_key, "layer": "L0_observe",
             "station_id": station, "provider_id": provider, "model": model,
-            "reasons": reasons, "status": "l1_pool_healthy",
+            "reasons": reasons, "status": status,
+            "blocked_by": None if has_healthy_channel else "channel_signal_cannot_open_model_circuit",
             "cost_before_usd": current["cost_usd"],
             "cost_basis": current["basis"],
-            "note": ("多渠道池仍有活跃健康 allow 渠道：单渠道降权/出池不升级整模型 L4 熔断"),
+            "note": ("渠道池站的纯渠道证据只走 L1 池沉底/出池；"
+                     "无论池内是否还有活跃 allow 渠道，都不升级为整模型 L4 429"),
             "evidence_cursor": cursor,
         }
+        if not has_healthy_channel:
+            decision.setdefault("findings", []).append({
+                "layer": "L0_observe", "kind": "alert", "scope": "model",
+                "station_id": station, "provider_id": provider, "model": model,
+                "reason": "channel_pool_exhausted",
+                "evidence_refs": list(diag.get("evidence_refs") or []),
+                "note": ("渠道池已无活跃 allow 渠道：保留降级服务并告警，"
+                         "不发布整模型 429；需补池或换路"),
+            })
         return decision
     # 例外 2：价格证据不可比时不发布电路（§2.1 只解释/提案）——一条输出较多的诚实行
     # 也能被 input-only 比值算「贵」，自动 429 会误杀真实流量。身份解析照常做（blocked
@@ -6750,6 +6780,9 @@ def plan_layers(verdicts, policy=None, now=0, context=None, *,
             plan["layers"]["L0_observe"] += 1
             continue
         decision["notes"] = list(dict.fromkeys(decision["notes"]))
+        # 决策面新增的 L0 告警（如 channel_pool_exhausted）必须进入 plan.findings；
+        # 否则「保留降级服务」的告警只存在于单路由 decision 内，卡片/巡检看不到。
+        plan["findings"].extend(decision.get("findings") or [])
         # 预算拒绝（§2.4）与电路拒绝同处 L5 拒绝面：卡片/调用方只看 plan["refusals"]
         plan["refusals"].extend(decision.get("refusals") or [])
         summary = {"route_key": key, "layer": decision["layer"],

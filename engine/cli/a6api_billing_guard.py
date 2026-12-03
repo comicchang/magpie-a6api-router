@@ -4080,6 +4080,62 @@ def release_fund_circuits_on_fresh_balance(circuits_file: Path, balance_snapshot
     return out
 
 
+def release_channel_scoped_model_circuits(circuits_file: Path, *, now: float,
+                                          local_open: bool,
+                                          local_why: str = "") -> dict:
+    """存量纠偏：把 A6API 的 model 级渠道证据电路标为 released。
+
+    2026-12-03 事故：`cache_collapse` 是单渠道降级证据，却被旧 planner 升级成
+    `scope=model` 的 429，连续 4h+ 杀死所有 Agent 会话。新 planner 已禁止该升级；
+    这里只迁移存量条目，保留 evidence/opened_at，写 `released_by=scope_correction`，
+    不动资金/站级/真正 model 级硬故障电路。
+    """
+    from scripts.libs import billing_switch as switch_mod
+
+    out: dict = {"released": [], "preview": [], "changed": False,
+                 "revision": None, "gate": local_why or None}
+    try:
+        doc = switch_mod._load_circuits(Path(circuits_file))
+    except switch_mod.SwitchError:
+        return out
+    if doc is None:
+        return out
+    targets: list[dict] = []
+    for entry in doc.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("state") or "").lower() != "open":
+            continue
+        if str(entry.get("scope") or "").lower() != "model":
+            continue
+        if str(entry.get("station_id") or "").lower() != bg.A6API_STATION:
+            continue
+        if str(entry.get("reason") or "").strip() not in bg.CHANNEL_EVIDENCE_REASONS:
+            continue
+        targets.append({k: entry.get(k) for k in
+                        ("scope", "station_id", "provider_id", "model", "supplier_id",
+                         "channel_ids") if entry.get(k) is not None})
+    if not targets:
+        return out
+    plan = switch_mod._plan_circuit_release(Path(circuits_file), targets, now_ts=now)
+    if not plan.get("changed"):
+        return out
+    out["revision"] = plan["revision"]
+    if not local_open:
+        out["preview"] = [{"station_id": t.get("station_id"), "model": t.get("model")}
+                          for t in targets]
+        return out
+    for entry in plan.get("entries") or []:
+        if isinstance(entry, dict) and str(entry.get("state") or "").lower() == "released" \
+                and str(entry.get("released_at") or "") == switch_mod._iso(now):
+            entry["released_by"] = "scope_correction"
+    switch_mod._apply_circuits(plan, now)
+    out["changed"] = True
+    out["released"] = [{"station_id": e.get("station_id"), "model": e.get("model"),
+                        "reason": e.get("reason")} for e in plan.get("released") or []]
+    return out
+
+
 def consume_circuit_observations(*, circuits_file: Path, observations_file: Path,
                                  events: list[dict], state: dict | None,
                                  now: float, local_open: bool = False,
@@ -6578,6 +6634,16 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
             "msg": f"circuits.json 不可读（保留 last-good，不覆盖）：{circuits_file}",
         })
     context["circuits"] = circuits if isinstance(circuits, dict) else {}
+    # ---- 存量纠偏：渠道证据的 model 级电路（2026-12-03 事故）----
+    if circuits_status != "corrupt":
+        scope_release = release_channel_scoped_model_circuits(
+            circuits_file, now=now, local_open=local_open, local_why=local_why)
+        if scope_release.get("released"):
+            refreshed, refreshed_status = load_json_status(circuits_file)
+            if refreshed_status != "corrupt" and isinstance(refreshed, dict):
+                circuits = refreshed
+                context["circuits"] = circuits
+        ctx["circuit_scope_correction"] = scope_release
     # ---- 资金类永久电路（expires_at=null）的新鲜余额释放闭环 ----
     # 入口见 `release_fund_circuits_on_fresh_balance`：有到期时间的条目仍走 F11 观察；
     # 这里只补「永久资金电路」的释放证据，避免误开一次 402 把整条路由锁死 8h+。

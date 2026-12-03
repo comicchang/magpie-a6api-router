@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1] - 2026-12-03
+
+### Fixed
+
+- Channel cache evidence (`cache_collapse`, `cache_degradation`, `cache_breach`) no longer opens a model-scope 429. It is repaired at L1: demote or remove the channel from the pool; if no healthy channel remains, keep the degraded route and emit a `channel_pool_exhausted` alert.
+- Existing A6API model-scope cache circuits are released with `released_by=scope_correction`.
+- Model-scope breakers are rejected at the action contract when their reason is channel cache evidence.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
