@@ -62,7 +62,7 @@
 「扣费金额」列一致）；剩余额度 stat.quota = 1,000,000 单位/USD（与充值行
 「＄x 额度」口径一致）。两个口径不混用。
 
-凭据只从环境变量读（A6API_CONSOLE_SESSION / A6API_CONSOLE_UID，约定同
+凭据只从环境变量读（A6API_CONSOLE_TOKEN / A6API_CONSOLE_UID，约定同
 scripts/a6api_status.py）；绝不打印/落盘。缺凭据直接报错退出（exit 2）。
 
 用法：
@@ -74,7 +74,7 @@ scripts/a6api_status.py）；绝不打印/落盘。缺凭据直接报错退出�
 周期宿主 = magpie 插件调度器（原 launchd 定时已裁撤）。
 
 退出码：0 无告警；1 有告警；2 参数/凭据/认证错误（会话过期属此类，需刷新
-A6API_CONSOLE_SESSION）。告警时 osascript 弹通知（--quiet 关闭）。
+A6API_CONSOLE_TOKEN）。告警时 osascript 弹通知（--quiet 关闭）。
 连接类故障（`fetch_error`：SSL EOF/连接重置/5xx/超时）只记账不弹窗——取数层已自动
 重试，仍失败就等下一轮复测（2026-11-19 用户裁定）；凭据失效（`auth_required`）仍弹窗。
 """
@@ -344,8 +344,6 @@ def require_credentials(account_id: str | None = None) -> tuple[str, str]:
         auth = _http.require_account_credentials(account_id)
     except LookupError as exc:
         raise AuthRequired(str(exc)) from exc
-    if auth.mode == "cookie":
-        return auth.session, auth.uid
     return auth.token, auth.uid
 
 
@@ -354,11 +352,10 @@ _DEFAULT_REQUIRE_CREDENTIALS = require_credentials
 
 def _resolve_auth(account_id: str | None = None):
     if require_credentials is not _DEFAULT_REQUIRE_CREDENTIALS:
-        sess, uid = require_credentials()
+        tok, uid = require_credentials()
         return _http.ConsoleAuth(
-            mode="cookie",
-            session=sess,
-            token="",
+            mode="bearer",
+            token=tok,
             uid=uid,
             account_id=account_id or "default",
             token_name=_http.DEFAULT_TOKEN_NAME,
@@ -542,13 +539,13 @@ def collect_account_totals(base: str, *, day_start_ts: int, now_ts: int,
         if getattr(auth, "mode", "") == "none":
             detail.append({"account": aid, "error": "无控制台凭据"})
             continue
-        console_token = getattr(auth, "token", "") if auth.mode == "bearer" else ""
+        console_token = getattr(auth, "token", "") or ""
         token_kw = {"console_token": console_token} if console_token else {}
         try:
             day = a6api_scope.fetch_usage_totals(
-                base, auth.session, auth.uid, day_start_ts, **token_kw)
+                base, console_token, auth.uid, day_start_ts, **token_kw)
             hour = a6api_scope.fetch_usage_totals(
-                base, auth.session, auth.uid, now_ts - 3600, **token_kw)
+                base, console_token, auth.uid, now_ts - 3600, **token_kw)
             day_usd = _usd_total(day, f"{aid} 当日")
             hour_usd = _usd_total(hour, f"{aid} 近 1 小时")
         except (RuntimeError, OSError, ValueError) as exc:
@@ -561,7 +558,7 @@ def collect_account_totals(base: str, *, day_start_ts: int, now_ts: int,
                 "hour_usd": round(hour_usd, 6), "balance_usd": None}
         detail.append(item)
         try:
-            balance = fetch_balance(base, auth.session, auth.uid,
+            balance = fetch_balance(base, console_token, auth.uid,
                                     console_token=console_token)
         except (AuthRequired, RuntimeError, OSError, ValueError) as exc:
             item["warning"] = f"余额读取失败: {type(exc).__name__}: {exc}"
@@ -1533,7 +1530,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         auth = _resolve_auth(args.account)  # 缺凭据=监控故障，须走 _emit_fault（勿挪出 try）
         resolved_account_id = auth.account_id
-        sess, uid = auth.session, auth.uid
+        sess, uid = auth.token, auth.uid
         with _auth_context(auth):
             # 分析范围：--models 显式覆盖优先，否则 models.yml 的 A6API 注册表（空集/损坏 fail-loud）
             scope_models = resolve_scope_models(args.models)

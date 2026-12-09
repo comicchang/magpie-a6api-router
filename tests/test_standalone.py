@@ -107,7 +107,7 @@ def test_routing_deviation_and_pool_best(monkeypatch) -> None:
     import scripts.a6api_status as status
 
     monkeypatch.setenv("A6API_API_KEY", "sk-test")
-    monkeypatch.setenv("A6API_CONSOLE_SESSION", "sess")
+    monkeypatch.setenv("A6API_CONSOLE_TOKEN", "tok")
     monkeypatch.setenv("A6API_CONSOLE_UID", "1")
     monkeypatch.setenv("DOTAI_A6API_DISABLE_PLUGIN_AUTH", "1")
     monkeypatch.setattr(status, "_local_channel_rows", lambda: [])
@@ -193,7 +193,7 @@ def test_routing_merges_subscriptions_across_tokens(tmp_path, monkeypatch) -> No
     # Keep local usage out of the build: it must not perturb routing evidence.
     monkeypatch.setenv("MAGPIE_USAGE_PATH", str(tmp_path / "usage.jsonl"))
     monkeypatch.setenv("A6API_API_KEY", "sk-test")
-    monkeypatch.setenv("A6API_CONSOLE_SESSION", "sess")
+    monkeypatch.setenv("A6API_CONSOLE_TOKEN", "tok")
     monkeypatch.setenv("A6API_CONSOLE_UID", "1")
     monkeypatch.setenv("DOTAI_A6API_DISABLE_PLUGIN_AUTH", "1")
     monkeypatch.setattr(status, "_local_channel_rows", lambda: [])

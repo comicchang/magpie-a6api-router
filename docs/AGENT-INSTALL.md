@@ -18,7 +18,7 @@ Steps:
 3. Create a private env file outside the repository:
    install -m 600 .env.example ~/.config/magpie/a6api.env
 4. Ask the user for the A6API credentials and write them to that file. Never invent keys.
-   - Single account: A6API_API_KEY and either A6API_CONSOLE_API_KEY or A6API_CONSOLE_SESSION + A6API_CONSOLE_UID.
+   - Single account: A6API_API_KEY and A6API_CONSOLE_TOKEN (or A6API_CONSOLE_API_KEY) + A6API_CONSOLE_UID.
    - Multiple accounts: A6API_ACCOUNTS plus A6API_ACCOUNT_<ID>_MODEL_TOKEN / _CONSOLE_API_KEY / _CONSOLE_UID.
 5. Set plugin options with the env file path:
    magpie plugin options "A6API Router" '{"port":3481,"envFile":"<absolute path>","scheduleOff":true}'
@@ -58,7 +58,7 @@ Safety:
 3. 在仓库外创建私有环境文件：
    install -m 600 .env.example ~/.config/magpie/a6api.env
 4. 向用户索取 A6API 凭据并写入该文件。绝不要编造密钥。
-   - 单账号：A6API_API_KEY，以及 A6API_CONSOLE_API_KEY 或 A6API_CONSOLE_SESSION + A6API_CONSOLE_UID。
+   - 单账号：A6API_API_KEY，以及 A6API_CONSOLE_TOKEN（或 A6API_CONSOLE_API_KEY）+ A6API_CONSOLE_UID。
    - 多账号：A6API_ACCOUNTS，以及 A6API_ACCOUNT_<ID>_MODEL_TOKEN / _CONSOLE_API_KEY / _CONSOLE_UID。
 5. 设置插件选项，传入环境文件绝对路径：
    magpie plugin options "A6API Router" '{"port":3481,"envFile":"<绝对路径>","scheduleOff":true}'

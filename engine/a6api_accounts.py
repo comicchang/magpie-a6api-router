@@ -5,7 +5,7 @@
   - `A6API_ACCOUNTS`：逗号分隔有序账号 id（缺省退化为单账号 `default`）；
   - `A6API_ACTIVE_ACCOUNT`：显式激活账号覆盖；
   - `A6API_ACCOUNT_<ID>_*`：逐账号成对凭据（`MODEL_TOKEN` / `API_KEY`、
-    `CONSOLE_API_KEY` / `CONSOLE_TOKEN`、`CONSOLE_SESSION`、`CONSOLE_UID`、
+    `CONSOLE_API_KEY` / `CONSOLE_TOKEN`、`CONSOLE_UID`、
     `TOKEN_NAME`、`LABEL`、`DISABLED`）。
 - 严格防串号：非主账号（`idx > 0`）绝不回退旧版 `A6API_*` 环境变量；
   首账号仅当 `id == "default"` 或未配置任何前缀凭据时才允许回退旧版 `A6API_*`。
@@ -99,7 +99,6 @@ class A6ApiAccount:
     label: str
     model_token: str = field(default="", repr=False)
     console_api_key: str = field(default="", repr=False)
-    console_session: str = field(default="", repr=False)
     console_uid: str = ""
     token_name: str = DEFAULT_TOKEN_NAME
     enabled: bool = True
@@ -114,9 +113,7 @@ class A6ApiAccount:
         return bool(self.model_token)
 
     @property
-    def console_auth_mode(self) -> Literal["cookie", "bearer", "none"]:
-        if self.console_session and self.console_uid:
-            return "cookie"
+    def console_auth_mode(self) -> Literal["bearer", "none"]:
         if self.console_api_key:
             return "bearer"
         return "none"
@@ -234,31 +231,16 @@ def _sanitize_plugin_slot_id(raw_slot: str) -> str:
     return norm
 
 
-def _parse_plugin_console_auth(slot: Mapping[str, object]) -> tuple[str, str, str]:
-    """解析 plugin-auth slot 的控制台凭据，返回 `(console_api_key, console_session, console_uid)`。
+def _parse_plugin_console_auth(slot: Mapping[str, object]) -> tuple[str, str]:
+    """解析 plugin-auth slot 的控制台凭据，返回 `(console_api_key, console_uid)`。
 
-    支持灵活录入：
-    - `consoleUid` / `uid` 显式数字/字符串 UID；
-    - `consoleSession` 显式 Cookie session（可选 `session=` 前缀或 `uid:session=...`）；
-    - `consoleKey` / `platformApiKey` / `consoleApiKey` / `consoleToken`：
-      - 若无 UID 且形如 `<digits>:<rest>`，拆分出 `console_uid` 与 `<rest>`；
-      - 若值以 `session=` 开头，剥离后落入 `console_session`（cookie 模式）；
-      - 否则落入 `console_api_key`（bearer 模式）。
+    仅支持控制台 Bearer 系统访问令牌（`consoleKey` / `platformApiKey` / `consoleApiKey` / `consoleToken`）
+    与 `consoleUid` / `uid`（若无 UID 且令牌形如 `<digits>:<token>`，自动拆分 UID）。
     """
     console_uid = (
         _clean_plugin_auth_value(slot.get("consoleUid"))
         or _clean_plugin_auth_value(slot.get("uid"))
     )
-    console_session = _clean_plugin_auth_value(slot.get("consoleSession"))
-    if console_session:
-        if not console_uid:
-            m = _UID_PREFIX_RE.match(console_session)
-            if m:
-                console_uid = m.group(1)
-                console_session = m.group(2).strip()
-        if console_session.lower().startswith("session="):
-            console_session = console_session[len("session="):].strip()
-
     raw_platform = (
         _clean_plugin_auth_value(slot.get("consoleKey"))
         or _clean_plugin_auth_value(slot.get("platformApiKey"))
@@ -272,14 +254,10 @@ def _parse_plugin_console_auth(slot: Mapping[str, object]) -> tuple[str, str, st
             if m:
                 console_uid = m.group(1)
                 raw_platform = m.group(2).strip()
-        if raw_platform.lower().startswith("session="):
-            sess_val = raw_platform[len("session="):].strip()
-            if sess_val and not console_session:
-                console_session = sess_val
-        else:
+        if not raw_platform.lower().startswith("session="):
             console_api_key = raw_platform
 
-    return console_api_key, console_session, console_uid
+    return console_api_key, console_uid
 
 
 def load_magpie_plugin_auth_accounts(
@@ -332,7 +310,7 @@ def load_magpie_plugin_auth_accounts(
             or _clean_plugin_auth_value(slot.get("modelKey"))
             or _clean_plugin_auth_value(slot.get("modelToken"))
         )
-        console_api_key, console_session, console_uid = _parse_plugin_console_auth(slot)
+        console_api_key, console_uid = _parse_plugin_console_auth(slot)
         token_name = (
             _clean_plugin_auth_value(slot.get("tokenName"), ignore_placeholders=False)
             or fallback_token_name
@@ -348,7 +326,6 @@ def load_magpie_plugin_auth_accounts(
                 label=label,
                 model_token=model_token,
                 console_api_key=console_api_key,
-                console_session=console_session,
                 console_uid=console_uid,
                 token_name=token_name,
                 enabled=enabled,
@@ -372,7 +349,6 @@ def _load_env_accounts(source: Mapping[str, str]) -> tuple[A6ApiAccount, ...]:
             _clean_env_value(source.get(f"{prefix}CONSOLE_API_KEY"))
             or _clean_env_value(source.get(f"{prefix}CONSOLE_TOKEN"))
         )
-        p_console_sess = _clean_env_value(source.get(f"{prefix}CONSOLE_SESSION"))
         p_console_uid = _clean_env_value(source.get(f"{prefix}CONSOLE_UID"))
         p_token_name = _clean_env_value(source.get(f"{prefix}TOKEN_NAME"))
         p_label = _clean_env_value(source.get(f"{prefix}LABEL"))
@@ -380,7 +356,7 @@ def _load_env_accounts(source: Mapping[str, str]) -> tuple[A6ApiAccount, ...]:
         enabled = disabled_val not in ("1", "true", "yes")
 
         has_explicit_prefix_creds = any(
-            (p_model, p_console_api, p_console_sess, p_console_uid)
+            (p_model, p_console_api, p_console_uid)
         )
         is_primary_legacy = (idx == 0) and (
             aid == DEFAULT_ACCOUNT_ID or not has_explicit_prefix_creds
@@ -393,9 +369,6 @@ def _load_env_accounts(source: Mapping[str, str]) -> tuple[A6ApiAccount, ...]:
                 or _clean_env_value(source.get("A6API_CONSOLE_API_KEY"))
                 or _clean_env_value(source.get("A6API_CONSOLE_TOKEN"))
             )
-            console_session = p_console_sess or _clean_env_value(
-                source.get("A6API_CONSOLE_SESSION")
-            )
             console_uid = p_console_uid or _clean_env_value(
                 source.get("A6API_CONSOLE_UID")
             )
@@ -407,7 +380,6 @@ def _load_env_accounts(source: Mapping[str, str]) -> tuple[A6ApiAccount, ...]:
         else:
             model_token = p_model
             console_api_key = p_console_api
-            console_session = p_console_sess
             console_uid = p_console_uid
             token_name = p_token_name or fallback_tok
 
@@ -417,7 +389,6 @@ def _load_env_accounts(source: Mapping[str, str]) -> tuple[A6ApiAccount, ...]:
                 label=p_label or aid,
                 model_token=model_token,
                 console_api_key=console_api_key,
-                console_session=console_session,
                 console_uid=console_uid,
                 token_name=token_name,
                 enabled=enabled,
@@ -438,7 +409,6 @@ def _merge_same_id_account(
         label=plugin_acct.label if plugin_acct.label != plugin_acct.id else env_acct.label,
         model_token=plugin_acct.model_token or env_acct.model_token,
         console_api_key=plugin_acct.console_api_key or env_acct.console_api_key,
-        console_session=plugin_acct.console_session or env_acct.console_session,
         console_uid=plugin_acct.console_uid or env_acct.console_uid,
         token_name=(
             plugin_acct.token_name

@@ -16,7 +16,7 @@ CLI：
   unblock    --models a6api/x [--apply] [--reason-prefix auto-quarantine]
 
 默认 dry-run（只打印计划）；`--apply` 才写平台。凭据只从环境变量
-`A6API_CONSOLE_SESSION` + `A6API_CONSOLE_UID` 读取（与 a6api_route_pin 同口径）。
+`A6API_CONSOLE_TOKEN` + `A6API_CONSOLE_UID` 读取（与 a6api_route_pin 同口径）。
 """
 from __future__ import annotations
 
@@ -78,11 +78,10 @@ _ACTIVE_CONSOLE_TOKEN: str = ""
 
 def _resolve_auth(account_id: str | None = None):
     if require_credentials is not _DEFAULT_REQUIRE_CREDENTIALS:
-        sess, uid = require_credentials()
+        tok, uid = require_credentials()
         return _http_mod.ConsoleAuth(
-            mode="cookie",
-            session=sess,
-            token="",
+            mode="bearer",
+            token=tok,
             uid=uid,
             account_id=account_id or "default",
             token_name=rp.DEFAULT_TOKEN_NAME,
@@ -279,14 +278,11 @@ def _action_request(url: str, sess: str, uid: str,
     并把一次成功的写报成失败（2026-11-23 实测：disable 已落库却报错）。这里按
     `success == true` 或存在 `data` 判定成功，其余一律 ApiError。
     """
-    tok = console_token or ("" if sess else _ACTIVE_CONSOLE_TOKEN)
+    tok = console_token or sess or _ACTIVE_CONSOLE_TOKEN
     headers = {"Accept": "application/json", "User-Agent": "curl/8.7.1"}
-    if tok and not sess:
+    if tok:
         headers["Authorization"] = f"Bearer {tok}"
-        if uid:
-            headers["New-Api-User"] = uid
-    else:
-        headers["Cookie"] = f"session={sess}"
+    if uid:
         headers["New-Api-User"] = uid
     data = None
     if body is not None:
@@ -446,7 +442,7 @@ def _cmd_quarantine(args: argparse.Namespace) -> int:
                                      now=now, window_s=window_s)
     ids = [rec["request_id"] for rec in records if rec.get("request_id")]
     auth = _resolve_auth(getattr(args, "account", None))
-    sess, uid = auth.session, auth.uid
+    sess, uid = auth.token, auth.uid
     base = DEFAULT_BASE
     models_filter = _expand_models_arg(args.models)
     with _auth_context(auth):
@@ -479,7 +475,7 @@ def _cmd_quarantine(args: argparse.Namespace) -> int:
 
 def _cmd_unblock(args: argparse.Namespace) -> int:
     auth = _resolve_auth(getattr(args, "account", None))
-    sess, uid = auth.session, auth.uid
+    sess, uid = auth.token, auth.uid
     base = DEFAULT_BASE
     models_filter = _expand_models_arg(args.models)
     with _auth_context(auth):
@@ -797,7 +793,7 @@ def _cmd_latency_guard(args: argparse.Namespace) -> int:
     """
     now = int(time.time())
     auth = _resolve_auth(getattr(args, "account", None))
-    sess, uid = auth.session, auth.uid
+    sess, uid = auth.token, auth.uid
     token_name = rp.resolve_token_name(args, auth)
     base = args.base or DEFAULT_BASE
     with _auth_context(auth):
@@ -1238,7 +1234,7 @@ def _cmd_bait_guard(args: argparse.Namespace) -> int:
     """挂羊头卖狗肉自动巡检：全市场扫描活跃模型，检出并平台级 block 钓鱼/冒充/极端低挂高结渠道。"""
     now = int(time.time())
     auth = _resolve_auth(getattr(args, "account", None))
-    sess, uid = auth.session, auth.uid
+    sess, uid = auth.token, auth.uid
     base = args.base or DEFAULT_BASE
     with _auth_context(auth):
         rows = rp.load_channels(rp._read_channels_path(args.channels))
@@ -1685,7 +1681,7 @@ def _cmd_prompt_inject_guard(args: argparse.Namespace) -> int:
     except (RuntimeError, LookupError, OSError) as exc:
         print(f"error[prompt-inject-guard]: 凭据解析失败：{exc}", file=sys.stderr)
         return 2
-    sess, uid = auth.session, auth.uid
+    sess, uid = auth.token, auth.uid
     base = getattr(args, "base", None) or DEFAULT_BASE
     obs_dir = getattr(args, "obs_dir", None) or DEFAULT_OBS_DIR
     mode = "apply" if applied else "dry-run"

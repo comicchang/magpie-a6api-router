@@ -736,7 +736,7 @@ def run_apply_locked(rp: Any, args: Any, *, write_lock_held: bool = False) -> in
     account_arg = getattr(args, "account", None)
     if hasattr(rp, "resolve_account_auth"):
         auth = rp.resolve_account_auth(account_arg)
-        sess, uid = auth.session, auth.uid
+        sess, uid = auth.token, auth.uid
         token_name = (
             rp.resolve_token_name(args, auth)
             if hasattr(rp, "resolve_token_name")

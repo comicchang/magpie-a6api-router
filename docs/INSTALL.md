@@ -67,13 +67,7 @@ Minimum single-account configuration:
 
 ```bash
 A6API_API_KEY=sk-your-inference-key
-A6API_CONSOLE_API_KEY=your-console-bearer-key
-```
-
-If your A6API console uses browser session cookies instead of a Bearer key:
-
-```bash
-A6API_CONSOLE_SESSION=your-session-cookie
+A6API_CONSOLE_TOKEN=your-console-bearer-key
 A6API_CONSOLE_UID=10001
 ```
 

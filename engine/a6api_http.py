@@ -102,10 +102,9 @@ class ApiError(RuntimeError):
 
 @dataclass(frozen=True)
 class ConsoleAuth:
-    """已解析的 A6API 控制台双态认证凭据（cookie 或 bearer；绝不进入 repr）。"""
+    """已解析的 A6API 控制台 Bearer 认证凭据（系统访问令牌 + New-Api-User；绝不进入 repr）。"""
 
     mode: str
-    session: str = field(repr=False)
     token: str = field(repr=False)
     uid: str
     account_id: str
@@ -121,21 +120,21 @@ def _missing_console_env_vars(
     """列出该账号缺失的控制台环境变量名（点名变量名，绝不暴露值）。"""
     if is_legacy_single:
         missing: list[str] = []
-        if not account.console_session:
-            missing.append("A6API_CONSOLE_SESSION")
+        if not account.console_api_key:
+            missing.append("A6API_CONSOLE_TOKEN")
         if not account.console_uid:
             missing.append("A6API_CONSOLE_UID")
         if not missing:
-            missing = ["A6API_CONSOLE_SESSION", "A6API_CONSOLE_UID"]
+            missing = ["A6API_CONSOLE_TOKEN", "A6API_CONSOLE_UID"]
         return missing
     prefix = a6api_accounts.account_env_prefix(account.id)
     missing = []
-    if not account.console_session:
-        missing.append(f"{prefix}CONSOLE_SESSION")
+    if not account.console_api_key:
+        missing.append(f"{prefix}CONSOLE_TOKEN")
+        missing.append(f"{prefix}CONSOLE_API_KEY")
     if not account.console_uid:
         missing.append(f"{prefix}CONSOLE_UID")
-    missing.append(f"{prefix}CONSOLE_API_KEY")
-    return missing
+    return missing or [f"{prefix}CONSOLE_TOKEN", f"{prefix}CONSOLE_UID"]
 
 
 def require_account_credentials(
@@ -166,23 +165,12 @@ def require_account_credentials(
         missing = _missing_console_env_vars(fallback, is_legacy_single=is_legacy_single)
         raise LookupError(
             f"缺凭据（账号 {fallback.id!r}）：环境变量 {', '.join(missing)} 未设置或为空"
-            "（console 认证支持 Cookie session=<SESSION> + New-Api-User: <UID>，"
-            "或 CONSOLE_API_KEY Bearer；绝不跨账号借用凭据）。"
-        )
-    if account.console_auth_mode == "cookie":
-        return ConsoleAuth(
-            mode="cookie",
-            session=account.console_session,
-            token="",
-            uid=account.console_uid,
-            account_id=account.id,
-            token_name=account.token_name,
-            model_token=account.model_token,
+            "（console 认证使用 Bearer A6API_CONSOLE_TOKEN / CONSOLE_API_KEY + New-Api-User: <UID>；"
+            "绝不跨账号借用凭据）。"
         )
     if account.console_auth_mode == "bearer":
         return ConsoleAuth(
             mode="bearer",
-            session="",
             token=account.console_api_key,
             uid=account.console_uid,
             account_id=account.id,
@@ -196,23 +184,21 @@ def require_account_credentials(
     missing = _missing_console_env_vars(account, is_legacy_single=is_legacy_single)
     raise LookupError(
         f"缺凭据（账号 {account.id!r}）：环境变量 {', '.join(missing)} 未设置或为空"
-        "（console 认证支持 Cookie session=<SESSION> + New-Api-User: <UID>，"
-        "或 CONSOLE_API_KEY Bearer；绝不跨账号借用凭据）。"
+        "（console 认证使用 Bearer A6API_CONSOLE_TOKEN / CONSOLE_API_KEY + New-Api-User: <UID>；"
+        "绝不跨账号借用凭据）。"
     )
 
 
 def require_credentials() -> tuple[str, str]:
     """读 console 凭据（值绝不打印/落盘）；缺失时点名哪个变量没设。"""
     auth = require_account_credentials()
-    if auth.mode == "cookie":
-        return auth.session, auth.uid
     return auth.token, auth.uid
 
 
 def _request(
     method: str,
     url: str,
-    sess: str,
+    token: str,
     uid: str,
     body: dict | None = None,
     timeout: int = 45,
@@ -220,15 +206,10 @@ def _request(
     console_token: str = "",
 ) -> dict:
     headers = {"Accept": "application/json", "User-Agent": UA}
-    if sess:
-        headers["Cookie"] = f"session={sess}"
-        if uid:
-            headers["New-Api-User"] = uid
-    elif console_token:
-        headers["Authorization"] = f"Bearer {console_token}"
-        if uid:
-            headers["New-Api-User"] = uid
-    elif uid:
+    eff_token = console_token or token
+    if eff_token:
+        headers["Authorization"] = f"Bearer {eff_token}"
+    if uid:
         headers["New-Api-User"] = uid
     data = None
     if body is not None:
@@ -264,9 +245,7 @@ def _request(
 
 
 def _get(url: str, sess: str, uid: str, *, console_token: str = "") -> dict:
-    if console_token:
-        return _request("GET", url, sess, uid, console_token=console_token)
-    return _request("GET", url, sess, uid)
+    return _request("GET", url, console_token or sess, uid)
 
 
 def _extract_token_int_id(item: Mapping[str, object], label: str) -> int:

@@ -100,7 +100,6 @@ Copy the prompt in [docs/AGENT-INSTALL.md](docs/AGENT-INSTALL.md) to a coding ag
 ```bash
 A6API_API_KEY=sk-...
 A6API_CONSOLE_API_KEY=...            # Bearer console key
-# or: A6API_CONSOLE_SESSION=... + A6API_CONSOLE_UID=...
 A6API_MODELS=model-a,model-b         # optional; otherwise profiles/omp/models.yml
 A6API_ACTIVE_MODEL_WINDOW_S=21600
 ```

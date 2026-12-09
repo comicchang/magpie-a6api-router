@@ -1552,11 +1552,9 @@ def _route_pin_auth_context(route_pin, sess: str, uid: str, token: str,
     scope_fn = getattr(route_pin, "_account_context", None)
     if http_mod is None or not callable(scope_fn):
         return contextlib.nullcontext()
-    mode = "bearer" if (console_token and not sess) else "cookie"
     auth = http_mod.ConsoleAuth(
-        mode=mode,
-        session="" if mode == "bearer" else sess,
-        token=console_token if mode == "bearer" else "",
+        mode="bearer",
+        token=console_token or sess,
         uid=uid,
         account_id="default",
         token_name=token,
@@ -6151,9 +6149,9 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
                 sess, uid = credentials_fn()
             else:
                 auth = spend_watch._resolve_auth()
-                sess = auth.session if auth.mode == "cookie" else ""
+                sess = auth.token
                 uid = auth.uid
-                if auth.mode == "bearer" and auth.token:
+                if auth.token:
                     creds_extra["console_token"] = auth.token
                 if getattr(auth, "model_token", ""):
                     creds_extra["model_token"] = auth.model_token

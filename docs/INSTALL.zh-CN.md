@@ -67,13 +67,7 @@ $EDITOR ~/.config/magpie/a6api.env
 
 ```bash
 A6API_API_KEY=sk-your-inference-key
-A6API_CONSOLE_API_KEY=your-console-bearer-key
-```
-
-如果控制台用浏览器 cookie 而不是 Bearer key：
-
-```bash
-A6API_CONSOLE_SESSION=your-session-cookie
+A6API_CONSOLE_TOKEN=your-console-bearer-key
 A6API_CONSOLE_UID=10001
 ```
 

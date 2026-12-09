@@ -126,9 +126,9 @@ def _attribution(alert: "dict[str, Any]", *, wait_s: float) -> "dict[str, Any]":
             sess, uid = rp.require_credentials()
         else:
             auth = rp._http_mod.require_account_credentials()
-            sess = auth.session
+            sess = auth.token
             uid = auth.uid
-            console_token = auth.token if auth.mode == "bearer" else ""
+            console_token = auth.token
     except LookupError as exc:
         return {"state": "error", "reason": str(exc)[:200]}
     deadline = time.time() + max(0.0, wait_s)

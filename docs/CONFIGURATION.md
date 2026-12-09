@@ -42,7 +42,6 @@ Example:
 | `A6API_API_KEY` | Inference key for `/v1/*` and `/api/pricing`. |
 | `A6API_CONSOLE_API_KEY` | Console Bearer key. Accepts `<token>` or `<uid>:<token>`. |
 | `A6API_CONSOLE_TOKEN` | Alias for `A6API_CONSOLE_API_KEY`. |
-| `A6API_CONSOLE_SESSION` | Browser `session` cookie value, used with `A6API_CONSOLE_UID`. |
 | `A6API_CONSOLE_UID` | Numeric `New-Api-User` UID for cookie auth. |
 | `A6API_TOKEN_NAME` | Token name hint for `/api/token/`. |
 | `A6API_DEFAULT_TOKEN_NAME` | Default token name hint. Default `auto`. |
@@ -58,7 +57,6 @@ Example:
 | `A6API_ACCOUNT_<ID>_MODEL_TOKEN` | Inference key for that account. |
 | `A6API_ACCOUNT_<ID>_API_KEY` | Alias for `MODEL_TOKEN`. |
 | `A6API_ACCOUNT_<ID>_CONSOLE_API_KEY` | Console Bearer key. |
-| `A6API_ACCOUNT_<ID>_CONSOLE_SESSION` | Console session cookie. |
 | `A6API_ACCOUNT_<ID>_CONSOLE_UID` | Console UID. |
 | `A6API_ACCOUNT_<ID>_TOKEN_NAME` | Token name hint. |
 | `A6API_ACCOUNT_<ID>_LABEL` | Human label. |

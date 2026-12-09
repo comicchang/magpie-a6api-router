@@ -191,7 +191,7 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
     account_arg = getattr(args, "account", None)
     if hasattr(rp, "resolve_account_auth"):
         auth = rp.resolve_account_auth(account_arg)
-        sess, uid = auth.session, auth.uid
+        sess, uid = auth.token, auth.uid
         ctx = (
             rp._account_context(auth)
             if hasattr(rp, "_account_context")

@@ -40,7 +40,7 @@ provider `A6API` 的登记名单，经 scripts/libs/a6api_scope.py 读取），�
 models→channels→hours 取值，schema_version 仍为 1。
 渠道键与小时键都是字符串（JSON 往返后键型不变，`multiplier()` 两态通吃）。
 
-凭据只从环境变量读（A6API_CONSOLE_SESSION / A6API_CONSOLE_UID，由
+凭据只从环境变量读（A6API_CONSOLE_TOKEN / A6API_CONSOLE_UID，由
 a6api_spend_watch.require_credentials 校验）；绝不打印/落盘。
 
 用法：
@@ -433,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     truncated_models: list[str] = []
     try:
         auth = sw._resolve_auth()  # AuthRequired(SystemExit)：exit 2 专属出口（兼容 bearer 与 cookie）
-        sess, uid = auth.session, auth.uid
+        sess, uid = auth.token, auth.uid
         console_token = auth.token if auth.mode == "bearer" else ""
         with sw._auth_context(auth):
             if args.all_models:

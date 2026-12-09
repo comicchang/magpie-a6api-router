@@ -87,7 +87,7 @@ def fetch_logs(log_type: int, pages: int, size: int = 100, *,
         ctok = ""
     else:
         auth = a6api_http.require_account_credentials()
-        sess, uid, ctok = auth.session or "", auth.uid or "", auth.token or ""
+        sess, uid, ctok = "", auth.uid or "", auth.token or ""
     base = rp.DEFAULT_BASE
     since = int(_time.time() - max(1, int(window_hours)) * 3600)
     out: list[dict] = []

@@ -4,14 +4,13 @@
 独立于中转站插件体系（a6api 是全网比价聚合市场，渠道/缓存率形态特殊，用户裁定单列）。
 数据面三块（key/token 从环境读，绝不落盘、绝不进输出）：
 1. 模型目录/底价：GET {base}/api/pricing（A6API_API_KEY）→ 目录 + model_ratio 面。
-2. token 配额：console 会话面 GET {base}/api/token/（Cookie session=<A6API_CONSOLE_SESSION> +
-   New-Api-User 头；2026-11-11 实测 Bearer 被拒 "invalid access token"，会话 httpOnly
-   cookie 才是有效面）→ remain_quota/used_quota（账面）。
-3. 渠道市场：GET {base}/api/marketplace/channels/search（同 cookie + New-Api-User）→
+2. token 配额：console 面 GET {base}/api/token/（Authorization: Bearer <A6API_CONSOLE_TOKEN> +
+   New-Api-User 头）→ remain_quota/used_quota（账面）。
+3. 渠道市场：GET {base}/api/marketplace/channels/search（同 Bearer + New-Api-User）→
    渠道数 / 成功率 / 缓存命中率 leaders / 各模型最便宜渠道 / 可疑指纹
    （低价 p25 以下 + 命中 ≥85% = ultra_hit_cheap_quartile，见 channel_ranker v4 信号）。
 
-降级纪律（同 station_onboard 档位逻辑）：缺 A6API_CONSOLE_SESSION → 只出目录面并标注
+降级纪律（同 station_onboard 档位逻辑）：缺 A6API_CONSOLE_TOKEN → 只出目录面并标注
 console-auth-required；网络/解析失败 → 对应面 error 字段，不中断其他面。
 
 用法：python3 scripts/a6api_status.py --json [--base https://cf.a6api.net] [--pages 6]
@@ -152,12 +151,10 @@ _BALANCE_ROW_KEYS = (
 
 
 def _get_json(url: str, token: str | None = None, uid: str | None = None,
-              cookie: str | None = None, timeout: int = 15):
+              timeout: int = 15):
     headers = {"Accept": "application/json", "User-Agent": UA}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    if cookie:
-        headers["Cookie"] = f"session={cookie}"
     if uid:
         headers["New-Api-User"] = uid
     req = urllib.request.Request(url, headers=headers)
@@ -178,11 +175,11 @@ def pricing_face(base: str, key: str | None) -> dict:
 
 
 def token_face(base: str, sess: str | None, token: str | None, uid: str | None) -> dict:
-    if not sess and not token:
-        return {"error": "console-auth-required（A6API_CONSOLE_SESSION 未配置）"}
+    eff = token or sess
+    if not eff:
+        return {"error": "console-auth-required（A6API_CONSOLE_TOKEN 未配置）"}
     try:
-        data = _get_json(f"{base}/api/token/?p=1&size=20", token=None if sess else token,
-                         uid=uid, cookie=sess)
+        data = _get_json(f"{base}/api/token/?p=1&size=20", token=eff, uid=uid)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return {"error": str(exc)[:160]}
     items = (data.get("data") or {}).get("items") or []
@@ -208,7 +205,7 @@ def _market_items(base: str, sess: str | None, token: str | None, uid: str | Non
     try:
         for p in range(1, max(1, pages) + 1):
             url = f"{base}/api/marketplace/channels/search?page={p}&page_size=100&sort=default&token_id=0&include_user_disabled=false"
-            data = _get_json(url, token=None if sess else token, uid=uid, cookie=sess)
+            data = _get_json(url, token=token or sess, uid=uid)
             items = (data.get("data") or {}).get("items") or []
             channels.extend(items)
             if len(items) < 100:
@@ -241,9 +238,7 @@ def _local_channel_rows() -> list[dict]:
 def market_face(base: str, sess: str | None, token: str | None, uid: str | None, pages: int,
                 raw_sink: dict | None = None) -> dict:
     if not sess and not token:
-        return {"error": "console-auth-required（A6API_CONSOLE_SESSION / A6API_CONSOLE_API_KEY 未配置）"}
-    if sess and not uid:
-        return {"error": "console-auth-required（A6API_CONSOLE_SESSION / A6API_CONSOLE_UID 未配置）"}
+        return {"error": "console-auth-required（A6API_CONSOLE_TOKEN / A6API_CONSOLE_API_KEY 未配置）"}
     channels, error = _market_items(base, sess, token, uid, pages)
     if not error:
         seen = {(item.get("model_name"), item.get("channel_id")) for item in channels}
@@ -619,9 +614,7 @@ def routing_face(
     """
     by_model = (market or {}).get("byModel") or {}
     if not sess and not token:
-        return {"error": "console-auth-required（A6API_CONSOLE_SESSION / A6API_CONSOLE_API_KEY 未配置）"}
-    if sess and not uid:
-        return {"error": "console-auth-required（A6API_CONSOLE_SESSION / A6API_CONSOLE_UID 未配置）"}
+        return {"error": "console-auth-required（A6API_CONSOLE_TOKEN / A6API_CONSOLE_API_KEY 未配置）"}
     tokens = (account or {}).get("tokens") if isinstance(account, dict) else None
     token_ids: list[int] = []
     if isinstance(tokens, list):
@@ -1022,14 +1015,14 @@ def _resolve_account(account_id: str | None = None):
 def _creds(
     account_id: str | None = None,
 ) -> tuple[str | None, str | None, str | None, str | None]:
-    """(api key, console session, console token, console uid)：只从注册表/环境读，绝不回显/落盘。"""
+    """(api key, None, console token, console uid)：只从注册表/环境读，绝不回显/落盘。"""
     res = _resolve_account(account_id)
     acct = res.account
     if acct is None:
         return (None, None, None, None)
     return (
         acct.model_token or None,
-        acct.console_session or None,
+        None,
         acct.console_api_key or None,
         acct.console_uid or None,
     )
@@ -1041,10 +1034,9 @@ def collect_log_rows(base: str, sess: str | None, token: str | None, uid: str | 
 
     返回 (rows, error)：error 非空时 rows 是已取到的部分（不假装完整）；缺凭据/pages<=0 → 空表。
     """
-    if not sess and not token:
-        return [], "console-auth-required（A6API_CONSOLE_SESSION / A6API_CONSOLE_API_KEY 未配置）"
-    if sess and not uid:
-        return [], "console-auth-required（A6API_CONSOLE_SESSION / A6API_CONSOLE_UID 未配置）"
+    eff = token or sess
+    if not eff:
+        return [], "console-auth-required（A6API_CONSOLE_TOKEN / A6API_CONSOLE_API_KEY 未配置）"
     if pages <= 0:
         return [], None
     rows: list[dict] = []
@@ -1052,7 +1044,7 @@ def collect_log_rows(base: str, sess: str | None, token: str | None, uid: str | 
         for p in range(1, pages + 1):
             data = _get_json(
                 f"{base}/api/log/self?p={p}&page_size={LOG_PAGE_SIZE}",
-                token=None if sess else token, uid=uid, cookie=sess,
+                token=eff, uid=uid,
             )
             items = (data.get("data") or {}).get("items") or []
             rows.extend(it for it in items if isinstance(it, dict))
@@ -1074,18 +1066,16 @@ def wallet_face(
 
     token face 的 `remain_quota` 在“按量扣钱包”的账号上恒 0，用它算余额会把
     真实余额读成 0/未知（2026-11-14 事故同源）。钱包面优先，token 面只作明细。
-    支持 Cookie (session+uid) 与 Bearer (console_token) 双认证。
+    使用 Bearer (console_token) + New-Api-User 认证。
     """
-    if not sess and not token:
-        return {"error": "console-auth-required（A6API_CONSOLE_SESSION / A6API_CONSOLE_API_KEY 未配置）"}
-    if sess and not uid:
-        return {"error": "console-auth-required（A6API_CONSOLE_SESSION / A6API_CONSOLE_UID 未配置）"}
+    eff = token or sess
+    if not eff:
+        return {"error": "console-auth-required（A6API_CONSOLE_TOKEN / A6API_CONSOLE_API_KEY 未配置）"}
     try:
         data = _get_json(
             f"{base}/api/user/self",
-            token=None if sess else token,
+            token=eff,
             uid=uid,
-            cookie=sess,
         )
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return {"error": str(exc)[:160]}
@@ -1110,7 +1100,7 @@ def build(
     res = _resolve_account(account_id)
     acct = res.account
     key = (acct.model_token or None) if acct is not None else None
-    sess = (acct.console_session or None) if acct is not None else None
+    sess = None
     token = (acct.console_api_key or None) if acct is not None else None
     uid = (acct.console_uid or None) if acct is not None else None
     catalog_doc = pricing_face(base, key)

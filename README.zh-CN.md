@@ -98,7 +98,6 @@ magpie plugin options "A6API Router" '{"port":3481,"envFile":"'"$HOME"'/.config/
 ```bash
 A6API_API_KEY=sk-...
 A6API_CONSOLE_API_KEY=...            # Bearer 控制台密钥
-# 或者：A6API_CONSOLE_SESSION=... + A6API_CONSOLE_UID=...
 A6API_MODELS=model-a,model-b         # 可选；不填则读 profiles/omp/models.yml
 A6API_ACTIVE_MODEL_WINDOW_S=21600
 ```

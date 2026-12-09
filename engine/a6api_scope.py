@@ -89,12 +89,12 @@ class AuthRequired(RuntimeError):
 
 def _request_once(
     url: str,
-    sess: str,
+    token: str,
     uid: str,
     *,
     console_token: str = "",
 ) -> dict:
-    """GET 一次（不重试）：支持 Cookie session+New-Api-User 或 Bearer console_token。
+    """GET 一次（不重试）：使用 Bearer console_token + New-Api-User。
 
     失败分级：401/403 → AuthRequired（凭据问题，不重试）；429/5xx、URLError/SSL EOF
     等传输层失败 → _Transient（由 _request 重试）；其它 4xx 与畸形响应 → RuntimeError。
@@ -104,12 +104,10 @@ def _request_once(
         "Accept": "application/json",
         "Content-Type": "application/json",
     }
-    if console_token and not sess:
-        headers["Authorization"] = f"Bearer {console_token}"
-        if uid:
-            headers["New-Api-User"] = uid
-    else:
-        headers["Cookie"] = f"session={sess}"
+    eff_token = console_token or token
+    if eff_token:
+        headers["Authorization"] = f"Bearer {eff_token}"
+    if uid:
         headers["New-Api-User"] = uid
     req = urllib.request.Request(url, method="GET", headers=headers)
     try:
@@ -119,8 +117,8 @@ def _request_once(
         detail = exc.read().decode(errors="replace")[:300]
         if exc.code in (401, 403):
             raise AuthRequired(
-                f"认证失败（HTTP {exc.code}）：A6API console 会话失效或权限不足，"
-                f"请刷新 A6API_CONSOLE_SESSION/A6API_CONSOLE_UID 后重试。响应：{detail}"
+                f"认证失败（HTTP {exc.code}）：A6API console 令牌失效或权限不足，"
+                f"请刷新 A6API_CONSOLE_TOKEN/A6API_CONSOLE_UID 后重试。响应：{detail}"
             ) from exc
         if exc.code == 429 or exc.code >= 500:
             raise _Transient(f"HTTP {exc.code} for {url}: {detail}") from exc

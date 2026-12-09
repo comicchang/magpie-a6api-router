@@ -479,7 +479,7 @@ class A6ApiAdapter:
     ) -> None:
         if sess is None or uid is None:
             auth = a6api_http.require_account_credentials()
-            sess = auth.session
+            sess = auth.token
             uid = auth.uid
             if not console_token:
                 console_token = auth.token
@@ -1419,10 +1419,9 @@ def _http_exchange(method: str, url: str, sess: str, uid: str,
     调用方通过 ``ManualPoolApiError.retry_after_s`` 取得，绝不无脑重试。
     """
     headers = {"Accept": "application/json", "User-Agent": a6api_http.UA}
-    if sess:
-        headers["Cookie"] = f"session={sess}"
-    elif console_token:
-        headers["Authorization"] = f"Bearer {console_token}"
+    eff_token = console_token or sess
+    if eff_token:
+        headers["Authorization"] = f"Bearer {eff_token}"
     if uid:
         headers["New-Api-User"] = uid
     data = None

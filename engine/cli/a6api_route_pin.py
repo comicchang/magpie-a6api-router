@@ -65,8 +65,8 @@ unmanaged_channels}——live 有订阅但我们没在 models.yml 登记的一�
 （池策略字段齐全 + pins 必须为空），**findings 不是 error**：不改退出码、不阻断
 apply；`reconcile` = 逐模型动作清单（reconcile_plan 原返回值）。
 
-API 面（2026-11-12 浏览器抓包确认，主 base https://cf.a6api.net、备 https://api.a6api.vip；认证 = Cookie
-session=<A6API_CONSOLE_SESSION> + New-Api-User: <A6API_CONSOLE_UID> 或控制台 Bearer）：
+API 面（主 base https://cf.a6api.net、备 https://api.a6api.vip；认证 = 控制台 Bearer
+Authorization: Bearer <A6API_CONSOLE_TOKEN> + New-Api-User: <A6API_CONSOLE_UID>）：
     GET    /api/subscriptions?p=1&page_size=100&token_id=<id>&model_names=<m>
            → {"data": {"items": [sub]}}
     GET    /api/subscriptions/{id} → {"data": sub}
@@ -83,7 +83,7 @@ session=<A6API_CONSOLE_SESSION> + New-Api-User: <A6API_CONSOLE_UID> 或控制台
            &token_id=0&include_user_disabled=false → 渠道快照 items
 
 sub.channels[] 元素含 channel_id / route_effective / state:"active"。
-凭据只从环境变量读（约定同 scripts/a6api_status.py）：A6API_CONSOLE_SESSION、
+凭据只从环境变量读（约定同 scripts/a6api_status.py）：A6API_CONSOLE_TOKEN、
 A6API_CONSOLE_UID；绝不打印/落盘。
 
 峰谷画像开关已移除（2026-11-27 用户裁定：峰谷时段变价与渠道调价**统一为当前实际
@@ -223,8 +223,6 @@ _ACTIVE_MODEL_TOKEN: str = ""
 
 def _default_require_credentials() -> tuple[str, str]:
     auth = _http_mod.require_account_credentials(_ACTIVE_ACCOUNT_ID)
-    if auth.mode == "cookie":
-        return auth.session, auth.uid
     return auth.token, auth.uid
 
 
@@ -235,11 +233,10 @@ require_credentials = _DEFAULT_REQUIRE_CREDENTIALS
 def resolve_account_auth(account_id: str | None = None):
     """解析控制台认证（优先遵守单测对 `rp.require_credentials` 的 monkeypatch）。"""
     if require_credentials is not _DEFAULT_REQUIRE_CREDENTIALS:
-        sess, uid = require_credentials()
+        tok, uid = require_credentials()
         return _http_mod.ConsoleAuth(
-            mode="cookie",
-            session=sess,
-            token="",
+            mode="bearer",
+            token=tok,
             uid=uid,
             account_id=account_id or _accounts_mod.DEFAULT_ACCOUNT_ID,
             token_name=DEFAULT_TOKEN_NAME,
@@ -745,16 +742,8 @@ _fmt_denylist = _gates_mod._fmt_denylist
 
 def _request(method: str, url: str, sess: str, uid: str, body: dict | None = None,
              timeout: int = 45, *, console_token: str = "") -> dict:
-    if console_token:
-        return _http_mod._request(
-            method, url, sess, uid, body=body, timeout=timeout, console_token=console_token
-        )
-    active_tok = _ACTIVE_CONSOLE_TOKEN
-    if active_tok and (not sess or sess == active_tok):
-        return _http_mod._request(
-            method, url, "", uid, body=body, timeout=timeout, console_token=active_tok
-        )
-    return _http_mod._request(method, url, sess, uid, body=body, timeout=timeout)
+    eff = console_token or sess or _ACTIVE_CONSOLE_TOKEN
+    return _http_mod._request(method, url, eff, uid, body=body, timeout=timeout)
 
 
 def _get(url: str, sess: str, uid: str) -> dict:
@@ -2245,7 +2234,7 @@ def _print_scope(report: dict) -> None:
 
 def cmd_plan(args: argparse.Namespace) -> int:
     auth = resolve_account_auth(getattr(args, "account", None))
-    sess, uid = auth.session, auth.uid
+    sess, uid = auth.token, auth.uid
     token_name = resolve_token_name(args, auth)
     with _account_context(auth):
         models = resolve_models(args)
@@ -2559,7 +2548,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     _disabled = getattr(_mp_mod, "DISABLED_MODEL_IDS", frozenset()) if _mp_mod is not None else frozenset()
 
     auth = resolve_account_auth(getattr(args, "account", None))
-    sess, uid = auth.session, auth.uid
+    sess, uid = auth.token, auth.uid
     token_name = resolve_token_name(args, auth)
     with _account_context(auth):
         models = [m for m in resolve_models(args) if m not in _disabled]
