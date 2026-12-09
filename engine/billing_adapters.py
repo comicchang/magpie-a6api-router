@@ -11,6 +11,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+
+from . import channel_ranker as _cr
 
 A6API_STATION = "a6api"
 MARKET_MIN_SUCCESS_RATE = 9000  # 万分比；与 a6api_route_pin.MIN_SUCCESS_RATE 同口径
@@ -59,13 +62,27 @@ class A6APIAdapter(StationAdapter):
         avail = row.get("listing_availability")
         if avail is not None and avail not in (1, True):
             return "listing_unavailable"
+        if _cr._is_row_cooling(row):
+            return "circuit_cooling"
+        if _cr.is_tail_outage(row):
+            return "tail_outage"
         succ = row.get("recent_success_rate")
         if succ is not None:
+            if isinstance(succ, bool):
+                return "invalid_success_rate"
             try:
-                if float(succ) < MARKET_MIN_SUCCESS_RATE:
-                    return "low_success_rate"
+                v = float(succ)
             except (TypeError, ValueError):
                 return "invalid_success_rate"
+            if not math.isfinite(v) or v < 0.0 or v > 10000.0:
+                return "invalid_success_rate"
+            bps = (
+                int(round(v * 10000.0))
+                if (0.0 < v <= 1.0 and (isinstance(succ, float) or (isinstance(succ, str) and "." in succ)))
+                else int(round(v))
+            )
+            if bps < MARKET_MIN_SUCCESS_RATE:
+                return "low_success_rate"
         return None
 
     def channel_of(self, entry: dict) -> int | None:

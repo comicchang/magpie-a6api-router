@@ -134,6 +134,23 @@ def _peak_worst_factor(profile: dict | None, model: str, channel: Any) -> float:
     return max(peak_multiplier(profile, model, channel, hour) for hour in range(24))
 
 
+def _rate_bps(value: object) -> int | None:
+    """成功率/命中率统一归一化到 bps（0..10000）：兼容 int/float/数值串及 0..1 浮点口径。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v < 0.0 or v > 10000.0:
+        return None
+    if v == 0.0:
+        return 0
+    if v <= 1.0 and (isinstance(value, float) or (isinstance(value, str) and "." in value)):
+        return int(round(v * 10000.0))
+    return int(round(v))
+
+
 def _cooling_state(row: dict) -> tuple[bool, int]:
     """返回 (是否处于冷却/熔断态, 最大剩余冷却秒数)，同时兼容 circuit_status 与 cooldown_status。"""
     cooling = row.get("circuit_blocked") is True
@@ -170,13 +187,13 @@ def _row_pool_healthy(row: dict, deny: set[int] | frozenset[int] = frozenset()) 
     is_cooling, _rem = _cooling_state(row)
     if is_cooling:
         return False
-    sr = row.get("success_rate_24h")
-    if isinstance(sr, int) and not isinstance(sr, bool) and sr < POOL_MIN_SUCCESS_RATE_BPS:
+    sr = _rate_bps(row.get("success_rate_24h"))
+    if sr is not None and sr < POOL_MIN_SUCCESS_RATE_BPS:
         return False
-    sr_rec = row.get("recent_success_rate")
+    sr_rec = _rate_bps(row.get("recent_success_rate"))
     samples = _num(row.get("sample_count"))
     if (
-        isinstance(sr_rec, int) and not isinstance(sr_rec, bool)
+        sr_rec is not None
         and (samples is None or samples >= POOL_RECENT_SR_MIN_SAMPLES)
         and sr_rec < POOL_MIN_RECENT_SUCCESS_RATE_BPS
     ):
@@ -1068,17 +1085,19 @@ def member_target(
     )
 
     def _is_fuse_grade(row: dict) -> bool:
-        sr_r = row.get("recent_success_rate")
-        sr_24 = row.get("success_rate_24h")
-        if not (isinstance(sr_r, int) and not isinstance(sr_r, bool) and sr_r >= POOL_FUSE_MIN_RECENT_SR_BPS):
+        if _cooling_state(row)[0]:
             return False
-        if not (isinstance(sr_24, int) and not isinstance(sr_24, bool) and sr_24 >= POOL_FUSE_MIN_SR24_BPS):
+        sr_r = _rate_bps(row.get("recent_success_rate"))
+        sr_24 = _rate_bps(row.get("success_rate_24h"))
+        if sr_r is None or sr_r < POOL_FUSE_MIN_RECENT_SR_BPS:
+            return False
+        if sr_24 is None or sr_24 < POOL_FUSE_MIN_SR24_BPS:
             return False
         if _cr.is_tail_outage(row):
             return False
         if has_cached_market:
-            ch = row.get("cache_hit_rate_24h")
-            if not (isinstance(ch, (int, float)) and not isinstance(ch, bool) and ch >= 5000):
+            ch = _rate_bps(row.get("cache_hit_rate_24h"))
+            if ch is None or ch < 5000:
                 return False
         if p75_calls is not None:
             c24 = row.get("calls_24h")
@@ -1090,11 +1109,16 @@ def member_target(
                 return False
         return True
 
+    safe_eligible_ranked = [c for c in pool_ranked if c.eligible]
+    primary_best_raw = (
+        _raw_listing_ratio(row_by_cid.get(safe_eligible_ranked[0].channel_id))
+        if safe_eligible_ranked else math.inf
+    )
     primary_anchor_score = None
-    if eligible_ranked:
-        _a_idx = _cr._normal_anchor_index(eligible_ranked)
-        if _num(eligible_ranked[_a_idx].score) is not None:
-            primary_anchor_score = float(eligible_ranked[_a_idx].score)
+    if safe_eligible_ranked:
+        _a_idx = _cr._normal_anchor_index(safe_eligible_ranked)
+        if _num(safe_eligible_ranked[_a_idx].score) is not None:
+            primary_anchor_score = float(safe_eligible_ranked[_a_idx].score)
     fuse_members: set[int] = set()
     primary_has_fuse = any(_is_fuse_grade(row_by_cid.get(cid) or {}) for cid in target_members)
     if (
@@ -1102,20 +1126,32 @@ def member_target(
         and primary_anchor_score is not None and primary_anchor_score > 0
         and len(target_members) >= 1
     ):
+        target_set_now = set(target_members)
         primary_suppliers = {
-            c.supplier for c in eligible_ranked
-            if c.channel_id in set(target_members) and c.supplier
+            c.supplier for c in safe_eligible_ranked
+            if c.channel_id in target_set_now and c.supplier
         }
         fuse_pool = [
-            c for c in eligible_ranked
-            if c.channel_id not in set(target_members)
+            c for c in safe_eligible_ranked
+            if c.channel_id not in target_set_now
+            and c.channel_id not in admit_hijackers
             and _num(c.score) is not None
             and float(c.score) <= primary_anchor_score * POOL_FUSE_MAX_SPREAD
+            and (
+                not math.isfinite(primary_best_raw)
+                or _raw_listing_ratio(row_by_cid.get(c.channel_id)) >= primary_best_raw - 1e-12
+            )
             and _is_fuse_grade(row_by_cid.get(c.channel_id) or {})
         ]
-        # 优先不同供应商，再按综合分升序
-        fuse_pool.sort(key=lambda c: (0 if (c.supplier and c.supplier not in primary_suppliers) else 1, c.score, c.channel_id))
+        # 优先不同供应商，再按相对锚点分粗分桶（10% 粒度防多机微差抖动）+ channel_id 确定性决胜
+        fuse_pool.sort(key=lambda c: (
+            0 if (c.supplier and c.supplier not in primary_suppliers) else 1,
+            int(round((float(c.score) / primary_anchor_score) * 10)),
+            c.channel_id,
+        ))
         for fc in fuse_pool[:POOL_FUSE_MAX]:
+            if len(target_members) >= _cr.POOL_SOFT_MAX and len(target_members) >= 2:
+                target_members = target_members[:-1]
             target_members.append(fc.channel_id)
             fuse_members.add(fc.channel_id)
 
@@ -1147,12 +1183,12 @@ def member_target(
         cand_raw = _raw_listing_ratio(row)
         if math.isfinite(cand_raw):
             raw_ratios[cid] = cand_raw
-        sr24 = row.get("success_rate_24h")
-        sr_rec = row.get("recent_success_rate")
+        sr24 = _rate_bps(row.get("success_rate_24h"))
+        sr_rec = _rate_bps(row.get("recent_success_rate"))
         samples = _num(row.get("sample_count"))
-        is_chronic_low_sr = isinstance(sr24, int) and not isinstance(sr24, bool) and sr24 < POOL_EVICT_SUCCESS_RATE_BPS
+        is_chronic_low_sr = sr24 is not None and sr24 < POOL_EVICT_SUCCESS_RATE_BPS
         is_recent_collapse = (
-            isinstance(sr_rec, int) and not isinstance(sr_rec, bool)
+            sr_rec is not None
             and (samples is None or samples >= POOL_RECENT_SR_MIN_SAMPLES)
             and sr_rec < POOL_EVICT_RECENT_SUCCESS_RATE_BPS
         )
@@ -1180,10 +1216,21 @@ def member_target(
         )
         if is_hard_bad:
             hard_unhealthy.add(cid)
-        # 保险丝级稳定高并发备胎（sr_rec≥98% ∧ sr24≥99% ∧ ≤4×锚点分）豁免 2.20× 价差驱逐，
+        is_evict_hijacker = (
+            best_cand is not None
+            and cid not in target_members
+            and math.isfinite(best_raw_val)
+            and math.isfinite(best_cand.score) and best_cand.score > 0
+            and cand_raw < best_raw_val - 1e-12
+            and (is_hard_bad or cand.score > best_cand.score * evict_tol)
+        )
+        if is_evict_hijacker:
+            evict_hijackers.add(cid)
+        # 保险丝级稳定高并发备胎（sr_rec≥98% ∧ sr24≥99% ∧ ≤4×锚点分 ∧ 非冷却 ∧ 非劫持）豁免 2.20× 价差驱逐，
         # 防止手工或自动加入的企业兜底渠道被当作“偏贵劣化”踢出池子。
         is_protected_fuse = (
             not is_hard_bad
+            and not is_evict_hijacker
             and _is_fuse_grade(row)
             and anchor_score is not None and anchor_score > 0
             and _num(cand.score) is not None
@@ -1197,16 +1244,6 @@ def member_target(
             and float(cand.score) > anchor_score * POOL_EVICT_SPREAD
         ):
             evict_bad.add(cid)
-        if (
-            best_cand is not None
-            and cid not in target_members
-            and math.isfinite(best_raw_val)
-            and math.isfinite(best_cand.score) and best_cand.score > 0
-        ):
-            if cand_raw < best_raw_val - 1e-12 and (
-                is_hard_bad or cand.score > best_cand.score * evict_tol
-            ):
-                evict_hijackers.add(cid)
     return {
         "members": target_members,
         "fuse_members": sorted(fuse_members),
@@ -1218,7 +1255,7 @@ def member_target(
         "hard_unhealthy": sorted(hard_unhealthy),
         "soft_unhealthy": sorted(c for c in (soft_deny or ()) if c in row_by_cid),
         "evict_bad": sorted(evict_bad),
-        "width": len(selection.target),
+        "width": len(target_members),
         "degraded": bool(selection.degradations),
         "degradations": list(selection.degradations),
         "cliff_at": selection.truncated_at,

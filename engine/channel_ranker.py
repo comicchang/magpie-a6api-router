@@ -222,10 +222,7 @@ def detect_bait_channels(
         if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
             disabled_cids.add(cid)
             continue
-        cs = row.get("circuit_status")
-        if row.get("circuit_blocked") is True or (
-            isinstance(cs, dict) and str(cs.get("state") or "").strip().lower() in ("cooling", "open", "half_open")
-        ):
+        if _is_row_cooling(row):
             disabled_cids.add(cid)
             continue
         if row.get("listing_availability", 1) not in (1, True):
@@ -643,10 +640,7 @@ def rank_channels(rows: list[dict], model: str, workload: Workload | None = None
         try:
             if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
                 raise ValueError("channel disabled")
-            cs = row.get("circuit_status")
-            if row.get("circuit_blocked") is True or (
-                isinstance(cs, dict) and str(cs.get("state") or "").strip().lower() in ("cooling", "open", "half_open")
-            ):
+            if _is_row_cooling(row):
                 raise ValueError("circuit blocked")
             if row.get("listing_availability", 1) not in (1, True):
                 raise ValueError("listing unavailable")

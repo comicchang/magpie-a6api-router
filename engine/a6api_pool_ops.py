@@ -305,14 +305,24 @@ def overlay_live_member_stats(rows: list[dict], subs_by_model: dict[str, list[di
             elif reason == "supplier_unavailable" or state in DEAD_MEMBER_STATES:
                 merged["supplier_channel_disabled"] = True
                 merged["listing_availability"] = 0
-        cs_src = live if (live is not None and isinstance(live.get("circuit_status"), dict)) else prev
-        if cs_src is not None and isinstance(cs_src.get("circuit_status"), dict):
-            merged["circuit_status"] = dict(cs_src["circuit_status"])
-        cd_src = live if (live is not None and isinstance(live.get("cooldown_status"), dict)) else prev
-        if cd_src is not None and isinstance(cd_src.get("cooldown_status"), dict):
-            merged["cooldown_status"] = dict(cd_src["cooldown_status"])
-        if is_circuit_blocked(merged):
-            merged["circuit_blocked"] = True
+        # 熔断/冷却态以 live 权威覆盖（显式 None 清除旧快照粘滞冷却），仅当 live 缺失该键时回退 prev。
+        if live is not None or prev is not None:
+            for key in ("circuit_status", "cooldown_status"):
+                if live is not None and key in live:
+                    val = live.get(key)
+                    if isinstance(val, dict):
+                        merged[key] = dict(val)
+                    else:
+                        merged.pop(key, None)
+                elif prev is not None and key in prev:
+                    val = prev.get(key)
+                    if isinstance(val, dict):
+                        merged[key] = dict(val)
+                    else:
+                        merged.pop(key, None)
+            merged.pop("circuit_blocked", None)
+            if is_circuit_blocked(merged):
+                merged["circuit_blocked"] = True
         out.append(merged)
     return out
 
@@ -840,28 +850,59 @@ POOL_DENY_EVICT_MIN = 3  # events 明细兜底阈值：与写面 DENY_MIN_FAILUR
 # （2026-11-27 会诊决议 A8：deny 列表恒进为主路径；events 分支是防手改/旧格式文件的
 # 纵深防御，阈值故意同写面——任何 count≥3 已被写面聚合进 deny 列表，此分支可证冗余）
 # 运行时示例：7288 deny∈名单（累计 208 次拒绝）但 events=4 —— deny 恒进已覆盖。
+CHANNEL_DENY_MAX_AGE_S = 24 * 3600
+CHANNEL_LOCAL_SIGNAL_MAX_AGE_S = 6 * 3600
+
+
+def _load_channel_health_doc(
+    path: Path | None = None,
+    *,
+    max_age_s: float | None = None,
+    now: float | None = None,
+) -> dict | None:
+    """读取 `channel-health.json` 并校验新鲜度（超龄返回 None，防僵尸故障长期滞留）。"""
+    target = Path(path) if path is not None else CHANNEL_HEALTH_PATH
+    try:
+        raw_text = target.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if max_age_s is not None and max_age_s > 0:
+        now_ts = time.time() if now is None else float(now)
+        ts = _epoch_of(data.get("generated_at") or data.get("updated_at") or data.get("observed_at"))
+        if ts is None:
+            try:
+                ts = float(target.stat().st_mtime)
+            except OSError:
+                ts = None
+        if ts is not None and (now_ts - ts) > float(max_age_s):
+            return None
+    return data
 
 
 def channel_deny_channels(model: str | None,
-                          path: Path | None = None) -> set[int]:
+                          path: Path | None = None,
+                          *,
+                          now: float | None = None,
+                          max_age_s: float | None = CHANNEL_DENY_MAX_AGE_S) -> set[int]:
     """请求路径线路证据 → 不可选线路集合。
 
     口径：`deny.<model>` 列表恒排除；`events` 明细同模型累计 count ≥ POOL_DENY_EVICT_MIN
     也排除。模型名按请求 wire 精确匹配（channel-health 的 key 就是请求 wire）。
+    超龄文件（默认 > 24h）忽略，防止定时采集停止后陈旧故障永久锁死渠道。
     """
     if not model:
         return set()
-    try:
-        data = json.loads((path or CHANNEL_HEALTH_PATH).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return set()
-    if not isinstance(data, dict):
+    data = _load_channel_health_doc(path, max_age_s=max_age_s, now=now)
+    if data is None:
         return set()
     bad: set[int] = set()
     deny = data.get("deny") or {}
     if isinstance(deny, dict):
         for cid in deny.get(model) or []:
-            if isinstance(cid, int):
+            if isinstance(cid, int) and not isinstance(cid, bool):
                 bad.add(cid)
             elif isinstance(cid, str) and cid.isdigit():
                 bad.add(int(cid))
@@ -871,9 +912,9 @@ def channel_deny_channels(model: str | None,
             if not isinstance(row, dict) or row.get("model") != model:
                 continue
             count = row.get("count")
-            if isinstance(count, int) and count >= POOL_DENY_EVICT_MIN:
+            if isinstance(count, int) and not isinstance(count, bool) and count >= POOL_DENY_EVICT_MIN:
                 cid = row.get("channel")
-                if isinstance(cid, int):
+                if isinstance(cid, int) and not isinstance(cid, bool):
                     bad.add(cid)
                 elif isinstance(cid, str) and cid.isdigit():
                     bad.add(int(cid))
@@ -889,21 +930,21 @@ LOCAL_FAIL_SOFT_DENY_RATE = 0.50
 def channel_local_failure_signals(
     model: str | None,
     path: Path | None = None,
+    *,
+    now: float | None = None,
+    max_age_s: float | None = CHANNEL_LOCAL_SIGNAL_MAX_AGE_S,
 ) -> tuple[dict[int, float], set[int]]:
-    """从 `channel-health.json`（本地真实请求 ok + events 计数）提炼本地失败惩罚与软排除。
+    """从 `channel-health.json`（账号控制台 24h 同窗 ok + events 计数）提炼失败惩罚与软排除。
 
     返回 `(multipliers, soft_deny)`：
       - 样本 `ok + fail >= 5` 且 `fail >= 2` 且 `fail_rate > 20%` → 有界惩罚 `1.0..3.0`；
       - 样本 `ok + fail >= 5` 且 `fail >= 3` 且 `fail_rate >= 50%` → 加入 `soft_deny`。
-    文件缺失/损坏返回 `({}, set())`（fail-open，不阻断主流程）。
+    文件缺失/损坏/超龄（默认 > 6h）返回 `({}, set())`（fail-open，不阻断主流程且不污染共享缓存）。
     """
     if not model:
         return {}, set()
-    try:
-        data = json.loads((path or CHANNEL_HEALTH_PATH).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}, set()
-    if not isinstance(data, dict):
+    data = _load_channel_health_doc(path, max_age_s=max_age_s, now=now)
+    if data is None:
         return {}, set()
 
     ok_map: dict[int, int] = {}

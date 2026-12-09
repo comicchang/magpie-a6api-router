@@ -1852,11 +1852,28 @@ def member_priority_scores(model: str, sub: dict) -> dict[int, float]:
                 if raw.get("recent_success_rate") is not None
                 else stats.get("recent_success_rate")
             ),
+            "success_rate_24h": (
+                raw.get("success_rate_24h")
+                if raw.get("success_rate_24h") is not None
+                else stats.get("success_rate_24h")
+            ),
             "sample_count": (
                 raw.get("sample_count")
                 if raw.get("sample_count") is not None
                 else stats.get("sample_count")
             ),
+            "calls_24h": (
+                raw.get("calls_24h")
+                if raw.get("calls_24h") is not None
+                else stats.get("calls_24h")
+            ),
+            "success_buckets": (
+                raw.get("success_buckets")
+                if raw.get("success_buckets") is not None
+                else stats.get("success_buckets")
+            ),
+            "circuit_status": raw.get("circuit_status"),
+            "cooldown_status": raw.get("cooldown_status"),
         })
     if not rows:
         return {}
