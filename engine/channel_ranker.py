@@ -512,6 +512,55 @@ def wilson_lower(k: float, n: float) -> float:
     return (p + z*z/(2*n) - z*math.sqrt(p*(1-p)/n + z*z/(4*n*n))) / (1+z*z/n)
 
 
+def _nonempty_success_buckets(row: Mapping[str, Any]) -> list[tuple[float, float]]:
+    """提取 `success_buckets` 非空桶列表 `[(sample_count, success_count), ...]`（按时间升序，尾部最新）。"""
+    raw = row.get("success_buckets")
+    if not isinstance(raw, list):
+        return []
+    out: list[tuple[float, float]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        s = item.get("sample_count")
+        k = item.get("success_count")
+        if isinstance(s, bool) or not isinstance(s, (int, float)) or s <= 0:
+            continue
+        if isinstance(k, bool) or not isinstance(k, (int, float)) or k < 0:
+            continue
+        s_f = float(s)
+        k_f = min(s_f, float(k))
+        out.append((s_f, k_f))
+    return out
+
+
+def is_tail_outage(
+    row: Mapping[str, Any],
+    *,
+    tail_buckets: int = 2,
+    min_samples: int = 15,
+    max_success_rate: float = 0.50,
+) -> bool:
+    """判定渠道是否处于尾部实时断崖宕机（最近 2 桶 ≥15 次请求且合并成功率 < 50%）。"""
+    buckets = _nonempty_success_buckets(row)
+    if len(buckets) < tail_buckets:
+        return False
+    tail = buckets[-tail_buckets:]
+    tot_s = sum(s for s, _ in tail)
+    tot_k = sum(k for _, k in tail)
+    if tot_s < min_samples:
+        return False
+    return (tot_k / tot_s) < max_success_rate
+
+
+def _failure_penalty(success: float) -> float:
+    """非线性失效率惩罚：s >= 0.95 恒 1.0（保健康渠道线性口径），s < 0.95 按断链+重试代价非线性放大。"""
+    s = max(0.01, min(1.0, float(success)))
+    if s >= 0.95:
+        return 1.0
+    excess = 0.95 - s
+    return 1.0 + 12.0 * excess + 60.0 * excess * excess
+
+
 def reliability(row: dict, flags: list[str]) -> dict:
     windows = {}
     for name, rate_key, buckets_key, weight in (
@@ -531,9 +580,18 @@ def reliability(row: dict, flags: list[str]) -> dict:
                 k += successes
             if n and rate is not None and abs(k/n-fraction(rate, rate_key)) > .01:
                 flags.append(f"{name}_rate_disagrees_with_counts_use_counts")
-        elif name == "recent" and rate is not None:
-            n = number(row.get("sample_count", 0), "sample_count")
-            k = n*fraction(rate, rate_key)
+        elif name == "recent":
+            sb = _nonempty_success_buckets(row)
+            if len(sb) >= 4:
+                # 时间衰减加权（尾部最新桶权重 1.0，向前每桶 ×0.75），快速暴露尾部断崖崩盘
+                m = len(sb)
+                for idx, (s_b, k_b) in enumerate(sb):
+                    decay = 0.75 ** (m - 1 - idx)
+                    n += s_b * decay
+                    k += k_b * decay
+            elif rate is not None:
+                n = number(row.get("sample_count", 0), "sample_count")
+                k = n*fraction(rate, rate_key)
         if not n:
             flags.append(f"{name}_sample_count_unknown_use_prior")
         # Explicit prior Beta(19, 1); a scoring bound, not identity evidence.
@@ -808,6 +866,42 @@ class PoolSelection:
     near_group: tuple[int, ...]
     degradations: tuple[str, ...]
 
+def _is_row_cooling(row: Mapping[str, Any]) -> bool:
+    if row.get("circuit_blocked") is True:
+        return True
+    for key in ("circuit_status", "cooldown_status"):
+        st = row.get(key)
+        if isinstance(st, Mapping) and str(st.get("state") or "").strip().lower() in ("cooling", "open", "half_open"):
+            return True
+    return False
+
+
+def _calls_24h_value(row: Mapping[str, Any]) -> float | None:
+    raw = row.get("calls_24h")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) and val >= 0 else None
+
+
+def _traffic_ref_calls(rows: Sequence[Mapping[str, Any]]) -> float | None:
+    """同模型 24h 流量健康参考水位（单边饱和上限 3000）：人多不加分，人少加罚。"""
+    vals = [v for v in (_calls_24h_value(r) for r in rows) if v is not None and v > 0]
+    if len(vals) < 5:
+        return None
+    return min(3000.0, max(200.0, float(statistics.median(vals))))
+
+
+def _low_traffic_factor(calls: float | None, ref_calls: float | None) -> float:
+    """单边低流量惩罚系数 [1.0, 1.5]：>= ref_calls 恒 1.0（人多的地方不一定好），低于 ref_calls 平滑加罚（人少的地方一定不好）。"""
+    if calls is None or ref_calls is None or ref_calls <= 0:
+        return 1.0
+    if calls >= ref_calls:
+        return 1.0
+    ratio = max(0.0, min(1.0, calls / ref_calls))
+    return 1.0 + 0.50 * (1.0 - math.sqrt(ratio))
+
+
 def _cache_prior(rows: Iterable[Mapping[str, Any]]) -> float:
     """同模型缓存命中先验：样本 >=20 的中位命中率，封顶 50%。
 
@@ -891,6 +985,7 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
     now_f = float(now) if check_price_age else 0.0
     max_age_f = float(price_max_age_s) if check_price_age else 0.0
     cache_prior = _cache_prior(rows)
+    ref_calls = _traffic_ref_calls(rows)
     out: list[RankedCandidate] = []
     for row in rows:
         row = dict(row)
@@ -915,10 +1010,7 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
                 unknown.append("price_stale")
         if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
             reasons.append("channel_disabled")
-        cs = row.get("circuit_status")
-        if row.get("circuit_blocked") is True or (
-            isinstance(cs, dict) and str(cs.get("state") or "").strip().lower() in ("cooling", "open", "half_open")
-        ):
+        if _is_row_cooling(row):
             reasons.append("circuit_blocked")
         if row.get("listing_availability", 1) not in (1, True):
             reasons.append("listing_unavailable")
@@ -994,11 +1086,16 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
         tps_factor = latency_gate.tps_factor(tps_value, median_tps, reliable=tps_reliable)
         score = math.inf
         if eff is not None and success:
-            # 多维综合评分因子：兼顾有效成本(eff)、历史成功率(success)、首字延迟(ttft_factor)、
-            # 流生成吞吐(tps_factor)以及缓存命中率（h）带来的综合效能红利。
-            # 高缓存命中率通道在同等成本下享有更优效能权重，防止纯低价但极慢极冷的劣质通道无限霸榜。
+            # 多维综合评分因子：有效成本(eff)、非线性失效率惩罚(fail_penalty)、首字延迟(ttft_factor)、
+            # 流生成吞吐(tps_factor)、缓存命中率(h)以及单边低流量惩罚(traffic_factor：
+            # 人多不加分，人少平滑加罚，避免极低并发小渠道凭虚高成功率霸榜)。
             cache_bonus = 1.0 - 0.15 * max(0.0, min(1.0, h))
-            score = (eff * cache_bonus) / max(0.01, success) * ttft_factor * tps_factor
+            traffic_factor = _low_traffic_factor(_calls_24h_value(row), ref_calls)
+            fail_penalty = _failure_penalty(success)
+            score = (
+                (eff * cache_bonus) / max(0.01, success)
+                * fail_penalty * ttft_factor * tps_factor * traffic_factor
+            )
         if score != math.inf:
             if not math.isfinite(score) or score <= 0:
                 # 1e-6 USD/M 一类挂牌会把有效成本压到 0，分数为 0 时排序会把它当成

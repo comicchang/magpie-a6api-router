@@ -121,16 +121,17 @@ DEAD_MEMBER_STATES = frozenset({"listing_unavailable", "listing_deleted"})
 
 
 def is_circuit_blocked(obj: object) -> bool:
-    """渠道或成员是否处于平台熔断拦截态（cooling / open / half_open）。"""
+    """渠道或成员是否处于平台熔断/冷却拦截态（同时检查 circuit_status 与 cooldown_status）。"""
     if not isinstance(obj, dict):
         return False
     if obj.get("circuit_blocked") is True:
         return True
-    cs = obj.get("circuit_status")
-    if isinstance(cs, dict):
-        state = str(cs.get("state") or "").strip().lower()
-        if state in CIRCUIT_BLOCKED_STATES:
-            return True
+    for key in ("circuit_status", "cooldown_status"):
+        st = obj.get(key)
+        if isinstance(st, dict):
+            state = str(st.get("state") or "").strip().lower()
+            if state in CIRCUIT_BLOCKED_STATES:
+                return True
     return False
 
 
@@ -286,6 +287,8 @@ def overlay_live_member_stats(rows: list[dict], subs_by_model: dict[str, list[di
                 ("success_rate_24h", "success_rate_24h"),
                 ("success_rate_7d", "success_rate_7d"),
                 ("sample_count", "sample_count"),
+                ("calls_24h", "calls_24h"),
+                ("success_buckets", "success_buckets"),
                 ("last_failure_code", "last_failure_code"),
                 ("last_failure_at", "last_failure_at"),
                 ("last_success_at", "last_success_at"),
@@ -305,8 +308,11 @@ def overlay_live_member_stats(rows: list[dict], subs_by_model: dict[str, list[di
         cs_src = live if (live is not None and isinstance(live.get("circuit_status"), dict)) else prev
         if cs_src is not None and isinstance(cs_src.get("circuit_status"), dict):
             merged["circuit_status"] = dict(cs_src["circuit_status"])
-            if is_circuit_blocked(cs_src):
-                merged["circuit_blocked"] = True
+        cd_src = live if (live is not None and isinstance(live.get("cooldown_status"), dict)) else prev
+        if cd_src is not None and isinstance(cd_src.get("cooldown_status"), dict):
+            merged["cooldown_status"] = dict(cd_src["cooldown_status"])
+        if is_circuit_blocked(merged):
+            merged["circuit_blocked"] = True
         out.append(merged)
     return out
 
@@ -499,6 +505,7 @@ def choose_calibrated_strict_ratio(
 
 def plan_member_ops(current, target, *,
                     schedulable: "set[int] | None" = None,
+                    healthy_schedulable: "set[int] | None" = None,
                     removable: "dict[int, bool] | None" = None,
                     protected: "set[int] | None" = None,
                     hijackers: "set[int] | None" = None,
@@ -550,8 +557,12 @@ def plan_member_ops(current, target, *,
     holds: list[dict] = []
     known = {int(k): s for k, s in (scores or {}).items() if _num(s) is not None}
     sched_known = {int(c) for c in schedulable} if schedulable is not None else None
+    healthy_known = (
+        {int(c) for c in healthy_schedulable}
+        if healthy_schedulable is not None else sched_known
+    )
     soft_depth = min(len(target_ids), 3) if target_ids else keep
-    needs_floor = sched_known is not None and len(sched_known) < min(keep, soft_depth)
+    needs_floor = healthy_known is not None and len(healthy_known) < min(keep, soft_depth)
     core_cut = _num(core_threshold)
 
     cur_scores = [known[cid] for cid in current_ids if cid in known]
@@ -560,8 +571,8 @@ def plan_member_ops(current, target, *,
     pool_full = (
         not lazy_pool
         and capacity is not None
-        and sched_known is not None
-        and len(sched_known) >= int(target_max)
+        and healthy_known is not None
+        and len(healthy_known) >= int(target_max)
         and worst_cur is not None
         and best_cur is not None
     )
@@ -582,8 +593,8 @@ def plan_member_ops(current, target, *,
                 lazy_pool
                 and winner_ok
                 and not needs_floor
-                and sched_known is not None
-                and len(sched_known) >= soft_depth
+                and healthy_known is not None
+                and len(healthy_known) >= soft_depth
                 and core_cut is not None
                 and cid in known
                 and known[cid] > core_cut
@@ -814,6 +825,7 @@ __all__ = [
     "overlay_live_member_stats",
     "plan_member_ops",
     "channel_deny_channels",
+    "channel_local_failure_signals",
 ]
 
 
@@ -866,6 +878,74 @@ def channel_deny_channels(model: str | None,
                 elif isinstance(cid, str) and cid.isdigit():
                     bad.add(int(cid))
     return bad
+
+
+LOCAL_FAIL_MIN_SAMPLES = 5
+LOCAL_FAIL_MIN_ERRORS = 2
+LOCAL_FAIL_WARN_RATE = 0.20
+LOCAL_FAIL_SOFT_DENY_RATE = 0.50
+
+
+def channel_local_failure_signals(
+    model: str | None,
+    path: Path | None = None,
+) -> tuple[dict[int, float], set[int]]:
+    """从 `channel-health.json`（本地真实请求 ok + events 计数）提炼本地失败惩罚与软排除。
+
+    返回 `(multipliers, soft_deny)`：
+      - 样本 `ok + fail >= 5` 且 `fail >= 2` 且 `fail_rate > 20%` → 有界惩罚 `1.0..3.0`；
+      - 样本 `ok + fail >= 5` 且 `fail >= 3` 且 `fail_rate >= 50%` → 加入 `soft_deny`。
+    文件缺失/损坏返回 `({}, set())`（fail-open，不阻断主流程）。
+    """
+    if not model:
+        return {}, set()
+    try:
+        data = json.loads((path or CHANNEL_HEALTH_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, set()
+    if not isinstance(data, dict):
+        return {}, set()
+
+    ok_map: dict[int, int] = {}
+    ok_section = (data.get("ok") or {}).get(model)
+    if isinstance(ok_section, dict):
+        for raw_cid, cnt in ok_section.items():
+            try:
+                cid = int(raw_cid)
+                n = int(cnt)
+            except (TypeError, ValueError):
+                continue
+            if cid > 0 and n > 0:
+                ok_map[cid] = n
+
+    fail_map: dict[int, int] = {}
+    for row in (data.get("events") or []):
+        if not isinstance(row, dict) or row.get("model") != model:
+            continue
+        raw_cid = row.get("channel")
+        cnt = row.get("count", 0)
+        try:
+            cid = int(raw_cid)
+            n = int(cnt)
+        except (TypeError, ValueError):
+            continue
+        if cid > 0 and n > 0:
+            fail_map[cid] = fail_map.get(cid, 0) + n
+
+    mults: dict[int, float] = {}
+    soft_deny: set[int] = set()
+    for cid, fails in fail_map.items():
+        if fails < LOCAL_FAIL_MIN_ERRORS:
+            continue
+        total = fails + ok_map.get(cid, 0)
+        if total < LOCAL_FAIL_MIN_SAMPLES:
+            continue
+        fail_rate = fails / total
+        if fail_rate > LOCAL_FAIL_WARN_RATE:
+            mults[cid] = round(1.0 + min(2.0, fail_rate * 3.0), 4)
+        if fails >= 3 and fail_rate >= LOCAL_FAIL_SOFT_DENY_RATE:
+            soft_deny.add(cid)
+    return mults, soft_deny
 
 
 #: 证据硬剔理由（plan/apply 共用）：满足严格门也不能阻止这些删除。

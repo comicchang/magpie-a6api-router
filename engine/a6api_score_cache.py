@@ -24,7 +24,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3  # v3: 补 overlay 可变字段（recent_p50_ms/success_rate_7d/last_sample_at/observed_at）
+SCHEMA_VERSION = 4  # v4: 补 calls_24h/supplier_id/circuit_status/cooldown_status/success_buckets + 非线性惩罚与保险丝层
 PLATFORM_ID = "a6api"
 DEFAULT_TTL_S = 1800
 DEFAULT_SCORE_CACHE_PATH = (
@@ -161,9 +161,20 @@ def snapshot_fingerprint(
             cid_key: Any = int(cid_raw) if cid_raw is not None and not isinstance(cid_raw, bool) else ""
         except (TypeError, ValueError):
             cid_key = str(cid_raw or "")
+        cs_obj = row.get("circuit_status") if isinstance(row.get("circuit_status"), Mapping) else {}
+        cd_obj = row.get("cooldown_status") if isinstance(row.get("cooldown_status"), Mapping) else {}
+        raw_buckets = row.get("success_buckets")
+        buckets_sig = (
+            tuple(
+                (_norm_num(b.get("sample_count")), _norm_num(b.get("success_count")))
+                for b in raw_buckets if isinstance(b, Mapping)
+            )
+            if isinstance(raw_buckets, list) and raw_buckets else None
+        )
         row_tuples.append((
             model_name,
             str(cid_key),
+            _norm_num(row.get("supplier_id")),
             _norm_num(row.get("input_price_micros")),
             _norm_num(row.get("output_price_micros")),
             _norm_num(row.get("cache_read_price_micros")),
@@ -176,6 +187,7 @@ def snapshot_fingerprint(
             _norm_num(row.get("recent_success_rate")),
             _norm_num(row.get("success_rate_24h")),
             _norm_num(row.get("sample_count")),
+            _norm_num(row.get("calls_24h")),
             _norm_num(row.get("p50_ttft_ms")),
             _norm_num(row.get("p95_ttft_ms")),
             _norm_num(row.get("p50_tps")),
@@ -186,6 +198,12 @@ def snapshot_fingerprint(
             _norm_num(row.get("listing_availability")),
             bool(row.get("supplier_channel_disabled")),
             bool(row.get("user_channel_disabled")),
+            bool(row.get("circuit_blocked")),
+            str(cs_obj.get("state") or ""),
+            _norm_num(cs_obj.get("remaining_seconds")),
+            str(cd_obj.get("state") or ""),
+            _norm_num(cd_obj.get("remaining_seconds")),
+            buckets_sig,
             str(row.get("description") or ""),
             _norm_num(row.get("last_failure_at")),
             _norm_num(row.get("last_success_at")),

@@ -1236,7 +1236,11 @@ def recent_multipliers_by_model(models: list[str], *,
         snapshot = evidence if evidence is not None else _recent_perf_mod.load_recent_perf(now=now)
         out: dict[str, dict[int, float]] = {}
         for model in models:
-            mults = _recent_perf_mod.multipliers_for(snapshot, model)
+            mults = dict(_recent_perf_mod.multipliers_for(snapshot, model))
+            local_mults, _local_soft = _pool_ops_mod.channel_local_failure_signals(model)
+            for cid, lmult in local_mults.items():
+                if lmult > mults.get(cid, 1.0):
+                    mults[cid] = lmult
             # 全 1.0 = 中性：不进入缓存键，避免无谓禁用共享 score cache。
             if any(value > 1.0 for value in mults.values()):
                 out[model] = mults
@@ -1304,7 +1308,8 @@ def member_targets(rows: list[dict], models: list[str], *,
         return set(_pool_ops_mod.channel_deny_channels(model))
 
     def soft_for(model: str) -> set[int]:
-        return set(overcharge_map.get(model) or ()) | _slow_for(model)
+        _lm, local_soft = _pool_ops_mod.channel_local_failure_signals(model)
+        return set(overcharge_map.get(model) or ()) | _slow_for(model) | local_soft
     cache_enabled = (
         use_score_cache
         and denylist is None
@@ -1664,7 +1669,7 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
         eff_snap_ts = None if quick_fix else snap_ts
         healthy_sched = [
             c for c in (sched or [])
-            if c not in hard_unhealthy and c in scores and c in raw_ratios
+            if c not in hard_unhealthy and c not in cooling_set and c in scores and c in raw_ratios
         ]
         winner_ok = False
         if healthy_sched and best_score is not None and best_score > 0:
@@ -1674,8 +1679,30 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
             anchor_score * 1.15
             if (anchor_score is not None and anchor_score > 0) else None
         )
-        sched_for_ops = healthy_sched_members if cooling_set else sched
-        ops = plan_member_ops(current or [], target_ids, schedulable=sched_for_ops,
+        # 区分「在册可调度容量（防零池删下限）」与「当前真正健康可用容量（触发补位）」：
+        # 当在册池中存在冷却或近窗崩盘/硬不健康成员导致健康可用数 <= 1（失血裸奔）时，
+        # 自动提档紧急补位（eff_max_add >= 2）并触发 needs_floor；同时保留 sched 给 remove 侧
+        # 守住 min_keep 底线，绝不在无候选可补时把最后成员删空。
+        base_sched = healthy_sched_members if cooling_set else sched
+        active_healthy = (
+            [c for c in base_sched if c not in hard_unhealthy]
+            if base_sched is not None else None
+        )
+        has_distress = bool(
+            cooling_set or (sched and any(c in hard_unhealthy for c in sched))
+        )
+        bleeding = (
+            has_distress
+            and active_healthy is not None
+            and len(active_healthy) < min(eff_min_keep, 2)
+        )
+        eff_max_add = (
+            max(int(max_add), 2)
+            if (bleeding and allow_add and int(max_add) > 0)
+            else max_add
+        )
+        ops = plan_member_ops(current or [], target_ids, schedulable=sched,
+                              healthy_schedulable=active_healthy,
                               removable=removable, protected=protected,
                               hijackers=hijackers,
                               hard_unhealthy=hard_unhealthy,
@@ -1685,7 +1712,7 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
                               created_at=_pool_ops_mod._member_created_at(sub),
                               removed_at=_pool_ops_mod._member_removed_at(sub),
                               snapshot_ts=eff_snap_ts,
-                              min_keep=eff_min_keep, max_add=max_add,
+                              min_keep=eff_min_keep, max_add=eff_max_add,
                               max_remove=max_remove if allow_remove else 0,
                               policy_remove=policy_remove,
                               replace_gain=replace_gain,
