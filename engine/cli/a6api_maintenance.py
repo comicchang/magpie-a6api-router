@@ -198,7 +198,7 @@ PROACTIVE_OPT_STAGES: frozenset[str] = frozenset({
 ACTIVE_MODEL_SCOPED_STAGES: frozenset[str] = PROACTIVE_OPT_STAGES
 
 # 阶段表：argv 相对仓库根；interval_s 为到期间隔；timeout_s 为单阶段硬超时。
-STAGES: tuple[dict, ...] = (
+_ALL_STAGES: tuple[dict, ...] = (
     {"name": "billing-guard", "script": "scripts/a6api_billing_guard.py",
      "args": ["--json", "--apply", "--enable-executors"], "interval_s": 600, "timeout_s": 60},
      # 10min：健康态账单巡检（用户 2026-11-21「10 分钟或 20 分钟就够了」）。不再 always：
@@ -296,6 +296,11 @@ STAGES: tuple[dict, ...] = (
     # /public-api/pricing、mify 内网 /v1/models；价格仍走浏览器登录态（本阶段不碰价格）。
     {"name": "station-models", "script": "scripts/station_models_sync.py",
      "args": [], "interval_s": 86400, "timeout_s": 180},
+)
+# 独立仓库模式自动裁剪宿主专属脚本（pricing-drift / skills-refresh / station-models），
+# 宿主模式（脚本在位）保持全量阶段。
+STAGES: tuple[dict, ...] = tuple(
+    _s for _s in _ALL_STAGES if (REPO_ROOT / _s["script"]).is_file()
 )
 
 # exit code → 阶段状态；未列出的（≥2）一律 error。

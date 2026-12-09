@@ -24,9 +24,13 @@ def _default_policy_path() -> Path:
 
     repo = find_optional_repo_root()
     if repo is not None:
-        host_policy = repo / "profiles" / "magpie" / "a6api-router" / "routing-policy.json"
-        if host_policy.is_file():
-            return host_policy
+        for rel in (
+            ("profiles", "magpie", "a6api-routing-policy.json"),
+            ("profiles", "magpie", "a6api-router", "routing-policy.json"),
+        ):
+            host_policy = repo.joinpath(*rel)
+            if host_policy.is_file():
+                return host_policy
     return Path(__file__).resolve().parent.parent / "routing-policy.json"
 
 
