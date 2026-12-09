@@ -1,25 +1,14 @@
 #!/usr/bin/env python3
 """确定性报价解析 + 请求费用估算（纯函数：零 IO、零网络、零时钟、零配置读取）。
 
-单位固定 **USD / 1M tokens**，doc 必须显式声明 ``currency="USD"`` 与
-``unit="per_1m_tokens"``。与 ``billing_adapter`` 的 micros/1M 口径是 1e6 倍关系
-（``micros = usd_per_1m * 1e6``，两边除以 1e12 vs 1e6 得同一个 USD）——跨模块对账
-必须用 `to_micros_per_1m` 显式换算，禁止把两套单位的数混进同一个和。
-
-价格基准必须显式声明，缺省不猜：
-  ``raw``       站方挂牌分区价 → 允许叠加 doc **显式声明**的时段倍率（weekday + 本地小时窗）；
-  ``effective`` 全包实测价（已含时段/折扣）→ 禁止 schedule，倍率恒 1，绝不二次相乘。
-
-时段窗口语义（只来自 doc.schedule，**没有**任何全局 DeepSeek 峰谷常量）：
-本地小时半开区间 ``[start_hour, end_hour)``；``start_hour > end_hour`` 表示跨午夜，
-其后半天归**声明日起点日**的 weekday 集（周五 22–02 的周六 01 点算周五）；
-首个命中的区间胜出，**绝不复合相乘**。
-
-行/模型级峰谷差异只体现为 doc 里的逐分区 multipliers（input/output/cache_* 各一份），
-不做「某模型处处更贵」的整体断言。
-
-错误面只有一条：非法输入 → `TariffError(reason)`（稳定英文键，供 ineligible 记账）；
-`request_cost` / `switch_scenario` 把 reason 落成 `ineligible`、金额保持 None，**绝不抛**。
+单位固定 USD / 1M tokens，doc 必须显式声明 currency="USD" 与 unit="per_1m_tokens"；
+与 billing_adapter 的 micros/1M 是 1e6 倍关系，跨模块对账必须用 to_micros_per_1m 显式
+换算，禁止两套单位混进同一个和。价格基准必须显式声明：raw（站方挂牌分区价，允许叠加
+doc 显式时段倍率）或 effective（全包实测价，禁止 schedule，倍率恒 1）。
+时段窗口只来自 doc.schedule，没有全局峰谷常量：本地半开区间 [start_hour, end_hour)，
+start_hour > end_hour 表示跨午夜且后半归声明日起点日的 weekday，首个命中区间胜出，
+绝不复合相乘。非法输入 → TariffError(reason)（稳定英文键）；request_cost/switch_scenario
+把 reason 落成 ineligible、金额保持 None，绝不抛。
 """
 from __future__ import annotations
 
@@ -55,14 +44,10 @@ def to_usd_per_1m(micros_per_1m: float | None) -> float | None:
 
 
 def resolve_tariff(doc: dict, *, at=None) -> dict:
-    """报价 doc → 归一价目 + 时刻生效倍率。**非法一律抛 TariffError，绝不猜值。**
+    """报价 doc → 归一价目 + 时刻生效倍率；非法一律抛 TariffError，绝不猜值。
 
-    doc = {"basis": "raw"|"effective", "currency": "USD", "unit": "per_1m_tokens",
-           "observed_at": ISO8601(带偏移)/epoch 秒,
-           "prices": {分区: USD/1M | None}（五分区键，cache_* 可按量缺省）,
-           "schedule": None | {"timezone": tz, "intervals": [区间, ...]}}
-    区间 = {"label": str, "weekdays": [0..6]（0=周一）, "start_hour": 0..23,
-            "end_hour": 1..24, "multipliers": {分区: >0 的倍率}}
+    doc 需 basis/currency/unit/observed_at + prices（五分区，cache_* 可按量缺省）+
+    可选 schedule（timezone + 区间列表，区间含 label/weekdays/start_hour/end_hour/multipliers）。
     """
     if not isinstance(doc, dict):
         raise TariffError("tariff_invalid")
@@ -109,15 +94,11 @@ def resolve_tariff(doc: dict, *, at=None) -> dict:
 
 
 def request_cost(doc: dict, request: dict, *, at=None, protocol: str = "openai") -> dict:
-    """一次真实请求的费用（五分区全覆盖）。数据问题 → ineligible 原因，不抛。
+    """一次真实请求的费用（五分区全覆盖）；数据问题 → ineligible 原因，不抛。
 
-    request = {"prompt_tokens": int, "output_tokens": int,
-               "cache_read_tokens"/"cache_write_tokens"/"cache_write_1h_tokens": int?}
-    openai/gemini 的 prompt 已含 cache 分区 → uncached = prompt − Σcache；
-    anthropic 的 prompt 不含 cache → uncached = prompt。计数不守恒 → tokens_not_conserved。
-
-    绝不抛：数据/瞬时问题一律落 `ineligible`——时间戳不可表示 → `timestamp_invalid`；
-    token 量级大到浮点装不下（如 10**400）→ `cost_out_of_range`。
+    openai/gemini 的 prompt 已含 cache 分区 → uncached = prompt − Σcache；anthropic 的
+    prompt 不含 cache → uncached = prompt；计数不守恒 → tokens_not_conserved。
+    时间戳不可表示 → timestamp_invalid；量级溢出 → cost_out_of_range。
     """
     try:
         tariff = resolve_tariff(doc, at=at)
@@ -133,9 +114,7 @@ def switch_scenario(doc: dict, *, prompt_tokens, output_tokens, hit_rate, contin
                     at=None) -> dict:
     """换路/续写场景：冷启动（命中 0）一次 + 稳态（实测命中 h）N 次，含换路冷罚。
 
-    cold    = 同一 prompt/output 但 cache_read=0（未命中，付全输入价）；
-    steady  = cache_read = round(prompt × hit_rate)（显式派生，不隐含未来分布假设）；
-    total   = cold + continuations × steady；cold_penalty = cold − steady。
+    total = cold + continuations × steady；cold_penalty = cold − steady。
     continuations 必须显式给出（不设默认），未来次数不臆造。
     """
     try:
@@ -174,7 +153,6 @@ def switch_scenario(doc: dict, *, prompt_tokens, output_tokens, hit_rate, contin
         return _scenario_failure("cost_out_of_range")
 
 
-# ------------------------------------------------------------------ 内部实现
 
 def _prices(raw) -> dict:
     if not isinstance(raw, dict):

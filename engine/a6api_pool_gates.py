@@ -141,6 +141,11 @@ def _row_pool_healthy(row: dict, deny: set[int] | frozenset[int] = frozenset()) 
         return False
     if row.get("user_channel_disabled") or row.get("supplier_channel_disabled"):
         return False
+    cs = row.get("circuit_status")
+    if row.get("circuit_blocked") is True or (
+        isinstance(cs, dict) and str(cs.get("state") or "").strip().lower() in ("cooling", "open", "half_open")
+    ):
+        return False
     sr = row.get("success_rate_24h")
     if isinstance(sr, int) and not isinstance(sr, bool) and sr < POOL_MIN_SUCCESS_RATE_BPS:
         return False
@@ -899,14 +904,10 @@ def _raw_listing_ratio(row: dict | None) -> float:
 def _shrink_thin_cache_hits(rows: list[dict], *, measured_cids: set[int] = frozenset()) -> list[dict]:
     """经验贝叶斯缓存命中率收缩：样本 <30 的渠道向保守先验收缩，防止 n=0/1 虚高误导排序。"""
     solid_hits = [
-        float(r["cache_hit_rate_24h"])
-        for r in rows
+        float(r["cache_hit_rate_24h"]) for r in rows
         if isinstance(r, dict)
-        and isinstance(r.get("sample_count"), (int, float))
-        and not isinstance(r.get("sample_count"), bool)
-        and r["sample_count"] >= 20
-        and isinstance(r.get("cache_hit_rate_24h"), (int, float))
-        and not isinstance(r.get("cache_hit_rate_24h"), bool)
+        and isinstance(r.get("sample_count"), (int, float)) and not isinstance(r.get("sample_count"), bool) and r["sample_count"] >= 20
+        and isinstance(r.get("cache_hit_rate_24h"), (int, float)) and not isinstance(r.get("cache_hit_rate_24h"), bool)
     ]
     prior = min(statistics.median(solid_hits), 5000.0) if solid_hits else 5000.0
     out: list[dict] = []
@@ -916,16 +917,12 @@ def _shrink_thin_cache_hits(rows: list[dict], *, measured_cids: set[int] = froze
             cid = int(item.get("channel_id") or 0)
         except (TypeError, ValueError):
             cid = 0
-        n = item.get("sample_count")
-        h = item.get("cache_hit_rate_24h")
-        if (
-            cid not in measured_cids
-            and isinstance(n, (int, float)) and not isinstance(n, bool) and 0 <= n < CACHE_SHRINK_MIN_SAMPLES
-            and isinstance(h, (int, float)) and not isinstance(h, bool)
-        ):
+        n, h = item.get("sample_count"), item.get("cache_hit_rate_24h")
+        if (cid not in measured_cids and item.get("cache_hit_state") != "zero"
+                and isinstance(n, (int, float)) and not isinstance(n, bool) and 0 <= n < CACHE_SHRINK_MIN_SAMPLES
+                and isinstance(h, (int, float)) and not isinstance(h, bool)):
             eff_n = max(0.0, float(n))
-            shrunk = (eff_n * float(h) + CACHE_SHRINK_PRIOR_N * prior) / (eff_n + CACHE_SHRINK_PRIOR_N)
-            item["cache_hit_rate_24h"] = int(round(shrunk))
+            item["cache_hit_rate_24h"] = int(round((eff_n * float(h) + CACHE_SHRINK_PRIOR_N * prior) / (eff_n + CACHE_SHRINK_PRIOR_N)))
         out.append(item)
     return out
 
@@ -1027,8 +1024,9 @@ def member_target(
             raw_ratios[cid] = cand_raw
         sr24 = row.get("success_rate_24h")
         is_chronic_low_sr = isinstance(sr24, int) and not isinstance(sr24, bool) and sr24 < POOL_EVICT_SUCCESS_RATE_BPS
+        only_circuit_cooling = (not cand.eligible and bool(cand.reasons) and set(cand.reasons) == {"circuit_blocked"})
         is_hard_bad = (
-            not cand.eligible
+            (not cand.eligible and not only_circuit_cooling)
             or cid in banned
             or cid in deny_channels
             or (denylist is not None and not _gate_pass(model, cid, denylist))

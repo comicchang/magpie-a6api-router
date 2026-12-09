@@ -16,8 +16,8 @@ import os
 from pathlib import Path
 import tempfile
 
-from scripts.libs.billing_events import state_dir as ledger_state_dir
-from scripts.libs.cache_hit_rate import file_lock
+from .billing_events import state_dir as ledger_state_dir
+from .cache_hit_rate import file_lock
 
 SCHEMA_VERSION = 1
 SNAPSHOT_NAME = "route-candidates.json"

@@ -115,6 +115,56 @@ def _member_defects(sub: dict | None) -> list[str]:
     return pool_preview.manual_member_defects(sub) if isinstance(sub, dict) else ["subscription_invalid"]
 
 
+CIRCUIT_BLOCKED_STATES = frozenset({"cooling", "open", "half_open"})
+DEAD_INEFFECTIVE_REASONS = frozenset({"supplier_unavailable", "user_channel_disabled"})
+DEAD_MEMBER_STATES = frozenset({"listing_unavailable", "listing_deleted"})
+
+
+def is_circuit_blocked(obj: object) -> bool:
+    """渠道或成员是否处于平台熔断拦截态（cooling / open / half_open）。"""
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("circuit_blocked") is True:
+        return True
+    cs = obj.get("circuit_status")
+    if isinstance(cs, dict):
+        state = str(cs.get("state") or "").strip().lower()
+        if state in CIRCUIT_BLOCKED_STATES:
+            return True
+    return False
+
+
+def _is_dead_member_entry(raw: object) -> bool:
+    """在册成员是否已明确失效/不可调度（下架、供应商停用或用户禁用，非临时熔断）。"""
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("route_effective") is True:
+        return False
+    reason = str(raw.get("ineffective_reason") or "").strip().lower()
+    state = str(raw.get("state") or "").strip().lower()
+    return reason in DEAD_INEFFECTIVE_REASONS or state in DEAD_MEMBER_STATES
+
+
+def _dead_member_ids(sub: dict | None) -> list[int]:
+    """当前在册但明确失效（下架/禁用）的渠道 id，不计入历史 removed_at != 0。"""
+    if _member_ids(sub) is None:
+        return []
+    return sorted(
+        m.channel_id for m in pool_preview.manual_members(sub)
+        if _is_dead_member_entry(m.raw)
+    )
+
+
+def _cooling_member_ids(sub: dict | None) -> list[int]:
+    """当前在册且 route_effective=True，但处于平台熔断冷却/半开的渠道 id。"""
+    if _member_ids(sub) is None:
+        return []
+    return sorted(
+        m.channel_id for m in pool_preview.manual_members(sub)
+        if m.route_effective is True and is_circuit_blocked(m.raw)
+    )
+
+
 def _schedulable_member_ids(sub: dict | None) -> "list[int] | None":
     """当前可调度手动池成员 id（`removed_at == 0` 且 `route_effective is True`）。"""
     if _member_ids(sub) is None:
@@ -170,14 +220,16 @@ def _member_removed_at(sub: dict | None) -> dict[int, float]:
 
 
 def overlay_live_member_stats(rows: list[dict], subs_by_model: dict[str, list[dict]]) -> list[dict]:
-    """用 GET /api/subscriptions 实时返回的成员 `market_stats`/`effective_price` 覆盖本地快照旧行。
+    """用 GET /api/subscriptions 实时返回的成员与 preview 实况覆盖本地快照旧行。
 
-    多机无中心场景下，本机快照可能旧于平台实况；覆盖在册成员的实时价/命中/时延，
-    避免旧快照误删刚刚恢复或刚被他机加进来的优质成员（零额外网络 I/O）。
+    多机无中心场景下，本机快照可能旧于平台实况；除在册成员的实时价/命中/时延外，
+    同时透传 `user_channel_disabled` / `supplier_unavailable` 与 `circuit_status`
+    （含 `auto_pool_preview.items` 的熔断态），避免旧快照选中已禁用或熔断冷却渠道。
     """
     if not subs_by_model:
         return rows
     live_by_key: dict[tuple[str, int], dict] = {}
+    preview_by_key: dict[tuple[str, int], dict] = {}
     for model, subs in subs_by_model.items():
         if not model or not subs:
             continue
@@ -191,7 +243,15 @@ def overlay_live_member_stats(rows: list[dict], subs_by_model: dict[str, list[di
             cid = ch.get("channel_id")
             if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
                 live_by_key[(str(model), cid)] = ch
-    if not live_by_key:
+        preview = sub.get("auto_pool_preview")
+        if isinstance(preview, dict):
+            for item in (preview.get("items") or []):
+                if not isinstance(item, dict):
+                    continue
+                cid = item.get("channel_id")
+                if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+                    preview_by_key[(str(model), cid)] = item
+    if not live_by_key and not preview_by_key:
         return rows
     out: list[dict] = []
     for row in rows:
@@ -201,38 +261,52 @@ def overlay_live_member_stats(rows: list[dict], subs_by_model: dict[str, list[di
         model = str(row.get("model_name") or "")
         cid = row.get("channel_id")
         live = live_by_key.get((model, cid)) if isinstance(cid, int) else None
-        if live is None:
+        prev = preview_by_key.get((model, cid)) if isinstance(cid, int) else None
+        if live is None and prev is None:
             out.append(row)
             continue
         merged = dict(row)
-        ms = live.get("market_stats") if isinstance(live.get("market_stats"), dict) else {}
-        ep = live.get("effective_price") if isinstance(live.get("effective_price"), dict) else {}
-        for k in ("input_price_micros", "output_price_micros", "cache_read_price_micros", "cache_write_price_micros"):
-            v = ep.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
-                if k in ("input_price_micros", "output_price_micros") and v == 0:
-                    continue
-                merged[k] = int(v)
-        for src_k, dst_k in (
-            ("realtime_ratio_usd", "realtime_ratio_usd"),
-            ("cache_hit_rate_24h", "cache_hit_rate_24h"),
-            ("cache_hit_state", "cache_hit_state"),
-            ("p50_ttft_ms", "p50_ttft_ms"),
-            ("recent_p50_ms", "recent_p50_ms"),
-            ("throughput_tps", "throughput_tps"),
-            ("recent_success_rate", "recent_success_rate"),
-            ("success_rate_24h", "success_rate_24h"),
-            ("success_rate_7d", "success_rate_7d"),
-            ("sample_count", "sample_count"),
-            ("last_failure_code", "last_failure_code"),
-            ("last_failure_at", "last_failure_at"),
-            ("last_success_at", "last_success_at"),
-            ("last_sample_at", "last_sample_at"),
-            ("observed_at", "observed_at"),
-        ):
-            v = ms.get(src_k)
-            if v is not None:
-                merged[dst_k] = v
+        if live is not None:
+            ms = live.get("market_stats") if isinstance(live.get("market_stats"), dict) else {}
+            ep = live.get("effective_price") if isinstance(live.get("effective_price"), dict) else {}
+            for k in ("input_price_micros", "output_price_micros", "cache_read_price_micros", "cache_write_price_micros"):
+                v = ep.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+                    if k in ("input_price_micros", "output_price_micros") and v == 0:
+                        continue
+                    merged[k] = int(v)
+            for src_k, dst_k in (
+                ("realtime_ratio_usd", "realtime_ratio_usd"),
+                ("cache_hit_rate_24h", "cache_hit_rate_24h"),
+                ("cache_hit_state", "cache_hit_state"),
+                ("p50_ttft_ms", "p50_ttft_ms"),
+                ("recent_p50_ms", "recent_p50_ms"),
+                ("throughput_tps", "throughput_tps"),
+                ("recent_success_rate", "recent_success_rate"),
+                ("success_rate_24h", "success_rate_24h"),
+                ("success_rate_7d", "success_rate_7d"),
+                ("sample_count", "sample_count"),
+                ("last_failure_code", "last_failure_code"),
+                ("last_failure_at", "last_failure_at"),
+                ("last_success_at", "last_success_at"),
+                ("last_sample_at", "last_sample_at"),
+                ("observed_at", "observed_at"),
+            ):
+                v = ms.get(src_k)
+                if v is not None:
+                    merged[dst_k] = v
+            reason = str(live.get("ineffective_reason") or "").strip().lower()
+            state = str(live.get("state") or "").strip().lower()
+            if reason == "user_channel_disabled":
+                merged["user_channel_disabled"] = True
+            elif reason == "supplier_unavailable" or state in DEAD_MEMBER_STATES:
+                merged["supplier_channel_disabled"] = True
+                merged["listing_availability"] = 0
+        cs_src = live if (live is not None and isinstance(live.get("circuit_status"), dict)) else prev
+        if cs_src is not None and isinstance(cs_src.get("circuit_status"), dict):
+            merged["circuit_status"] = dict(cs_src["circuit_status"])
+            if is_circuit_blocked(cs_src):
+                merged["circuit_blocked"] = True
         out.append(merged)
     return out
 
@@ -445,7 +519,8 @@ def plan_member_ops(current, target, *,
                     core_threshold: float | None = None,
                     allow_add: bool = True,
                     allow_remove: bool = True,
-                    policy_remove: bool = True) -> dict:
+                    policy_remove: bool = True,
+                    dead_members: "set[int] | None" = None) -> dict:
     """成员差集规划（纯函数，不记仇、无状态、Lazy 软滞回防乒乓）。
 
     面向 3–5 个无中心互不感知参与者：
@@ -533,7 +608,21 @@ def plan_member_ops(current, target, *,
     removes: list[int] = []
     pairs: dict[int, "int | None"] = {}
     reasons: dict[int, str] = {}
-    candidates = [cid for cid in current_ids if cid not in target_set]
+    dead_set = {int(c) for c in (dead_members or ())}
+    sched = {int(c) for c in schedulable} if schedulable is not None else None
+    # 明确失效（下架/用户禁用）且不在可调度集中的死成员零代价全量清理：
+    # 不占用活成员 max_remove 限速，也不受 min_keep/allow_remove 阻塞。
+    dead_prune_ids = (
+        sorted(cid for cid in current_ids if cid in dead_set and (sched is None or cid not in sched))
+        if dead_set else []
+    )
+    dead_pruned_set = set(dead_prune_ids)
+    for cid in dead_prune_ids:
+        removes.append(cid)
+        pairs[cid] = None
+        reasons[cid] = "dead_member_prune"
+
+    candidates = [cid for cid in current_ids if cid not in target_set and cid not in dead_pruned_set]
     candidates.sort(key=lambda cid: (0 if cid in hijacker_set else 1,
                                      0 if cid in hard_bad_set else 1,
                                      0 if cid in evict_bad_set else 1,
@@ -542,17 +631,17 @@ def plan_member_ops(current, target, *,
     if not allow_remove or max_remove <= 0:
         holds.extend({"channel_id": cid, "reason": "remove_not_allowed"}
                      for cid in candidates)
-        return {"adds": adds, "removes": [], "holds": holds, "pairs": {}, "reasons": {}}
-    if schedulable is None:
+        return {"adds": adds, "removes": removes, "holds": holds, "pairs": pairs, "reasons": reasons}
+    if sched is None:
         holds.extend({"channel_id": cid, "reason": "schedulable_unknown"}
                      for cid in candidates)
-        return {"adds": adds, "removes": [], "holds": holds, "pairs": {}, "reasons": {}}
-    sched = {int(c) for c in schedulable}
+        return {"adds": adds, "removes": removes, "holds": holds, "pairs": pairs, "reasons": reasons}
     budget = max(0, len(sched) - keep)
     unused = sorted((cid for cid in adds if cid in known),
                     key=lambda cid: (known[cid], cid))
     kept_scores = [known[cid] for cid in target_ids if cid in known]
     worst_kept = max(kept_scores) if kept_scores else None
+    live_removes = 0
     for cid in candidates:
         # 证据硬剔（缓存坍缩/线路 deny/成功率崩/价格劫持）优先于「满足严格门」的反向
         # 保护：严格门只看配置面，不看实测缓存与线路健康；2026-12-01 实证 5565 以
@@ -560,7 +649,7 @@ def plan_member_ops(current, target, *,
         if cid in protected_set and cid not in (hard_bad_set | hijacker_set | soft_bad_set):
             holds.append({"channel_id": cid, "reason": "strict_gate_protected"})
             continue
-        if len(removes) >= int(max_remove):
+        if live_removes >= int(max_remove):
             holds.append({"channel_id": cid, "reason": "max_remove"})
             continue
         is_hard_bad = cid in hard_bad_set
@@ -623,6 +712,7 @@ def plan_member_ops(current, target, *,
                 continue
             budget -= 1
         removes.append(cid)
+        live_removes += 1
         pairs[cid] = paired
         if paired is not None:
             unused.remove(paired)
@@ -788,13 +878,35 @@ PRICE_ASC_HIJACK_ADMIT_TOL = 1.08
 PRICE_ASC_HIJACK_EVICT_TOL = 1.30
 
 
-def _is_cache_collapsed(row: dict) -> bool:
-    """缓存命中结构性坍缩（24h 命中率低于 floor、样本充足时）→ 不可继续付费的线路。"""
+def _cache_evict_floor_bps(model: str | None) -> int:
+    """按模型取缓存坍缩硬剔除地板（routing-policy.json `canonical_floor_bps` 优先，缺省 3000）。"""
+    if model:
+        floors = _cr.routing_policy.load_cache_floors()
+        entry = floors.get(str(model))
+        if isinstance(entry, dict):
+            ov = entry.get("override_bps")
+            raw = entry.get("canonical_floor_bps") if ov is None else ov
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+                return int(raw)
+    return POOL_EVICT_CACHE_HIT_BPS
+
+
+def _is_cache_collapsed(row: dict, *, floor_bps: int | None = None) -> bool:
+    """缓存命中结构性坍缩（24h 命中率低于模型地板、显式 zero 态或描述自述无缓且缺有效命中）。"""
+    state = row.get("cache_hit_state")
     hit = row.get("cache_hit_rate_24h")
-    if not isinstance(hit, (int, float)) or isinstance(hit, bool):
-        return False
+    floor = _cache_evict_floor_bps(row.get("model_name")) if floor_bps is None else int(floor_bps)
     samples = row.get("sample_count")
-    if (not isinstance(samples, (int, float)) or isinstance(samples, bool)
-            or samples < POOL_CACHE_EVICT_MIN_SAMPLES):
+    has_enough_samples = (
+        isinstance(samples, (int, float))
+        and not isinstance(samples, bool)
+        and samples >= POOL_CACHE_EVICT_MIN_SAMPLES
+    )
+    if state == "zero":
+        # 平台显式标 zero（即便 cache_hit_rate_24h 为 None）即确认无缓存：样本充足或描述自述无缓直接剔除
+        return has_enough_samples or _cr.no_cache_description(row.get("description"))
+    if not isinstance(hit, (int, float)) or isinstance(hit, bool):
+        return _cr.no_cache_description(row.get("description"))
+    if not has_enough_samples:
         return False
-    return hit < POOL_EVICT_CACHE_HIT_BPS
+    return hit < floor

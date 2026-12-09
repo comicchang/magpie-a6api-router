@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Mapping, Protocol, runtime_checkable
 
@@ -256,7 +257,11 @@ class DotaiPriceSink:
     """dotai 网关桥接适配器：委托 `scripts.libs.magpie_projection` 写入并刷新 OMP 登记价。"""
 
     def _projection(self):
-        from scripts.libs import magpie_projection as projection
+        from ._host_bridge import get_magpie_projection
+
+        projection = get_magpie_projection()
+        if projection is None:
+            raise ImportError("magpie_projection host module unavailable")
         return projection
 
     def pool_auto_members(self, view: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
@@ -288,12 +293,91 @@ def default_price_sink() -> PriceSink:
     env_path = (os.environ.get(PRICE_SINK_PATH_ENV) or "").strip()
     if env_path:
         return JsonFilePriceSink(Path(env_path).expanduser())
-    try:
-        from scripts.libs import magpie_projection  # noqa: F401
+    from ._host_bridge import get_magpie_projection
+
+    if get_magpie_projection() is not None:
         return DotaiPriceSink()
-    except ImportError:
-        fallback = Path.home() / ".local" / "share" / "a6api-router" / "pool-prices.json"
-        return JsonFilePriceSink(fallback)
+    fallback = Path.home() / ".local" / "share" / "a6api-router" / "pool-prices.json"
+    return JsonFilePriceSink(fallback)
+
+
+def _live_member_prices(
+    view: Mapping[str, Any], model: str, observed_at: float
+) -> dict[int, tuple[bool, dict[str, Any]]]:
+    """从订阅读回视图提取在册成员的实时 ``effective_price``（GET /subscriptions）。
+
+    平台读回价就是「尺子」本身：成员在册即有其当前挂牌价，无需等便宜端市场快照
+    恰好翻到该行（贵渠道常被 price_asc 截断）。返回 ``cid -> (priceable, row)``：
+    input/output 均为正才算可计价；``listing_unavailable``/零价成员在平台侧没有
+    报价，不参与池中位数（否则会永远缺项、整价卡在旧值）。
+    """
+    out: dict[int, tuple[bool, dict[str, Any]]] = {}
+
+    def absorb(raw: Any) -> None:
+        if not isinstance(raw, Mapping):
+            return
+        if raw.get("removed_at") not in (0, None, "0"):
+            return
+        cid = _positive_cid(raw.get("channel_id"))
+        if cid is None:
+            return
+        price = raw.get("effective_price")
+        if not isinstance(price, Mapping):
+            price = raw.get("current_price")
+        if not isinstance(price, Mapping):
+            return  # 无价目字段的成员条目（如 auto_channels 摘要）不能当作“零价”证据
+        row: dict[str, Any] = {"model_name": model, "channel_id": cid, "observed_at": observed_at}
+        priceable = True
+        for field, key in _PRICE_KEY_MAP.items():
+            val = price.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+                priceable = False
+                continue
+            row[key] = int(val)
+            if field in ("input", "output") and val <= 0:
+                priceable = False
+        prev = out.get(cid)
+        if prev is not None and prev[0] and not priceable:
+            return  # 同一渠道的价目条目与 auto 条目并存：保留可计价的那条
+        if prev is not None and not priceable and len(prev[1]) >= len(row):
+            return
+        out[cid] = (priceable, row)
+
+    for raw in view.get("channels_raw") or ():
+        absorb(raw)
+    raw_auto = view.get("auto_channels_raw")
+    if raw_auto is None and "auto_channels" in view:
+        raw_auto = view.get("auto_channels")
+    for raw in raw_auto or ():
+        absorb(raw)
+    return out
+
+
+def _channel_id(entry: Any) -> int | None:
+    if isinstance(entry, Mapping):
+        return _positive_cid(entry.get("channel_id"))
+    return _positive_cid(entry)
+
+
+def _priceable_view(view: Mapping[str, Any], keep: set[int]) -> dict[str, Any]:
+    """把视图成员裁到「可计价成员」：尺子只量实际有报价的在册渠道。"""
+    filtered = dict(view)
+    filtered["members"] = [
+        entry for entry in (view.get("members") or ())
+        if _channel_id(entry) in keep
+    ]
+    raw_auto = view.get("auto_channels_raw")
+    if raw_auto is None and "auto_channels" in view:
+        raw_auto = view.get("auto_channels")
+        if isinstance(raw_auto, (list, tuple)):
+            filtered["auto_channels"] = [
+                entry for entry in raw_auto if _channel_id(entry) in keep
+            ]
+    elif isinstance(raw_auto, (list, tuple)):
+        filtered["auto_channels_raw"] = [
+            entry for entry in raw_auto if _channel_id(entry) in keep
+        ]
+    return filtered
 
 
 def record_pool_prices(
@@ -306,7 +390,7 @@ def record_pool_prices(
     auto_members: list[dict] | None = None,
     sink: PriceSink | None = None,
 ) -> dict:
-    """按实际读回的成员（手动 ∪ 自动）把四项单价最大值写进可插拔 PriceSink（Layer 3）。"""
+    """按实际读回的成员（手动 ∪ 自动）把四项单价中位数写进可插拔 PriceSink（Layer 3，读回 effective_price 优先、市场快照兜底）。"""
     active_sink = default_price_sink() if sink is None else sink
     out: dict = {
         "ok": False,
@@ -367,7 +451,32 @@ def record_pool_prices(
                 return out
         out["errors"] = ["no_members"]
         return out
-    prices, defects = _ops._fresh_price_rows(rows, model, member_ids, now=now)
+    now_ts = time.time() if now is None else float(now)
+    snapshot_prices, _snapshot_defects = _ops._fresh_price_rows(rows, model, member_ids, now=now_ts)
+    live_prices = _live_member_prices(view, model, now_ts)
+    prices: dict[int, dict[str, Any]] = {}
+    unpriced: list[int] = []
+    unknown: list[int] = []
+    for cid in member_ids:
+        live = live_prices.get(cid)
+        if live is not None and not live[0]:
+            unpriced.append(cid)  # 平台明确无报价（零价/listing_unavailable）：不进尺子
+            continue
+        row = dict(snapshot_prices.get(cid) or {})
+        if live is not None:
+            row.update(live[1])  # 读回价覆盖快照价（读回是平台实时值）
+        if not (row.get("input_price_micros") and row.get("output_price_micros")):
+            # 无读回、也无快照 = 证据缺失（严格保留旧价）；有读回/快照但无正价 = 不进尺子
+            (unknown if live is None and cid not in snapshot_prices else unpriced).append(cid)
+            continue
+        prices[cid] = row
+    if not prices and not unknown:
+        out["errors"] = ["no_priceable_members"]
+        out["unpriced_members"] = unpriced
+        return out
+    if not unknown:
+        view = _priceable_view(view, set(prices))
+    defects = [f"missing_or_stale_price_row:{cid}" for cid in unknown]
     stamps = [_ops._epoch_of(row.get("observed_at")) for row in prices.values()]
     observed_at = min((s for s in stamps if s is not None), default=None)
     out["observed_at"] = observed_at
@@ -389,6 +498,7 @@ def record_pool_prices(
         out["stale"] = bool(errors)
     out["ok"] = not errors
     out["errors"] = errors
+    out["unpriced_members"] = unpriced
     return out
 
 

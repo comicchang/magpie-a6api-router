@@ -17,6 +17,17 @@
 """
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import json
 import os
@@ -41,8 +52,8 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import a6api_route_pin as rp  # noqa: E402
-from scripts.routing._plugin_engine import load_engine_module as _load_engine_module  # noqa: E402
+from . import a6api_route_pin as rp  # noqa: E402
+from .. import load_engine_module as _load_engine_module  # noqa: E402
 
 a6api_http = _load_engine_module("a6api_http")
 _DEFAULT_RP_REQUIRE_CREDENTIALS = rp.require_credentials

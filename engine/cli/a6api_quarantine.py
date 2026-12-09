@@ -20,6 +20,17 @@ CLI：
 """
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import contextlib
 import json
@@ -50,15 +61,15 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:  # 允许 `python3 scripts/a6api_quarantine.py`
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import a6api_route_pin as rp  # noqa: E402
-from scripts.libs import a6api_scope, channel_ranker, latency_gate, pool_preview  # noqa: E402
-from scripts.a6api_route_pin import (  # noqa: E402
+from . import a6api_route_pin as rp  # noqa: E402
+from .. import a6api_scope, channel_ranker, latency_gate, pool_preview  # noqa: E402
+from .a6api_route_pin import (  # noqa: E402
     ApiError,
     DEFAULT_BASE,
     _request,
     require_credentials,
 )
-from scripts.routing._plugin_engine import load_engine_module as _load_engine_module  # noqa: E402
+from .. import load_engine_module as _load_engine_module  # noqa: E402
 
 _http_mod = _load_engine_module("a6api_http")
 _DEFAULT_REQUIRE_CREDENTIALS = require_credentials
@@ -311,12 +322,30 @@ def _action_request(url: str, sess: str, uid: str,
     raise ApiError(f"POST {url} -> 平台未确认成功: {raw[:200]!r}")
 
 
+_IDEMPOTENT_DISABLE_CODES = (
+    "model_not_in_channel_marketplace",
+    "channel_not_found",
+    "already_disabled",
+)
+
+
 def block_channel(channel_id: int, model: str, *, base: str, sess: str, uid: str,
                   reason: str) -> None:
-    """用户级禁用 (渠道, 模型)：渠道从候选集合消失（reason 必填，空串被平台拒绝）。"""
+    """用户级禁用 (渠道, 模型)：渠道从候选集合消失（reason 必填，空串被平台拒绝）。
+
+    平台返回 `model_not_in_channel_marketplace` / `channel_not_found` / `already_disabled`
+    表明该渠道/模型组合已不在市场或已被禁用（期望后置条件已成立），按幂等成功处理而非报错卡死。
+    """
     query = urllib.parse.urlencode({"model": model})
-    _action_request(f"{base}/api/marketplace/channels/{int(channel_id)}/disable?{query}",
-                    sess, uid, {"reason": reason})
+    try:
+        _action_request(f"{base}/api/marketplace/channels/{int(channel_id)}/disable?{query}",
+                        sess, uid, {"reason": reason})
+    except ApiError as exc:
+        msg = str(exc)
+        if any(code in msg for code in _IDEMPOTENT_DISABLE_CODES):
+            print(f"  ℹ channel {channel_id} / {model} 已不在市场或已禁用（幂等跳过）", file=sys.stderr)
+            return
+        raise
 
 
 def restore_channel(channel_id: int, model: str, *, base: str, sess: str, uid: str) -> None:
@@ -814,7 +843,7 @@ def _run_latency_guard_with_auth(
     # 读入近期真实消费日志聚合的实测慢渠道（a6api_log_health 写入，1h 内有效）
     observed_slow_by_model: dict[str, dict[str, Any]] = {}
     try:
-        from scripts import a6api_log_health as _log_health
+        from . import a6api_log_health as _log_health
         health_doc = _log_health.load_health(max_age_s=3600)
         if isinstance(health_doc, dict) and isinstance(health_doc.get("slow"), dict):
             observed_slow_by_model = health_doc["slow"]
@@ -1292,6 +1321,475 @@ def _cmd_bait_guard(args: argparse.Namespace) -> int:
         return 0
 
 
+# ── 提示词注入（网页/号池反代）严格旁路自动 block（仅真实流量，零主动请求）──────
+# 数据源严格限定为「已发生的真实流量」，绝不主动发请求、也绝不扫描未使用的模型快照：
+#   - provider.mjs 在真实请求响应回调中零开销记录 `req_bytes`、`prompt_tokens`、`upstream_request_id`
+#     到 `observations-a6api-*.jsonl`；
+#   - 若真实请求出现 `prompt_tokens >= max(250, req_bytes * 1.0)`（token 数反超原始请求字节数，
+#     无注入时数学上不可能成立），再通过只读 `GET /api/log/self?request_ids=` 归因到真实 `channel_id`，
+#     连续两轮确认后封禁；没用过的模型零记录、零查询、零拉黑、零弹窗。
+#   （市场快照描述自述过滤留在 channel_ranker.rank_candidates 选池阶段静默过滤，不在此处主动拉黑。）
+PROMPT_INJECT_REASON_PREFIX = "auto-prompt-inject:v1"
+DEFAULT_OBS_DIR = Path.home() / ".local/share/dotai/billing-guard"
+PROMPT_INJECT_PASSIVE_FLOOR = 250    # 真实流量膨胀最低 prompt_tokens 下限
+PROMPT_INJECT_BYTES_RATIO = 1.0      # prompt_tokens >= req_bytes * ratio 才判数学不可能膨胀
+PROMPT_INJECT_OBS_WINDOW_S = 86400   # 旁路观察回看窗口（24h）
+PROMPT_INJECT_FLOOR = 150            # 兼容纯函数阈值下限
+PROMPT_INJECT_RATIO = 5
+PROMPT_INJECT_DEFAULT_BASELINE = 64
+PROMPT_INJECT_CONFIRM_HITS = 2       # 连续命中轮数才写平台
+PROMPT_INJECT_MAX_GAP_S = 86400      # 两次命中间隔上限，超时 hits 归 1
+PROMPT_INJECT_MAX_BLOCKS = 2         # 每轮写入上限（爆炸半径）
+PROMPT_INJECT_MAX_CONSEC_FAILURES = 2
+
+
+def prompt_state_key(model: str, channel_id: Any) -> str:
+    """状态文件键：`{model}:{channel_id}`（disable 粒度就是这一对）。"""
+    return f"{str(model)}:{int(channel_id)}"
+
+
+def prompt_inject_baseline(observations: list[dict[str, Any]]) -> int:
+    """控制组基线：成功样本的最小 prompt_tokens；无样本 → 64（交给阈值下限兜底）。"""
+    values = [
+        int(item["prompt_tokens"]) for item in observations or []
+        if isinstance(item, dict) and item.get("ok")
+        and isinstance(item.get("prompt_tokens"), int)
+        and not isinstance(item.get("prompt_tokens"), bool)
+    ]
+    return min(values) if values else PROMPT_INJECT_DEFAULT_BASELINE
+
+
+def prompt_inject_threshold(baseline: Any) -> int:
+    """判定阈值 = max(150, 5 × baseline)：跟着控制组漂移，而不是魔法常数。"""
+    value = _num_of(baseline)
+    usable = int(value) if value is not None and value > 0 else PROMPT_INJECT_DEFAULT_BASELINE
+    return max(PROMPT_INJECT_FLOOR, PROMPT_INJECT_RATIO * usable)
+
+
+def update_prompt_state(
+    state: dict[str, dict[str, Any]] | None,
+    observations: list[dict[str, Any]],
+    *,
+    now: float,
+    threshold: int,
+    blocked_keys: set[tuple[str, int]] | None = None,
+    max_gap_s: float = PROMPT_INJECT_MAX_GAP_S,
+) -> dict[str, dict[str, Any]]:
+    """纯函数：命中累计（连续两轮确认，间隔 >24h 或中间一轮干净则归零）。
+
+    403/429/无法探测（ok=False 或缺 prompt_tokens）**不计数也不清零**：探测失败
+    不代表渠道变干净；清零会把两轮确认变成永动机。
+    """
+    live = {(str(model), int(cid)) for model, cid in (blocked_keys or ())}
+    out: dict[str, dict[str, Any]] = {
+        str(key): dict(record) for key, record in (state or {}).items()
+        if isinstance(record, dict)
+    }
+    for obs in observations or []:
+        if not isinstance(obs, dict) or not obs.get("ok"):
+            continue
+        tokens = obs.get("prompt_tokens")
+        if isinstance(tokens, bool) or not isinstance(tokens, int):
+            continue
+        model = str(obs.get("model") or "")
+        raw_cid = obs.get("channel_id")
+        if not model:
+            continue
+        try:
+            cid = int(raw_cid)
+        except (TypeError, ValueError):
+            continue
+        key = prompt_state_key(model, cid)
+        prev = out.get(key) or {}
+        prev_hits = _num_of(prev.get("hits")) or 0.0
+        prev_ts = _num_of(prev.get("last_ts"))
+        is_blocked = (model, cid) in live
+        if tokens >= int(threshold):
+            if prev_hits > 0 and prev_ts is not None and now - prev_ts <= max_gap_s:
+                hits = int(prev_hits) + 1
+            else:
+                hits = 1
+            out[key] = {"hits": hits, "last_ts": int(now),
+                        "last_prompt_tokens": tokens, "blocked": is_blocked}
+        else:
+            # 干净一轮：确认进度归零（渠道可能已换接入方式），blocked 以平台为准。
+            out[key] = {"hits": 0, "last_ts": int(now),
+                        "last_prompt_tokens": tokens, "blocked": is_blocked}
+    return {
+        key: record for key, record in out.items()
+        if int(_num_of(record.get("hits")) or 0) > 0 or bool(record.get("blocked"))
+    }
+
+
+def plan_prompt_inject(
+    observations: list[dict[str, Any]],
+    *,
+    threshold: int,
+    state: dict[str, dict[str, Any]] | None = None,
+    blocked_keys: set[tuple[str, int]] | None = None,
+    required_hits: int = PROMPT_INJECT_CONFIRM_HITS,
+) -> dict[str, Any]:
+    """纯函数：探测结果 + 累计状态 → 本轮 flagged / confirmed / pending / already_blocked。"""
+    live = {(str(model), int(cid)) for model, cid in (blocked_keys or ())}
+    records = state or {}
+    plan: dict[str, Any] = {
+        "flagged": [], "confirmed": [], "pending": [], "already_blocked": [],
+        "errors": [], "probed": 0,
+    }
+    for obs in observations or []:
+        if not isinstance(obs, dict):
+            continue
+        tokens = obs.get("prompt_tokens")
+        raw_cid = obs.get("channel_id")
+        try:
+            cid = int(raw_cid)
+        except (TypeError, ValueError):
+            plan["errors"].append({"model": obs.get("model"), "channel_id": raw_cid,
+                                   "error": obs.get("error") or "缺 channel_id"})
+            continue
+        if not obs.get("ok") or isinstance(tokens, bool) or not isinstance(tokens, int):
+            plan["errors"].append({"model": obs.get("model"), "channel_id": cid,
+                                   "error": obs.get("error") or "无 prompt_tokens"})
+            continue
+        plan["probed"] += 1
+        model = str(obs.get("model") or "")
+        if not model or tokens < int(threshold):
+            continue
+        record = records.get(prompt_state_key(model, cid)) or {}
+        item = {
+            "model": model,
+            "channel_id": cid,
+            "prompt_tokens": tokens,
+            "latency_ms": obs.get("latency_ms"),
+            "text": obs.get("text"),
+            "hits": int(_num_of(record.get("hits")) or 0),
+        }
+        plan["flagged"].append(item)
+        if (model, cid) in live:
+            plan["already_blocked"].append(item)
+        elif item["hits"] >= int(required_hits):
+            plan["confirmed"].append(item)
+        else:
+            plan["pending"].append(item)
+    return plan
+
+
+def encode_prompt_inject_reason(*, ts: int, tokens: int) -> str:
+    """编码提示词注入自动 block 理由（严格带 `auto-prompt-inject:v1;` 前缀）。"""
+    return f"{PROMPT_INJECT_REASON_PREFIX};ts={int(ts)};tokens={int(tokens)}"
+
+
+def parse_prompt_inject_reason(reason: Any) -> dict[str, Any] | None:
+    """解析 `auto-prompt-inject:v1;...` 理由；其余前缀（含 auto-bait/auto-latency）返回 None。"""
+    text = str(reason or "").strip()
+    if not text.startswith(f"{PROMPT_INJECT_REASON_PREFIX};"):
+        return None
+    out: dict[str, Any] = {"prefix": PROMPT_INJECT_REASON_PREFIX}
+    for part in text[len(PROMPT_INJECT_REASON_PREFIX) + 1:].split(";"):
+        key, sep, value = part.partition("=")
+        if not sep or key not in ("ts", "tokens"):
+            continue
+        out[key] = int(value) if value.isdigit() else value
+    return out
+
+
+def _prompt_state_path() -> Path:
+    root = os.environ.get("DOTAI_A6_ROUTER_STATE_DIR") or (Path.home() / ".cache" / "dotai" / "a6api-router")
+    return Path(root) / "prompt-inject-guard.json"
+
+
+def load_prompt_state(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """连续命中状态（本机）；缺失/畸形 → 空（本轮从 1 重新累计）。"""
+    p = path or _prompt_state_path()
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        print(f"  ⚠ 注入确认状态读取失败（{exc}）：本轮从 1 重新累计", file=sys.stderr)
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    return {str(key): dict(record) for key, record in doc.items() if isinstance(record, dict)}
+
+
+def save_prompt_state(state: dict[str, dict[str, Any]], path: Path | None = None) -> bool:
+    """原子写确认状态（0600）。可重建的派生状态：写不进只告警（退化为单轮确认）。"""
+    p = path or _prompt_state_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(p.parent), suffix=".tmp")
+    except OSError as exc:
+        print(f"  ⚠ 注入确认状态写不进（{exc}）：确认进度未落盘", file=sys.stderr)
+        return False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=1, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+        return True
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        print(f"  ⚠ 注入确认状态写不进（{exc}）：确认进度未落盘", file=sys.stderr)
+        return False
+
+
+def _blocked_key_set(rows: list[dict[str, Any]] | None) -> set[tuple[str, int]]:
+    """平台黑名单行 → {(model, channel_id)}（disable 的粒度是这一对）。"""
+    out: set[tuple[str, int]] = set()
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        model = row.get("model_name")
+        raw_cid = row.get("channel_id")
+        if not model:
+            continue
+        try:
+            out.add((str(model), int(raw_cid)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _load_snapshot(path: str | Path | None = None) -> list[dict[str, Any]]:
+    """市场渠道快照（候选来源，纯本地只读）；读失败只告警。"""
+    target = Path(path).expanduser() if path else Path(rp.DEFAULT_CHANNELS)
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"  ⚠ 渠道快照读取失败（{target}：{exc}）", file=sys.stderr)
+        return []
+    rows = data.get("channels") if isinstance(data, dict) else data
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def scan_passive_observation_inflations(
+    obs_dir: str | Path,
+    models: list[str] | None = None,
+    *,
+    now: float | None = None,
+    window_s: float = PROMPT_INJECT_OBS_WINDOW_S,
+) -> list[dict[str, Any]]:
+    """严格旁路：仅扫描真实流量 observations-a6api-*.jsonl 中 prompt_tokens 异常反超 req_bytes 的样本。"""
+    root = Path(obs_dir).expanduser()
+    if not root.is_dir():
+        return []
+    now_ts = float(time.time() if now is None else now)
+    scope = {str(m) for m in (models or []) if str(m).strip()}
+    anomalies: list[dict[str, Any]] = []
+    for path in sorted(root.glob("observations-a6api-*.jsonl"))[-2:]:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for raw in text.splitlines():
+            if not raw.strip():
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            model = str(rec.get("model") or "").strip()
+            if not model or (scope and model not in scope):
+                continue
+            req_bytes = rec.get("req_bytes")
+            pt = rec.get("prompt_tokens")
+            if (isinstance(req_bytes, bool) or not isinstance(req_bytes, (int, float)) or req_bytes <= 0
+                    or isinstance(pt, bool) or not isinstance(pt, int)):
+                continue
+            ts_raw = rec.get("t")
+            if isinstance(ts_raw, str) and ts_raw:
+                try:
+                    ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp()
+                    if now_ts - ts > window_s:
+                        continue
+                except ValueError:
+                    pass
+            limit = max(PROMPT_INJECT_PASSIVE_FLOOR, int(float(req_bytes) * PROMPT_INJECT_BYTES_RATIO))
+            if pt < limit:
+                continue
+            req_id = rec.get("upstream_request_id") or rec.get("upstream_id")
+            if not isinstance(req_id, str) or not req_id.strip():
+                continue
+            anomalies.append({
+                "model": model,
+                "request_id": req_id.strip(),
+                "prompt_tokens": int(pt),
+                "req_bytes": int(req_bytes),
+            })
+    return anomalies
+
+
+def collect_passive_prompt_inject_observations(
+    rows: list[dict[str, Any]] | None = None,
+    models: list[str] | None = None,
+    *,
+    obs_dir: str | Path = DEFAULT_OBS_DIR,
+    base: str = DEFAULT_BASE,
+    sess: str = "",
+    uid: str = "",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """严格旁路收集真实流量提示词注入证据：仅消费 observations-a6api-*.jsonl，不扫未使用的市场快照。"""
+    del rows  # 严格旁路：不使用全市场快照主动检测未调用模型
+    anomalies = scan_passive_observation_inflations(obs_dir, models, now=now)
+    observations: list[dict[str, Any]] = []
+    if anomalies and (sess or _ACTIVE_CONSOLE_TOKEN):
+        req_ids = list(dict.fromkeys(a["request_id"] for a in anomalies))[:50]
+        try:
+            log_map = resolve_channels(
+                req_ids, base=base, sess=sess, uid=uid,
+                now=now, lookback_s=PROMPT_INJECT_OBS_WINDOW_S,
+            )
+        except (ApiError, OSError, TypeError, ValueError) as exc:
+            print(f"  ⚠ 真实流量归因查询失败（{exc}）：本轮跳过", file=sys.stderr)
+            log_map = {}
+        by_pair: dict[tuple[str, int], int] = {}
+        for item in anomalies:
+            log_row = log_map.get(item["request_id"])
+            if not isinstance(log_row, dict):
+                continue
+            cid = log_row.get("channel_id")
+            if cid is None:
+                continue
+            model = str(log_row.get("model_name") or item["model"])
+            key = (model, int(cid))
+            by_pair[key] = max(by_pair.get(key, 0), int(item["prompt_tokens"]))
+        for (model, cid), max_pt in sorted(by_pair.items()):
+            observations.append({
+                "model": model,
+                "channel_id": cid,
+                "ok": True,
+                "prompt_tokens": max_pt,
+                "source": "passive_traffic",
+            })
+    return {
+        "threshold": PROMPT_INJECT_FLOOR,
+        "observations": observations,
+        "anomalies_scanned": len(anomalies),
+    }
+
+
+def _cmd_prompt_inject_guard(args: argparse.Namespace) -> int:
+    """严格旁路提示词注入自动 block：仅处理真实流量膨胀样本；无异常时零网络、零写入、零弹窗。"""
+    now = int(time.time())
+    applied = bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+    models = _expand_models_arg(getattr(args, "models", []))
+    try:
+        auth = _resolve_auth(getattr(args, "account", None))
+    except (RuntimeError, LookupError, OSError) as exc:
+        print(f"error[prompt-inject-guard]: 凭据解析失败：{exc}", file=sys.stderr)
+        return 2
+    sess, uid = auth.session, auth.uid
+    base = getattr(args, "base", None) or DEFAULT_BASE
+    obs_dir = getattr(args, "obs_dir", None) or DEFAULT_OBS_DIR
+    mode = "apply" if applied else "dry-run"
+    with _auth_context(auth):
+        passive = collect_passive_prompt_inject_observations(
+            None, models, obs_dir=obs_dir, base=base, sess=sess, uid=uid, now=now,
+        )
+        threshold = int(passive["threshold"])
+        observations = passive["observations"]
+        if not observations:
+            print(f"prompt-inject-guard: models={len(models)} probed=0 flagged=0 "
+                  f"pending=0 blocked=0 mode={mode}")
+            return 0
+        observed_models = sorted({str(o.get("model") or "") for o in observations if o.get("model")})
+        model_count = len(models) if models else len(observed_models)
+        state_path = _prompt_state_path()
+        prev_state = load_prompt_state(state_path)
+        try:
+            blocked_rows = list_blocked(base=base, sess=sess, uid=uid)
+            blocked_err: BaseException | None = None
+        except (ApiError, OSError, TypeError, ValueError) as exc:
+            print(f"  ⚠ 黑名单读取失败（{exc}）：本轮不写平台（幂等检查无法完成）",
+                  file=sys.stderr)
+            blocked_rows, blocked_err = [], exc
+        blocked_keys = _blocked_key_set(blocked_rows)
+
+        state = update_prompt_state(prev_state, observations,
+                                    now=now, threshold=threshold,
+                                    blocked_keys=blocked_keys)
+        save_prompt_state(state, state_path)
+        plan = plan_prompt_inject(observations, threshold=threshold, state=state,
+                                  blocked_keys=blocked_keys)
+
+        already_keys = {prompt_state_key(i["model"], i["channel_id"])
+                        for i in plan["already_blocked"]}
+        confirmed_keys = {prompt_state_key(i["model"], i["channel_id"])
+                          for i in plan["confirmed"]}
+        for item in plan["flagged"]:
+            key = prompt_state_key(item["model"], item["channel_id"])
+            tag = ("已拉黑" if key in already_keys
+                   else "确认" if key in confirmed_keys else "待确认")
+            print(f"  [{tag}] {item['model']} #{item['channel_id']} "
+                  f"prompt={item['prompt_tokens']} hits={item['hits']}/{PROMPT_INJECT_CONFIRM_HITS}")
+
+        failures = 0
+        written: list[dict[str, Any]] = []
+        if applied and blocked_err is not None:
+            failures += 1
+        elif applied:
+            budget = max(0, int(getattr(args, "max_blocks", PROMPT_INJECT_MAX_BLOCKS)))
+            consecutive = 0
+            for item in plan["confirmed"]:
+                if budget <= 0:
+                    print(f"  ⚠ 达到本轮写入上限（{args.max_blocks}），"
+                          "剩余确认渠道下轮继续", file=sys.stderr)
+                    break
+                budget -= 1
+                reason = encode_prompt_inject_reason(ts=now, tokens=item["prompt_tokens"])
+                if _write("禁用注入渠道失败", block_channel, item["channel_id"],
+                          item["model"], base=base, sess=sess, uid=uid, reason=reason):
+                    written.append(item)
+                    consecutive = 0
+                else:
+                    failures += 1
+                    consecutive += 1
+                    if consecutive >= PROMPT_INJECT_MAX_CONSEC_FAILURES:
+                        print("  ⚠ 连续写入失败，停止本轮后续写入", file=sys.stderr)
+                        break
+
+        missing = 0
+        if written:
+            try:
+                after = list_blocked(base=base, sess=sess, uid=uid)
+            except (ApiError, OSError, TypeError, ValueError) as exc:
+                print(f"  ⚠ 写后读回失败（{exc}）：本轮写入未经确认", file=sys.stderr)
+                failures += 1
+                after = None
+            if after is not None:
+                live = _blocked_key_set(after)
+                for item in written:
+                    key = prompt_state_key(item["model"], item["channel_id"])
+                    if (item["model"], int(item["channel_id"])) in live:
+                        state.setdefault(key, {})["blocked"] = True
+                        print(f"  [已拉黑-本轮] {item['model']} #{item['channel_id']} "
+                              f"prompt={item['prompt_tokens']}")
+                    else:
+                        missing += 1
+                        print(f"  ⚠ 读回未见 channel {item['channel_id']} / "
+                              f"{item['model']}：disable 未生效", file=sys.stderr)
+                save_prompt_state(state, state_path)
+
+        flagged = len(plan["flagged"])
+        pending = max(0, flagged - len(plan["already_blocked"]) - len(written))
+        if not applied and pending:
+            print("DRY：未写平台（--apply 才禁用注入渠道）")
+        print(f"prompt-inject-guard: models={model_count} probed={plan['probed']} "
+              f"flagged={flagged} pending={pending} blocked={len(written)} mode={mode}")
+        if failures or missing:
+            return 2
+        if pending:
+            return 1
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="a6api_quarantine")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1338,6 +1836,24 @@ def main(argv: list[str] | None = None) -> int:
     bg.add_argument("--account", default=None, help="指定 A6API 账号 id（默认活跃账号）")
     bg.add_argument("--base", default=DEFAULT_BASE)
     bg.set_defaults(func=_cmd_bait_guard)
+    pg = sub.add_parser(
+        "prompt-inject-guard",
+        help="纯旁路提示词注入巡检（零主动发请求）：市场描述自述 + 真实流量膨胀 → 两轮确认后 disable",
+    )
+    pg.add_argument("--models", nargs="*", default=[],
+                    help="限定模型（裸模型名，逗号分隔；缺省=扫描快照内全部模型）")
+    pg.add_argument("--apply", action="store_true", help="真正写平台（默认 dry-run）")
+    pg.add_argument("--dry-run", action="store_true",
+                    help="显式 dry-run（默认行为；与 --apply 同时给出时按 dry-run）")
+    pg.add_argument("--account", default=None, help="指定 A6API 账号 id（默认活跃账号）")
+    pg.add_argument("--base", default=DEFAULT_BASE)
+    pg.add_argument("--channels", default=None,
+                    help=f"渠道快照路径（默认 {rp.DEFAULT_CHANNELS}）")
+    pg.add_argument("--obs-dir", default=str(DEFAULT_OBS_DIR),
+                    help=f"真实流量 observations 目录（默认 {DEFAULT_OBS_DIR}）")
+    pg.add_argument("--max-blocks", type=int, default=PROMPT_INJECT_MAX_BLOCKS,
+                    help=f"本轮最多写入条数（默认 {PROMPT_INJECT_MAX_BLOCKS}）")
+    pg.set_defaults(func=_cmd_prompt_inject_guard)
     args = parser.parse_args(argv)
     return args.func(args)
 

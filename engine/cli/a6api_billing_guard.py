@@ -1,124 +1,29 @@
 #!/usr/bin/env python3
-"""a6api_billing_guard — 统一被动账单防护 runner（事件账本 → gate → L0-L5 → 卡片投影）。
+"""a6api_billing_guard — 统一被动账单防护 runner（事件账本 → gate → L0-L5 → 卡片）。
 
-被动输入（计划 §1.2/§7.2：自动检测零远端读取、零探针、零控制台轮询）：
-  - 事件账本 scripts/libs/billing_events.EventLedger：Magpie routing 日志（route_event）、
-    relay 旁路价格观察（price_observation）、导入的账单快照（charge_event）。
-  - 余额/账单快照：用户显式刷新（scripts/a6api_status.py --snapshot-dir）或人工
-    `--import-charge/--import-balance` 导入本地源；本 runner 不读控制台、不发探针。
-    **站身份不猜**：快照形态 `{"stations": {sid: {rows: [...]}}}` 逐站保留原 key；
-    裸数组/标量余额必须显式 `--import-station` 或行内 station_id/station，身份不明或
-    冲突 → ImportInvalid（exit 2，原快照不变）。别站实付绝不允许整批记到 A6API。
-  - 生成物 magpie/generated/<env>/routes.json + plugins.json：relay guard 覆盖证据
-    （env 取 scripts.libs.setup_env.last_setup_env() 的 base，不换 setup 模式）。
-
-本模块不发起任何检测用 HTTP 请求：没有 fetch_rows/fetch_balance 调用，没有探针/健康
-检查/答题/warm-up，也没有控制台轮询。控制面模块（凭据、route_pin、setup）只在三重门
-全开时由执行腿按动作调用；`--offline` 把 remote_control 锁 0（禁 setup 联网、禁控制面
-事务），只产提案。**本地写面不受 offline 限制**：`breaker` 只原子发布
-`<state>/circuits.json`（无模板写、无 setup、无网络），由独立 local 三重门
-（`--apply ∧ --enable-executors ∧ executors-on`）放行——离线不等于放弃止付。
-
-决策：scripts/libs/billing_guard（apply_events 积累证据、gate 单写者做迁移与动作）。
-  - 价目随事件走：apply_events 收 quotes（docs/pricing-evidence/a6api.channels.json 报价快照，
-    "model:channel" 键）与 contract（models.yml A6API 锚价），缺即 None=unknown（不造 0）；
-    两者只影响价格三栏证据，绝不写 settled。
-  - 换路目标由本 runner 从 profiles/omp/billing-route-fallback.json 构造后注入
-    gate context["targets"]（gate 禁 IO；无合法目标 → swap_unavailable，绝不自造 target）：
-    同模型异站（semantics=equivalent、站已登记、模型真实存在）优先，其次 policy.cross_model_allow
-    列出的跨模型，最后按站（station:<sid>）；role 只取 policy.cross_model_roles（默认 task）。
-    卡片估算按站取各自价目表（同名模型跨站价差不会被串用）。
-  - 单通路记账：只走被动事件通路（route_event/charge_event/price_observation）；
-    无事件即无实付证据（settled=null），**绝不回退远程账单行拉取**，packet.accounting 声明
-    所用通路与各源计数（remote_bill_rows 恒 0、remote_detection 恒 0）。
-决策面**单一**：每轮只调一次 scripts/libs/billing_autopilot.plan_layers(verdicts, policy,
-now, context, max_one_per_route=True)。它内部是唯一的 gate 调用入口，并在同一次编排里
-做 L0-L5 层序（单路由单动作 + 成本护栏 + cache 慢层 + L5 拒绝决策）。runner 不再自己
-调 gate、也不再调 plan_l1——同轮两次 gate 会凭空多推一帧状态惯性（"连续 N 帧" 在一个
-周期内被满足）；两条判据并存则必然漂移。plan_l1 仅作为 API 留给其它调用方/测试。
-
-分派表（只执行 plan["actions"]，其余面一律不执行）：
-  rebuild_pool / disable_channel → execute_l1（current_pins 注入，幂等判定在腿内；传
-      verdicts：成功 apply 由 billing_guard.record_switch_applied 单写者记入
-      verdicts["switches"] 并随本轮落盘）。**写面归属（计划 §P0）**：池模式为 manual
-      （含极严门签名）时自管池的成员/config 只由 a6api_route_pin 的 add/remove 逻辑
-      单写，L1 applier 让出（零写、走 converged_noop 结算、不占预算）；unknown →
-      fail-closed 零写 + P1 告警（pool_mode_unknown）；auto（迁移期遗留）才走既有
-      CLI 同源收敛。
-  role_swap / station_swap / breaker → validate_action → execute_switches（传 verdicts：
-      apply+读回通过由 billing_guard.record_switch_applied 单写者记账，runner 不二次记；
-      breaker 只写本地 circuits.json，走 local 门——offline 下仍可发布）
-  proposed / deferred / refusals → 只进完成包（提案待人工确认/等待观察桶/L5 拒绝只是
-      决策，不发 HTTP，也不改 baseUrl 哨兵）
-L1 幂等靠 execute_l1 的 current_pins 比对（真实订阅读的**在册成员**：`removed_at != 0`
-的历史记录不算成员；集合未变=skip，不写 dry_run 行、不吃预算）；计划面 current_pins
-仅在**本轮有新事件**且远端门全开时读一次（零事件=证据没变，不白拉控制台），真实控制面
-读计入 reads.remote_control。
-
-计划面 context（billing_autopilot 文件头契约）由本 runner 组装，缺项留空/None 不编造：
-runway/balance/burn/anchors、targets/station_providers/fallback、market（**多源价目**：
-渠道报价快照行 > models.yml 配置价（`price_source=configured`，只补缺）> relay
-price_observation 真实实测（`request`/`response`/`bill`，同 key 取最新）；实测行（渠道/
-真实 observation）超 TTL 剔除，配置价族恒带出且 `observed_at` 只是来源指纹（mtime /
-配置生效时刻）→ 决策面判 `configured`，只解释/提案、永不支撑自动换路。relay 在
-response/request 都没带价时按 manifest cost 落的 `source=configured` 观察行属**配置
-价族**，绝不当实测：不替换渠道挂牌行、不推进实测时间轴；粗观察只替换同 key 的其它
-粗行，带渠道身份的行（L1 池排序/健康门证据）一律保留）、
-usage（近 2h route_event，分区协议随行透传）、denylist（只认策略排除，不搬观测态）、
-capabilities（models.yml 真实字段映射）、stability（可空）、applied_switches
-（verdicts["switches"]）+ post_switch（journal apply_switch 行 + 动作后 60min 事件桶）、
-circuits（circuits.json，只读）、global_allow（policy 显式 allowlist）、cache、frame、
-policy_revision、route_budget
-（`scripts/libs/billing_budget.BudgetLedger.state()`：北京日自动付费路由预算账本；结算
-charge_event 实付 **+** 为 route_event 的有效估算落 `route_reservation`（真实负载门：
-只结算账单等于给未开票流量免费额度），同一请求按 request_id 幂等，站级
-`max(settled, estimated_unbilled)` 不相加，北京日按事件 occurred_at 归日；缺价/缺 usage
-不写 0 并标 incomplete；账本不可读=**missing** 视图 + P1，绝不当作零花费）。contract 带 observed_at +
-price_evidence_ttl_s → 过期价目在价格三栏
-证据里落 expected_stale（不可比），绝不按旧价比出新价格不实指控。
-
-状态面（均 0600、原子写 tmp → os.replace）：
-  <state>/runner.lock         整轮单进程排他锁（flock LOCK_EX|LOCK_NB；拿不到=本轮不做事）
-  <state>/verdicts.json        账本真源（billing_guard.to_json 形态）
-  <state>/runner-state.json    本 runner 游标（events_applied_through / applied_event_ids）
-  <state>/actions.jsonl        执行/待人工审计台账（execute_l1/execute_switches 写）
-  <state>/circuits.json        慢层电路（只有 breaker 动作写；本 runner 在 local 三重门
-                              全开时经切换腿发布，offline 不影响这条本地写面）
-  <state>/circuit-observations.jsonl  relay（circuits.mjs）追加的真实请求观察账本：
-                              本 runner 消费它闭合「到期 → 一次观察 → released / 重新武装」
-                              （写回与 breaker 同一个 local 三重门
-                              ——门未开只出 preview，不写 circuits、不记消费标记；解封还要求该
-                              身份没有活跃的价格/资金/身份 finding；写回原子写 + 读回断言）
-  <state>/route_budget.jsonl   北京日自动路由预算账本（本 runner 结算 charge_event 实付 +
-                              为 route_event 有效估算落预留；缺价/缺 usage 不写 0）
-  <state>/stations.json        卡片数据源（§6.2：settled 与 estimated 永不相加）
-  <state>/charge_snapshot.json / balance_snapshot.json  导入快照（导入者=用户显式命令）
-  ~/.cache/dotai/billing-guard/verdicts.json  名单门投影（a6api_route_pin 读点）
-状态目录解析（单一口径，写入者/拒绝者/卡片同源）：
-  --state-dir > MAGPIE_BILLING_STATE_DIR > BILLING_GUARD_STATE_DIR > ~/.local/share/dotai/billing-guard。
-  `--replay` 且未显式给目录 → 强制临时目录（绝不写生产 verdicts/stations）。
-
-事件消费幂等：账本 consume() 只负责「原始行 → 事件库存 + offset 推进」（先事件、后
-offset，崩溃只重读不丢）；本 runner 用 runner-state 的 applied_event_ids 做「事件 →
-verdicts」的应用游标。故 verdicts/投影落盘失败时游标不推进，下一轮按 ID 重放同一批
-事件（不会双计），不存在「offset 已推进而证据丢失」的窗口。重放窗 == applied_event_ids
-保留窗（48h）：更早的积压事件不再重放（去重集已过期，重放会双计），只记
-events_outside_replay_window 告警。状态面损坏时不静默覆盖：先留档 `.corrupt-<ts>` 再重建。
-
-完成包（schema v1；宿主 profiles/magpie/a6api-router/index.mjs::validatePacket 校验）：
-  基础字段 + 统一防护字段 armed/dry_run/executor_gate/guard_coverage/degraded/
-  new_events/actions/reads（reads.remote_detection 恒 0）。
-  exit↔status：healthy 0 / findings 1 / error 2 / disabled 0 / busy 0。
-  `disabled` 只允许是**人工**显式停用（kill switch）；`busy` = 另一次运行正持有
-  `<state>/runner.lock`（并发让出，未读事件/未写状态/未执行动作），两者都 exit 0，
-  但语义不同：disabled 是用户停用，busy 是本轮没跑成（详见 _locked_packet）。
-  guard 覆盖不全（有按量 carrier 没走 relay）= 部署失败 → status=error（不得报 healthy）；
-  error 包保留之前的 alerts/证据并附实际失败原因，不置空。
-kill switch：~/.cache/dotai/billing-guard.disabled 或 ~/.cache/dotai/billing-protection.disabled
-  存在 → status=disabled、exit 0（新统一开关优先决定整器旁路）。
+被动输入：EventLedger（routing/price/charge）+ 用户显式导入快照 + 生成物 routes/plugins；
+不发起任何检测用 HTTP 请求；站身份不猜（裸行须显式 --import-station，冲突 → exit 2）。
+决策面单一：每轮只调一次 plan_layers（内部唯一 gate 调用），执行面只吃 plan["actions"]；
+远端写受 --apply ∧ --enable-executors ∧ executors-on 三重门，本地 circuits.json 由 local
+三重门放行（offline 只锁远端，不锁本地止付）。
+状态面（0600 原子写，append-only）：runner.lock 排他锁（拿不到=本轮不做事；不读事件、
+不写状态）、verdicts.json、runner-state.json 游标（先事件后 offset，崩溃只重读不丢）、
+route_budget.jsonl（按事件 occurred_at 归北京日；站级 max(settled, unbilled) 不相加）、
+stations.json（settled 与 estimated 永不相加）；退出码 healthy 0/findings 1/error 2。
 """
 
 from __future__ import annotations
+
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
 
 import argparse
 import contextlib
@@ -149,22 +54,24 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import a6api_spend_watch as spend_watch
-from scripts import a6api_route_pin as route_pin
-from scripts.libs import billing_adapter
-from scripts.libs import billing_budget
-from scripts.libs import billing_guard as bg
+from . import a6api_spend_watch as spend_watch
+from . import a6api_route_pin as route_pin
+from .. import billing_adapter
+from .. import billing_budget
+from .. import billing_guard as bg
 # 池模式/成员身份的唯一真源（`pool_mode` / `manual_member_ids`）：守卫不得自带第二套
 # 口径，否则「历史 removed_at 记录算不算成员」「极严门算不算手动」两处会分叉。
-from scripts.libs import pool_preview
-from scripts.libs import quality_signals
-from scripts.libs import route_catalog as route_catalog_lib
-from scripts.libs import yaml_compat as yaml
-from scripts.libs import cache_hit_rate as cache_analyzer
+from .. import pool_preview
+from .. import quality_signals
+from .. import route_catalog as route_catalog_lib
+from .._host_bridge import get_yaml_compat as _get_yaml_compat
+
+yaml = _get_yaml_compat()
+from .. import cache_hit_rate as cache_analyzer
 # 渠道快照的形状/去重口径唯一真源（守卫不得自带第二套宽容度，见 load_channel_rows）。
-from scripts.libs.channel_ranker import DuplicateChannelRows, load_channel_rows
+from ..channel_ranker import DuplicateChannelRows, load_channel_rows
 # 状态目录 env 覆盖顺序的唯一真源（账本/relay circuits/billing_switch/station-hub 同序）
-from scripts.libs.billing_events import STATE_DIR_ENV_VARS
+from ..billing_events import STATE_DIR_ENV_VARS
 
 SCHEMA_VERSION = 1
 JOB_NAME = "billing-guard"
@@ -290,7 +197,6 @@ ROUTE_BUDGET_WARN_USD = billing_budget.DEFAULT_WARN_USD
 _HOST = socket.gethostname()
 
 
-# ---------------------------------------------------------------- 基础面
 
 def _iso(ts: float | None = None) -> str:
     t = datetime.datetime.now().astimezone() if ts is None else \
@@ -368,13 +274,11 @@ def dump_json(data) -> str:
     return json.dumps(data, ensure_ascii=False, indent=1)
 
 
-# ---------------------------------------------------------------- 运行面（锁 / 状态目录）
 
 def resolve_state_dir(override=None) -> Path:
     """状态目录单一口径：显式 override > MAGPIE_BILLING_STATE_DIR > BILLING_GUARD_STATE_DIR > 默认。
 
-    与 billing_events.state_dir / relay circuits.mjs / a6api-router / station-hub 同序：
-    事件写一处、电路读另一处就等于电路永不生效。默认值取本模块 STATE_DIR（可注入）。
+    与 billing_events.state_dir / relay circuits.mjs 同序：写一处读另一处等于电路永不生效。
     """
     text = str(override).strip() if override is not None else ""
     if text:
@@ -401,10 +305,8 @@ def _same_dir(left, right) -> bool:
 def resolve_run_state_dir(override=None, replay=None) -> tuple[Path, bool]:
     """→ (状态目录, 是否因 replay 强制隔离)。
 
-    显式 `--state-dir` 优先，但 **replay 时不得指向生产状态目录**（env/默认解析结果）：
-    回放注入的事件只是夹具，写进生产面会污染 verdicts/stations/预算账本与 circuits。
-    命中生产目录 → `ReplayStateDirError`（调用方转 error 包，绝不静默改道）；隔离目录
-    （tmp/自建 fixture 目录）照常尊重。`--replay` 且未显式给目录时**强制临时目录**。
+    replay 不得指向生产状态目录 → ReplayStateDirError（绝不静默改道）；未显式给目录时
+    强制临时目录（回放事件只是夹具，写进生产面会污染 verdicts/预算/circuits）。
     """
     text = str(override).strip() if override is not None else ""
     if text:
@@ -424,10 +326,9 @@ def resolve_run_state_dir(override=None, replay=None) -> tuple[Path, bool]:
 
 @contextlib.contextmanager
 def runner_lock(lock_path: Path) -> Iterator[bool]:
-    """整轮排他锁（flock LOCK_EX|LOCK_NB；与 cache_hit_rate.file_lock 同一文件协议）。
+    """整轮排他锁（flock LOCK_EX|LOCK_NB；与 cache_hit_rate.file_lock 同一协议）。
 
-    `yield True` = 本进程持有锁（消费/决策/执行/提交全程）；`yield False` = 另一进程正在跑
-    → 调用方必须**什么都不做**（不读事件、不写状态、不执行动作），不能阻塞等锁。
+    yield True = 本进程持锁；False = 另一进程在跑 → 调用方什么都不做，不能阻塞等锁。
     """
     lock_path = Path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -460,8 +361,7 @@ def _backup_corrupt(path: Path, now: float | None = None) -> Path | None:
 def _read_runner_state(path: Path, now: float | None = None) -> tuple[dict, str]:
     """runner-state 容错读 → (data, "ok"|"missing"|"corrupt")。
 
-    损坏时先留档 `.corrupt-<ts>` 再返回空档：否则后续整档重写会抹掉 applied_event_ids /
-    电路游标等唯一证据（它们只在这份文件里）。
+    损坏时先留档 .corrupt-<ts>：否则整档重写会抹掉 applied_event_ids 等唯一证据。
     """
     data, status = load_json_status(path)
     if status == "corrupt":
@@ -489,10 +389,9 @@ def load_verdicts(path: Path) -> tuple[dict, str]:
 
 
 def verdicts_projection(verdicts_text: str) -> dict:
-    """整档 verdicts JSON 文本 → 名单门投影（只保 a6api_route_pin.load_denylist 读的三面）。
+    """整档 verdicts JSON 文本 → 名单门投影（只保 route_pin.load_denylist 读的三面）。
 
-    真源是 <state>/verdicts.json（整档，含证据/游标）；~/.cache 投影只暴露渠道/供应商
-    判定态与白名单——route_pin 只读这几个字段，投影面越小越不会把账本细节抄到缓存目录。
+    真源是 <state>/verdicts.json；~/.cache 投影越小越不会把账本细节抄到缓存目录。
     """
     empty = {"channels": {}, "suppliers": {}, "whitelist": {}}
     try:
@@ -506,10 +405,7 @@ def verdicts_projection(verdicts_text: str) -> dict:
 
 
 def write_verdicts(verdicts_text: str, path: Path, mirror: Path | None) -> str | None:
-    """写真源（失败抛 OSError）+ 名单门投影（0600 原子写）；返回投影失败原因或 None。
-
-    投影只是派生读点：写失败不静默（调用方转 degraded 外显），也不回滚已落盘的真源。
-    """
+    """写真源（失败抛 OSError）+ 名单门投影（0600 原子写）；返回投影失败原因或 None。"""
     path = Path(path)
     save_atomic(path, verdicts_text, mode=0o600)
     if mirror is None:
@@ -539,11 +435,7 @@ def _projection_failed_alert(mirror: Path, detail: str) -> dict:
 
 
 def read_models_doc(models_yml: Path | None = None) -> dict:
-    """models.yml 顶层 doc（缺失/损坏/非对象/解析失败 → {}）。
-
-    价目表与能力表共用同一次解析结果（同一份 OMP schema，不做第二份解析器）。
-    解析器是 scripts/libs/yaml_compat（纯 stdlib），不依赖 PyYAML 是否安装。
-    """
+    """models.yml 顶层 doc（缺失/损坏/非对象/解析失败 → {}）；价目与能力表共用一次解析。"""
     path = Path(MODELS_YML if models_yml is None else models_yml)
     try:
         doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -555,8 +447,7 @@ def read_models_doc(models_yml: Path | None = None) -> dict:
 def load_model_registry(models_yml: Path | None = None) -> tuple[dict, dict]:
     """models.yml → ({provider: {model: cost 行}}, provider→{model id})。
 
-    一次解析供价目/目标校验共用。**按 provider 分桶**：同名模型在不同站有不同价
-    （如 glm-5.3 在 A6API 与 Jiji 价差数倍），合并成一张 model→价 的表会把实付算错。
+    按 provider 分桶：同名模型跨站价差数倍，合并成一张表会把实付算错。
     """
     return registry_from_doc(read_models_doc(models_yml))
 
@@ -593,14 +484,6 @@ def registry_from_doc(doc: dict) -> tuple[dict, dict]:
     return cost, inventory
 
 
-def load_cost_table(models_yml: Path | None = None, provider: str = "A6API") -> dict:
-    """单个 provider 块的 cost 表（{model: {input/output/cache_read/cache_write µUSD/1M}}）。
-
-    配置锚不是实付；缺失/损坏 → 空表（未知就是未知，不补默认价）。
-    """
-    return ((load_model_registry(models_yml)[0] or {}).get(provider) or {})
-
-
 def anchors_from(cost_table: dict) -> dict:
     """gate 的合同锚面：{model: input_micros}（缺 input 的模型不入表）。"""
     return {str(m): int(round(row["input"])) for m, row in (cost_table or {}).items()
@@ -634,12 +517,9 @@ def _cost_rows_equal(left, right) -> bool:
 
 
 def _market_rows_equal(left, right) -> bool:
-    """两行**市场价目**是否同一份价（比 µUSD 字段；缺键 ≠ 有键，不做四舍五入）。
+    """两行市场价目是否同一份价（比 µUSD 字段；缺键 ≠ 有键，不做四舍五入）。
 
-    `configured_price_rows` 落盘的是 `input_price_micros` 一族（不是 cost 表的
-    `input`/`output` 键）：拿 `_cost_rows_equal` 比市场行两边都缺键 → 恒等 → 同站多块
-    不同价会被折成 first-wins（价格歧义被静默吞掉）。provider/observed_at 不参与比较：
-    同一 (站, 模型) 的两个块给出同一份价就是同一份价。
+    只比 input_price_micros 一族；provider/observed_at 不参与（同一份价就是同一份价）。
     """
     if not isinstance(left, dict) or not isinstance(right, dict):
         return left == right
@@ -662,10 +542,7 @@ def _market_rows_equal(left, right) -> bool:
 def _routes_provider_index(routes: list | None) -> dict:
     """生成物 routes.json → {(upstream, model): set(provider 块名)}（消歧义唯一真源）。
 
-    `source_ref` 形如 `<provider 块>/<model wire>`（如 `ByteCat-Kiro/gpt-6.1-sol`、
-    `Mify-anthropic/ppio/anthropic/claude-opus-5-5`），第一段就是 models.yml 的 provider
-    块名；`upstream` 是站 uid。同一 (站, 模型) 只被一个 provider 块承载时，站内价目歧义
-    可以按这条真实路由消解——不是按 URL/前缀猜并站。
+    source_ref 第一段即 provider 块名；同一 (站,模型) 只被一个块承载时用它消解价目歧义。
     """
     idx: dict = {}
     for route in routes if isinstance(routes, list) else []:
@@ -687,15 +564,8 @@ def _station_cost_index(cost_by_provider: dict, fallback: dict,
                         routes: list | None = None) -> tuple[dict, dict]:
     """站内价目索引 → ({station: {model|wire: cost 行}}, {station: {model: 冲突原因}})。
 
-    口径（§1.3/§1.4）：
-    · **站内**取价（跨站不混）；provider 块 → 站的映射只认回退表 `stations.<sid>.provider_ids`。
-    · **同名不同价 = 歧义 = unknown**：同一站在多个 provider 块里出现同一 model 且价目行
-      不同时，绝不按 provider_ids 顺序 `setdefault` 取第一个（那会把 Kiro 的价按 AwsQ 的
-      行算）。只在**生成物 routes.json 能证明该 (站, 模型) 只由一个 provider 块承载**时，
-      按那个块取价；否则该 model 从表里剔除（不计价，不是按 0 计）。
-    · **别名只认已登记**（`stations[sid].aliases = {canonical: [wire...]}`）：canonical 与
-      其 wire 互为取价键，双向补齐；未登记的前缀/日期绝不盲剥（`cb/xxx`、`zzz` 这类未登记
-      wire 保持 unknown）。别名补齐**不得覆盖**已存在的不同价行（那等于拿别名改写真实价目）。
+    只站内取价（provider 块→站只认 provider_ids）；同名不同价 = 歧义 = unknown（绝不按
+    顺序取第一个，只有 routes.json 证明唯一承载者才取价）；别名只认已登记且不覆盖已有价。
     """
     stations = fallback.get("stations") if isinstance(fallback, dict) else None
     providers = cost_by_provider if isinstance(cost_by_provider, dict) else {}
@@ -758,23 +628,10 @@ def _station_cost_index(cost_by_provider: dict, fallback: dict,
     return tables, ambiguities
 
 
-def station_cost_tables(cost_by_provider: dict, fallback: dict,
-                        routes: list | None = None) -> dict:
-    """{station_id: {model|已登记 wire: cost 行}}（站内价目；歧义/未登记 → 不计价）。
-
-    也接受「provider 块名 == 站 id」的既有一对一情形；站外 provider 不进入任何站的表。
-    具体判据见 `_station_cost_index`（同名不同价 = unknown、别名只认回退表登记项）。
-    """
-    return _station_cost_index(cost_by_provider, fallback, routes=routes)[0]
-
-
 def subscription_models(routes: list | None) -> dict:
-    """生成物 routes.json → {站 uid: set(模型)}，只收 `subscription is True` 的条目。
+    """生成物 routes.json → {站 uid: set(模型)}，只收 subscription is True 的条目。
 
-    用途单一：北京日预算完整性只应被**当前北京日的未知付费真实用量**污染。订阅面路由
-    （OMP 原生订阅，不经中转站按量计费）即使缺价也不是「未知付费」，不得把预算视图标成
-    不完整。判据必须是生成物里显式的 `subscription: true`——绝不从「价目为 0/缺失」反推
-    免费（cost 0 可能是免费渠道，也可能是缺价，二者不可混）。
+    订阅面缺价不是「未知付费」，绝不得据此把预算视图标成不完整；也不从缺价反推免费。
     """
     out: dict = {}
     for route in routes if isinstance(routes, list) else []:
@@ -797,12 +654,8 @@ def capabilities_from(models_yml: Path | None = None, fallback: dict | None = No
                       *, doc: dict | None = None) -> dict:
     """models.yml → plan_layers 的 capabilities 面（{station/provider/model: 能力}）。
 
-    只映射 schema 里真实有的字段：`protocol`=provider 块 `api`、`images`=input 是否含
-    image、`effort`=thinking.mode、`context_window`/`max_output`=上下文/输出上限。
-    键序与 billing_autopilot._capability 的查找顺序一致（station/provider/model 优先）；
-    站↔provider 映射取回退表 stations.<sid>.provider_ids（唯一真源，不按 URL 猜并站）。
-    空表 = 能力未声明：plan_layers 会出 capabilities_unavailable finding（不当无冲突）。
-    `doc` 已解析时直传（与 registry_from_doc 共用一次解析）。
+    只映射 schema 真实字段（api/images/thinking.mode/context_window/max_output）；站→provider
+    取 provider_ids。空表 = 未声明（finding capabilities_unavailable，不当无冲突）。
     """
     doc = read_models_doc(models_yml) if doc is None else doc
     providers = doc.get("providers")
@@ -844,11 +697,8 @@ def contract_from(cost_table: dict, *, observed_at: float | None = None,
                   price_evidence_ttl_s: float | None = None) -> dict | None:
     """cost 表 → apply_events 的 contract 面（{"models": {model: 四项 µUSD/1M}}）。
 
-    配置锚不是实付；空表 → None（unknown，不补默认价）。
-    `observed_at`（epoch 秒）/`price_evidence_ttl_s` 是 §2.5 新鲜度：逐行下发（
-    billing_guard._prices_for 取的是 models.<model> 这一层，只挂在顶层等于没挂），
-    过期价目在 price_evidence 里落 expected_stale → comparable=False（不按旧价比出
-    价格不实指控）。无 observed_at 不惩罚，只标 expected_age_unknown。
+    配置锚不是实付；空表 → None。observed_at/ttl 必须逐行下发，过期落 expected_stale
+    （comparable=False，不按旧价指控）；无 observed_at 只标 expected_age_unknown。
     """
     models = {}
     freshness = {}
@@ -885,23 +735,9 @@ def _observed_ts(value) -> float | None:
 def quote_rows(path: Path | None = None) -> tuple[list[dict], float | None]:
     """渠道报价快照 → (行 list, 观测时刻 epoch 秒 | None)。
 
-    快照是 `a6api_route_pin refresh-channels` 导出的 A6API 渠道表：**只认行内真实观测
-    时刻**（`observed_at`，ISO/epoch；刷新命令逐行盖章）。旧实现拿文件 mtime 兜底 =
-    一次无关的 `touch`/重新落盘就给整表价目续命，与 models.yml mtime 是同一类伪造新鲜度。
-    没盖章的行一律 `observed_at=None`：`market_rows` 因此不入实测面（unknown），契约价目
-    只标 `expected_age_unknown`——缺证据只报 unknown，绝不按 mtime 假装新鲜。
-    第二项是**快照级**的「已盖章行最晚时刻」（无盖章行 → None，不是文件时间）：它只描述
-    快照里出现过哪些自报时刻，**不是对未盖章行的逐行断言**。未盖章的行在返回时就带上
-    **显式的 `observed_at=None`**（不是缺键）：消费面的整批兜底只对缺键的注入行生效，
-    显式 None 一律 unknown——否则「同一文件里只要有一行盖章」就会把其余无章行洗成新鲜
-    （混合快照的主要泄漏面）。
-
-    **形状与去重口径以 `scripts.libs.channel_ranker.load_channel_rows` 为准**（此前守卫
-    自带一套更宽的解析：只认裸数组、非对象行静默跳过、重复行不查 → 同一文件在 CLI 与
-    守卫两侧解析出不同行集）：裸数组与 `{"channels": [...]}` 等价；非对象/缺 model_name
-    行由该入口跳过并计数；同一 `(model_name, channel_id)` 重复 = 快照自相矛盾，直接
-    上抛 `DuplicateChannelRows`（绝不静默取一行当价目）。守卫只保留自己的**降级**口径：
-    快照整体不可用（不可读/JSON 损坏/既非数组也无 channels 数组）→ ([], None)。
+    只认行内 observed_at；未盖章行显式 observed_at=None（绝不拿文件 mtime 伪造新鲜），
+    第二项只是快照级已盖章行最晚时刻。形状与去重口径以 channel_ranker.load_channel_rows
+    为准；重复 (model_name, channel_id) → DuplicateChannelRows，快照整体不可用 → ([], None)。
     """
     src = Path(QUOTES_PATH if path is None else path)
     if path is None and not src.exists():
@@ -934,17 +770,8 @@ def quotes_from_rows(rows: list[dict], *, observed_at: float | None = None,
                      price_evidence_ttl_s: float | None = None) -> dict | None:
     """"model:channel" 扁平价目表（_quote_for 契约）；无有效价目行 → None（不造 0）。
 
-    §2.5 新鲜度必须逐条随价格下发：`_prices_for` 优先用渠道报价，丢掉 observed_at
-    会让过期数天的报价仍被当作可比 → 正常涨价被判 price_deviation（复核 P1）。
-
-    `observed_at` 是**调用方断言**的整批观测时刻，只对**缺 `observed_at` 键**的注入行
-    生效（测试/纯函数构造的旧证据）；行内显式 `None`（`quote_rows` 给未盖章行的标注）
-    = 无证据，绝不按整批时刻洗成新鲜。文件读取路径（`load_quotes`）也不传它。
-
-    §2.2 计费语义元数据（PRICE_META_FIELDS）同样逐项随行下发：`price_evidence` 只有
-    收到 charge_type/pricing_currency/pricing_unit/tier/multiplier 才能拒绝「非 token
-    计费 / 非 USD / 档位不符」的价目；缺失一律 None（不猜 USD/per_token），
-    不能因为缺字段就把不适用的价目当成可比。
+    新鲜度与 PRICE_META_FIELDS 必须逐条随行下发（否则过期/非 token 计费的价目被当可比）。
+    observed_at 只对缺键的注入行生效；显式 None = 无证据，绝不按整批时刻洗成新鲜。
     """
     quotes: dict = {}
     for row in rows or []:
@@ -972,25 +799,19 @@ def quotes_from_rows(rows: list[dict], *, observed_at: float | None = None,
 
 
 def load_quotes(path: Path | None = None) -> dict | None:
-    """渠道报价快照 → apply_events 的 quotes 面（"model:channel" 扁平键，_quote_for 契约）。
+    """渠道报价快照 → apply_events 的 quotes 面（"model:channel" 扁平键）。
 
-    缺失/损坏/无有效价目行 → None（价目 unknown，绝不造 0）；重复 `(model, channel_id)`
-    行是快照自身矛盾 → `DuplicateChannelRows` 上抛（不折叠成「最后一行定价」）。
-    新鲜度**逐行**：只认行内 `observed_at`；`quote_rows` 的第二项（快照级已盖章行最晚
-    时刻）绝不回灌成未盖章行的时刻——混合快照里一行盖章不代表其余行新鲜。
+    缺失/损坏/无有效行 → None；重复 (model, channel_id) → DuplicateChannelRows。
+    新鲜度逐行只认 observed_at，快照级时刻绝不回灌成未盖章行。
     """
     rows, _snapshot_stamped_at = quote_rows(path)
     return quotes_from_rows(rows)
 
 
 def price_evidence_ttl(policy: dict | None, fallback: dict | None) -> float:
-    """价目证据 TTL 秒（单一真源 billing_autopilot.layer_policy 的 policy 合成）。
-
-    非法/缺失/模块不可用 → 模块默认 24h（这里只决定「合同价目算不算过期」，真正消费
-    它的是价格三栏证据；策略非法会在决策面显式失败，不靠这个兜底掩盖）。
-    """
+    """价目证据 TTL 秒（真源 billing_autopilot.layer_policy）；非法/缺失 → 默认 24h。"""
     try:
-        from scripts.libs.billing_autopilot import layer_policy
+        from ..billing_autopilot import layer_policy
 
         merged = layer_policy(policy, (fallback or {}).get("policy"))
         value = _num(merged.get("price_evidence_ttl_s"))
@@ -1002,14 +823,10 @@ def price_evidence_ttl(policy: dict | None, fallback: dict | None) -> float:
 def market_rows(rows: list[dict], *, observed_at: float | None, now: float,
                 ttl_s: float = PRICE_EVIDENCE_TTL_S,
                 station_id: str = A6API_STATION) -> list[dict]:
-    """报价快照行 → plan_layers 的 market 面（补站归属/观测时刻，超 24h 整行剔除）。
+    """报价快照行 → plan_layers 的 market 面（补站归属/观测时刻，超 ttl 整行剔除）。
 
-    快照来自 A6API 渠道表 → station_id=a6api（行内已声明则保留）；只复制价目白名单
-    四个微美元键与渠道/供应商身份，0/缺=unknown（不补价）。`observed_at` 是**调用方
-    断言**的整批观测时刻，只对**缺该键**的注入行生效（如测试构造旧证据）；行内显式
-    `None`（`quote_rows` 给未盖章行的标注）= 无证据，绝不按整批时刻洗成新鲜。无法证明
-    ≤ttl 新鲜的行一律不进 market（过期价目不得成为自动换路候选，§2.5/§4.4）——不含糊
-    地标 stale 当新鲜用。
+    只复制价目白名单四键与渠道/供应商身份（0/缺=unknown 不补价）；无法证明新鲜的行不进
+    market（过期价目不得成为自动换路候选）。
     """
     out: list[dict] = []
     for row in rows or []:
@@ -1058,15 +875,10 @@ def market_rows(rows: list[dict], *, observed_at: float | None, now: float,
 
 def configured_price_rows(cost_by_provider: dict, fallback: dict, *,
                           observed_at: float | None) -> list[dict]:
-    """models.yml 各 provider 块 cost → market 行（`price_source=configured`）。
+    """models.yml 各 provider 块 cost → market 行（price_source=configured）。
 
-    非 A6API 站没有渠道快照，只有配置锚价：没有这一族，L2/L3 候选永远 price_missing。
-    站归属取回退表 `stations.<sid>.provider_ids`（唯一真源，不按 URL/同名并站）；价格
-    已是 µUSD/1M（registry_from_doc 换算）。`observed_at` 只登记 models.yml 的**真实
-    mtime**（拿不到就整族不出，不伪造时间戳）——它是**来源指纹，不是观测时刻**：本族
-    `price_source=configured` 恒为提案/解释面，决策面 `_price_usable` 永不据此自动换路，
-    因此不做整表 TTL（不改文件不等于价目失效）。缺 input/output 的行跳过
-    （同负载费用算不出，补一半价等于半实现）。
+    站归属取 provider_ids；observed_at 只登记 mtime（来源指纹，不是观测时刻），故本族恒为
+    提案/解释面、不做整表 TTL；缺 input/output 的行跳过（算不出同负载费用）。
     """
     if observed_at is None or not isinstance(fallback, dict):
         return []
@@ -1114,27 +926,18 @@ def _market_channel(row: dict) -> object:
 
 
 def _is_configured_price_row(row) -> bool:
-    """该市场行是否属**配置价族**（models.yml 锚价 + relay `source=configured` 观察行）。
+    """该市场行是否属配置价族（models.yml 锚价 + relay source=configured 观察行）。
 
-    relay 的 `createPriceObserver`（`profiles/magpie/relay-plugin/provider.mjs`）在
-    response/request 都没带价目时按 **manifest cost** 落一行 `source=configured`——
-    那是「配置说过这个价」，不是任何请求观测到的价，`occurred_at` 只是「这条配置在那个
-    时刻仍在生效」。所以它与 `configured_price_rows()` 同族：只解释/提案，绝不替换渠道
-    挂牌行、绝不推进实测时间轴。
-
-    只有**显式** `price_source=configured` 才是配置族：缺键（旧档/plain market 行）按
-    实测处理——决策面 `_row_price_state` 也只在显式 configured 时降级为不可自动换路，
-    两侧必须同口径，否则同一行会在 runner 与决策面得到两种身份。
+    只有显式 price_source=configured 才算（缺键按实测）；与决策面 _row_price_state 同口径。
     """
     source = row.get("price_source") if isinstance(row, dict) else None
     return isinstance(source, str) and source.strip().lower() == PRICE_SOURCE_CONFIGURED
 
 
 def _event_channel_id(event: dict) -> object:
-    """事件里的**显式**渠道身份（`channel_id`）；缺失/空/非法 → None（粗行，绝不反推）。
+    """事件里的显式渠道身份（channel_id）；缺失/空/非法 → None（粗行，绝不反推）。
 
-    值原样保留（账单与渠道快照都是 new-api 的 int channel id）：market 行的渠道身份靠
-    `==` 比对，字符串化会把同一条渠道拆成两个身份、又让「同价不同型」看起来像歧义。
+    值原样保留（int）：字符串化会把同一渠道拆成两个身份，也让同价不同型看起来像歧义。
     """
     channel = event.get("channel_id") if isinstance(event, dict) else None
     if channel is None or isinstance(channel, bool):
@@ -1148,30 +951,12 @@ def _event_channel_id(event: dict) -> object:
 
 
 def observation_price_rows(events: list[dict]) -> list[dict]:
-    """已入库价目事件 → market 行（同 station/model/渠道/**来源类**各留最新一行）。
+    """已入库价目事件 → market 行（同 station/model/渠道/来源类各留最新一行）。
 
-    吃两族**已归一**事件（本函数零 IO、零网络、不发探针）：
-    · `price_observation`（relay 旁路价目元数据，`price_source` 按其自述）；
-    · `charge_event`（站方账单行）的 `reported_prices` → `price_source=bill`。账单单价是
-      站方面板对**已发生的扣费行**写的价目，属实测价格证据；`settled_usd`（实付金额）与
-      `usage` 一概不进 market 行——价格元数据不得计成第二次请求，实付只有 `charge_event`
-      一条来源，绝不在这里二次入账。
-
-    只补价格证据：不带 usage/请求数/settled。缺 input/output 或时间不可解析的行不出
-    （不猜时间、不补半价）；`observed_at` 恒取**事件发生时刻**（账单行的 `created_at`），
-    绝不取导入/入库时刻。未来/过期不在此过滤：实测 TTL 由 `merged_market_rows` 与决策面
-    `_row_price_state` 按 `now` 统一裁决（单一判据）。
-
-    「每类来源」= 真实实测（`request`/`response`/`bill`）与配置价族（`source=configured`，
-    manifest cost 补价，见 `_is_configured_price_row`）各留一行。两类**不互相淘汰**：
-    · 真实实测的新旧只在实测内部比较——配置行的 `occurred_at` 是「这条配置此刻仍生效」，
-      恒比真实观测新（每个请求都写一行），按时间取新会让配置价永久遮蔽真实价目；
-    · 配置行也必须留下：真实观测过期被 TTL 剔除后，提案面仍要能看到配置锚（否则一次
-      过期就把该 key 的全部价目证据抹成 unknown，而不是降级成「只提案」）。
-    · 实测内部**按渠道身份分槽**：同一模型在不同渠道是各自的价目证据（L1 池排序/健康门
-      按渠道取证），某条渠道的最新账单绝不能抹掉其它渠道的行。配置族是模型级锚价，恒为
-      粗行（无渠道），与渠道证据互不淘汰。
-    淘汰/降级由 `merged_market_rows` 按同一份规则统一裁决（单一判据，别在此另立口径）。
+    吃 price_observation 与 charge_event.reported_prices（bill）；只补价格证据，不带
+    usage/settled，实付只有 charge_event 一条来源。observed_at 取事件发生时刻，不取入库
+    时刻；缺价/时间不可解析的行不出。实测按渠道分槽，配置价族（模型级粗行）与实测互不
+    淘汰；淘汰/降级统一由 merged_market_rows 裁决。
     """
     best: dict = {}
     for event in events or []:
@@ -1228,11 +1013,9 @@ def observation_price_rows(events: list[dict]) -> list[dict]:
 
 
 def _row_tie_key(row: dict) -> tuple:
-    """实测行的**确定性**同刻比较键（越小越先）：输入价 → 输出价 → 来源 → 渠道。
+    """实测行的确定性同刻比较键（越小越先）：输入价 → 输出价 → 来源 → 渠道。
 
-    同刻并列绝不能按「谁先出现在事件流/文件里」选行（那会让同一份证据只因读盘顺序不同
-    就选出不同价目）：先比可算的输入单价，再比输出单价，价格缺失按最贵（inf）排，
-    最后用来源与渠道字符串兜底成全序。
+    同刻并列绝不按读盘顺序选行；价格缺失按 inf 排，来源/渠道字符串兜底成全序。
     """
     def _price(field):
         value = _num(row.get(field))
@@ -1243,15 +1026,9 @@ def _row_tie_key(row: dict) -> tuple:
 
 
 def _market_row_sort_key(row: dict) -> tuple:
-    """market 行输出顺序（确定性）：站/模型 → 观测时刻 → **倒序价目** → 渠道身份。
+    """market 行输出顺序（确定性）：站/模型 → 观测时刻 → 倒序价目 → 渠道身份。
 
-    下游（`_market_row`/`_channel_price`/`layer1_pool`）在并列时取「后来的行」，所以
-    输出顺序必须稳定，否则同一份证据只因读盘顺序不同就会选出不同价目。升序键的末位
-    即并列胜者，故：
-    · 观测时刻升序 → 最新的行在最后（max-ts 语义与列表顺序一致）；
-    · 同刻倒序价目（`-input`/`-output`）→ 更便宜的行在最后（确定性 min；缺价按 +inf
-      取负后最前，永远不会靠「缺价」赢下并列）；
-    · 再按渠道身份：带渠道的行排在粗行之后（同价并列时保留身份更富的证据）。
+    下游并列取「后来的行」，故顺序必须稳定：升序键末位即胜者（更新/更便宜/身份更富）。
     """
     channel = _market_channel(row)
     inp, out, _source, _channel_text = _row_tie_key(row)
@@ -1266,38 +1043,12 @@ def merged_market_rows(quote_list: list[dict], *, quotes_observed_at: float | No
                        configured: list[dict], observations: list[dict],
                        now: float, ttl_s: float = PRICE_EVIDENCE_TTL_S,
                        ambiguities: set | None = None) -> list[dict]:
-    """多源价目合并（§4.4）：①渠道快照 ②配置价族（只补缺/只提案）③relay 真实实测。
+    """多源价目合并：①渠道快照 ②配置价族（只补缺/只提案）③relay 真实实测。
 
-    合并键 = (station_id, model)。优先级只在**实测证据**之间比较，配置价族不参与：
-    · ①渠道挂牌价是站方现价，②配置价绝不覆盖它；
-    · ③relay 实测是请求时真切观测到的价：同 key 比①/③之间更新的才替换（并列保留先来的
-      ①，渠道身份更富），②配置价缺失时直接落③；
-    · ③里**是否算实测由 `price_source` 决定**：`request`/`response`/`bill`（以及缺键的
-      plain 行）是真实观测；`configured` 是 relay 在 response/request 都没带价时按
-      manifest cost 补的配置价（`createPriceObserver`），与 `configured_price_rows()`
-      **同一族**——它既不进实测时间轴、也不覆盖①渠道行（旧实现无条件替换：每个请求一
-      行的配置观察把同 key 的全部渠道行删掉，L1 候选直接消失，且把配置时刻写进实测轴
-      后按 `previous >= stamp` 把更早的真实观测丢掉）；
-    · ②配置价族的 `observed_at`（models.yml mtime / 配置观察时刻）只是**来源指纹，不是
-      观测时刻**：不参与实测 TTL（文件一天没改 ≠ 价目失效），也不得压掉更早的真实观测。
-      配置价恒带出，由决策面 `_row_price_state` 判 `configured`：只解释/提案，永不支撑
-      自动换路（判据单点 `_price_usable`）。同站多 provider 块/多来源对同一模型给出不同
-      价 = 歧义 = unknown（与 `_station_cost_index` 同口径，绝不按 provider_ids 顺序
-      任选）；
-    · `quotes_observed_at` 沿用 `market_rows` 的口径：**调用方断言**的整批观测时刻，只对
-      缺 `observed_at` 键的注入行生效；`quote_rows` 出来的未盖章行自带显式 None，文件路径
-      本身也不传快照级 max（双保险：显式 None ≠ 缺键）；
-    · ①③仍按 ttl_s 过滤：实测价过期就不再是「请求发生时有效价目」（缺价只记 missing，
-      不拿旧价顶）。
-    · ③替换只作用于**同渠道身份**的行：粗行（`channel` 缺失，relay 观察行就是这种）只
-      替换同 key 的其它粗行，带渠道身份的行一律保留——渠道行是 L1 池排序/健康门的证据，
-      一条粗观察不能把它们抹掉。
-    · 实测时间轴同样按**渠道身份**推进：实测之间只与同渠道的最新时刻比较，某渠道的最新
-      账单/观察不会把其它渠道更旧的实测吞掉（多渠道站的渠道价目是各自的证据，且结果不得
-      依赖观测行到达顺序）；「②配置价族只补缺」改用 (station, model) key 集合判「已有实测」。
-    · 同刻（`observed_at` 相等）并列不按输入顺序选行：取 `_row_tie_key` 更小的那一行
-      （输入价 → 输出价 → 来源 → 渠道）；输出行按 `_market_row_sort_key` 全序排列，
-      下游「并列取后来的行」的语义因此与读盘顺序无关。
+    合并键 (station_id, model)；优先级只在实测之间比较，配置价族绝不覆盖渠道行、也不进
+    实测时间轴。实测按渠道身份分槽替换与推进时间轴，配置族只补缺。实测仍按 ttl 过滤；
+    同刻并列取 _row_tie_key 更小者，输出按 _market_row_sort_key 全序（与读盘顺序无关）。
+    同站多块不同价 = 歧义 = unknown。
     """
     rows = market_rows(quote_list, observed_at=quotes_observed_at, now=now, ttl_s=ttl_s)
     # 实测时间轴按**渠道身份**推进，配置族抑制另用一个 key 集合：
@@ -1374,9 +1125,9 @@ def load_fallback(path: Path | None = None) -> dict:
 
 
 def _wire_index(fallback: dict) -> dict:
-    """回退表 `stations[*].aliases` → {wire(小写): canonical model}（别名归一的唯一索引）。
+    """回退表 stations[*].aliases → {wire(小写): canonical}（别名归一唯一索引）。
 
-    只认已登记别名（`aliases[请求模型] = [wire...]`）：未登记前缀/日期不盲剥。
+    只认已登记别名；未登记前缀/日期不盲剥。
     """
     idx: dict = {}
     for decl in (fallback.get("stations") or {}).values():
@@ -1391,18 +1142,12 @@ def _wire_index(fallback: dict) -> dict:
 
 
 def binding_roles(repo_root: Path, env: str | None, fallback: dict | None = None) -> dict:
-    """当前 env 可写 config 的真实绑定 → `{model: [{role,parent,provider,locator}]}`。
+    """当前 env 可写 config 的真实绑定 → {model: [{role,parent,provider,locator}]}。
 
-    只读投影（`billing_switch._iter_bindings` 行级扫描；不写任何文件、不跑 setup）：
-    · 读取真源 = `profiles/omp/roles.yml` 集中表（common + envs.<base> 合并）；
-      全部有效绑定 `writable=True`——继承自 common 的绑定写 `envs.<base>` 独立覆盖，
-      绝不改 common；四个 config 模板不再参与绑定读取；
-    · 键按回退表已登记别名归一（`Mify-home/xiaomi/mimo-v2.6-flash` → `mimo-v2.6-flash`），
-      同一绑定在多个键下只登记一次；
-    · 每个键的值是**该模型自己的**绑定（`role`=绑定名、`parent`=agent 面宿主、
-      `locator={path,kind,name,parent}`）——gate/autopilot 只从这里选 locator。
+    只读投影（roles.yml common + envs.<base>，不写文件不跑 setup）；键按已登记别名归一，
+    同一绑定只登记一次；gate/autopilot 只从这里选 locator。
     """
-    from scripts.libs import billing_switch
+    from .. import billing_switch
 
     if not env:
         return {}
@@ -1438,10 +1183,9 @@ def binding_roles(repo_root: Path, env: str | None, fallback: dict | None = None
 
 
 def model_providers(bindings: dict) -> dict:
-    """`{model: provider 块名}`：绑定里该模型当前所在的块（与 gate 同一选择逻辑）。
+    """{model: provider 块名}：绑定里该模型当前所在的块（与 gate 同一选择逻辑）。
 
-    多块站（bytecat/mify 这类并站）靠这条投影把动作 provider_id 收窄到真实块；没有绑定
-    的模型不出现（调用方据此判 None，绝不取站的首个块充数）。
+    多块站靠它把 provider_id 收窄到真实块；没有绑定的模型不出现（绝不取首块充数）。
     """
     out: dict = {}
     for model in bindings or {}:
@@ -1463,15 +1207,11 @@ def load_binding_roles(repo_root: Path, env: str | None, fallback: dict | None =
 
 def build_targets(fallback: dict, *, policy: dict, provider_models: dict,
                   binding_roles_tbl: dict | None = None) -> dict:
-    """§4.3 换路目标注入面：薄封装 billing_autopilot.resolve_targets（解析单一真源）。
+    """换路目标注入面：薄封装 billing_autopilot.resolve_targets（解析单一真源）。
 
-    「角色 ∈ cross_model_roles + semantics=equivalent + 站已登记 + 目标模型已在回退表声明 +
-    目标站 ≠ 当前站」全由 resolve_targets 判定（与 autopilot 的计划面同一实现，杜绝两份
-    解析漂移）；runner 只补一层本机可路由性校验：目标 provider 块必须在 models.yml 存在
-    且真实提供该模型。任一关不过 → 不注入（gate 因此发 swap_unavailable，绝不自造 target）。
-    `binding_roles_tbl` 给定时按真实绑定逐模型解析（角色/绑定同源），缺省=旧路径。
+    runner 只补本机可路由性校验（provider 块存在且真实提供该模型），任一关不过不注入。
     """
-    from scripts.libs.billing_autopilot import resolve_targets
+    from ..billing_autopilot import resolve_targets
 
     resolved = resolve_targets(fallback, policy, binding_roles=binding_roles_tbl,
                                provider_models=provider_models)
@@ -1499,8 +1239,7 @@ def spend_window_usd(verdicts: dict, frame_lo: int, frame_hi: int, *,
                      station_id: str | None = None) -> float:
     """verdicts 滚动账本在 [frame_lo, frame_hi] 帧窗内的账面花费（USD）。
 
-    `station_id` 给定时只汇总该站实扣：runway 的分子是某站余额，分母必须是**同站**
-    烧速，否则别的站消费会压低该站 runway 并误触资金电路（复核 P1）。
+    station_id 给定时只汇总该站实扣：分母必须与分子同站，否则会误触资金电路。
     """
     total = 0.0
     for e in (verdicts.get("channels") or {}).values():
@@ -1522,8 +1261,7 @@ def build_context(verdicts: dict, balance_usd: float | None, anchors: dict,
                   frame_now: int, *, station_id: str | None = None) -> tuple[dict, float]:
     """gate 的慢属性注入面：runway_h（余额/24h 烧速）+ 合同锚（µUSD/1M input）。
 
-    烧速取 verdicts 账本近 24 帧实付额；余额缺失/烧速为 0 → runway_h=None
-    （缺证据≠低 runway，交 gate 不判 breaker）。
+    余额缺失/烧速为 0 → runway_h=None（缺证据≠低 runway）。
     """
     burn = spend_window_usd(verdicts, frame_now - (BURN_WINDOW_FRAMES - 1), frame_now,
                             station_id=station_id)
@@ -1560,10 +1298,9 @@ def _runway_alert(key: str, severity: str, msg: str) -> dict:
 
 
 def runway_alerts(policy: dict, context: dict) -> list[dict]:
-    """§6 runway 分级告警：每轮只出最高一级（<1h critical / <6h P0 / <24h P1）。
+    """runway 分级告警：每轮只出最高一级（<1h critical / <6h P0 / <24h P1）。
 
-    critical 与 gate 的 global breaker 并存——breaker 是执行动作，本条是外显告警。
-    不可算时只记 runway:unknown（P2），绝不把缺证据报成低 runway。
+    critical 与 gate 的 breaker 并存（它是执行动作，本条是外显）；不可算只记 unknown。
     """
     if runway_evidence_missing(context):
         return [_runway_alert(
@@ -1612,14 +1349,11 @@ def policy_revision(policy: dict | None) -> str:
 
 
 def merged_layer_policy(policy: dict | None, fallback: dict | None) -> dict:
-    """guard policy ← 回退表 policy → 执行面合成策略（单一真源 billing_autopilot.layer_policy）。
+    """guard policy ← 回退表 policy → 执行面合成策略（真源 billing_autopilot.layer_policy）。
 
-    预算/新鲜度 TTL/动作身份都必须吃这份合成值：只用 guard policy 时回退表里的
-    `ordinary_per_route_day`/`ordinary_global_day` 对执行腿不可见（预算退回模块默认）。
-    `execute_l1` 的预算契约键（per_model_per_day/global_per_day）与分层键**同值**下发，
-    同一份预算不允两套数字。非法策略由 layer_policy 抛 ValueError（调用方显式失败）。
+    execute_l1 的 per_model_per_day/global_per_day 与分层键同值下发，同一份预算不允两套数字。
     """
-    from scripts.libs.billing_autopilot import layer_policy
+    from ..billing_autopilot import layer_policy
 
     pol = resolve_policy(policy)
     merged = dict(pol)
@@ -1635,10 +1369,9 @@ def reads(local: int, remote_control: int = 0) -> dict:
 
 
 def normalize_coverage(coverage) -> dict:
-    """guard_coverage 归一（契约形状；非法输入不猜：全 0 + unguarded/disabled 空）。
+    """guard_coverage 归一（非法输入不猜：全 0 + unguarded/disabled 空）。
 
-    `disabled` 是审计面（插件条目 off:true 的站，请求根本到不了 relay）：它们既不进
-    protected 也不进 total——「已停用」不是「保护缺口」，不能把停用站点算成部署失败。
+    disabled 是审计面：既不进 protected 也不进 total（已停用 ≠ 保护缺口）。
     """
     if not isinstance(coverage, dict):
         return {"protected": 0, "total": 0, "unguarded": [], "disabled": []}
@@ -1685,7 +1418,6 @@ def packet(*, run_id: str, started_at: str, status: str, alerts: list[dict],
     return out
 
 
-# ---------------------------------------------------------------- 执行腿（切换）
 
 SWITCH_APPLIED = "apply_switch"
 # 热 overlay 与模板面**共用同一本执行账**（契约 §3.3）：冷切换写 "apply_switch"，热改
@@ -1699,11 +1431,10 @@ SWITCH_APPLIED_FALLBACK = ("apply_switch", "route_overlay_applied")
 def switch_applied_actions() -> tuple[str, ...]:
     """成功切换结果行名（冷切换 + 热 overlay）→ 读取侧统一判据。
 
-    函数内 import 与 `execute_switches` 同款（避免模块加载期循环依赖）；每次调用只
-    查 `sys.modules` 里的兄弟模块，不重复解析/不缓存——单一真源变更即刻生效。
+    函数内 import 与 execute_switches 同款（防循环依赖）；不缓存，真源变更即刻生效。
     """
     try:
-        from scripts.libs import billing_autopilot as autopilot
+        from .. import billing_autopilot as autopilot
 
         names = getattr(autopilot, "SWITCH_APPLIED_ACTIONS", None)
     except Exception:  # noqa: BLE001 — 依赖缺失只影响名字面，绝不冒泡到保护逻辑
@@ -1717,12 +1448,10 @@ def execute_switches(actions: list[dict], switch_fn, journal,
                      policy: dict | None = None) -> list[dict]:
     """L2/L3/L4 切换腿（billing_autopilot.execute_switches，函数内 import）。
 
-    模块缺失 → ImportError 冒泡给 run_cycle 转 status=error（禁止假成功）；
-    模块级薄壳同时是测试注入点。`verdicts` 传入时由腿经 billing_guard
-    record_switch_applied 单写者记执行台账（runner 不再二次记账）；`policy` 给分层
-    预算键（ordinary_per_route_day/ordinary_global_day）。
+    模块缺失 → ImportError 冒泡转 status=error（禁止假成功）；verdicts 传入时由腿经
+    billing_guard 单写者记账，runner 不二次记。
     """
-    from scripts.libs.billing_autopilot import execute_switches as _exec
+    from ..billing_autopilot import execute_switches as _exec
 
     return _exec(actions, switch_fn, journal, dry_run=dry_run, now=now,
                  verdicts=verdicts, policy=policy)
@@ -1731,10 +1460,9 @@ def execute_switches(actions: list[dict], switch_fn, journal,
 def make_switch_fn(state_dir=None):
     """生产切换执行器（billing_switch.make_switch_fn：改 repo 模板 + setup --quick）。
 
-    `state_dir` 必须与 runner 解析出的状态目录一致：否则 `--state-dir`/测试注入的
-    目录下电路会写去默认 HOME 路径，relay 读不到（计划 §5.3 单一状态面）。
+    state_dir 必须与 runner 解析的一致，否则电路写去默认 HOME 路径、relay 读不到。
     """
-    from scripts.libs import billing_switch as billing_switch
+    from .. import billing_switch as billing_switch
 
     return billing_switch.make_switch_fn(
         repo_root=REPO_ROOT, state_dir=str(state_dir) if state_dir else None)
@@ -1748,36 +1476,20 @@ POOL_L1_WRITE_HELD_ALERT = "pool_l1_write_held"
 
 
 def _existing_pins(sub: dict | None) -> list[int] | None:
-    """live subscription 的**在册成员** channel id（`removed_at` 过滤；未知 → None）。
+    """live subscription 的在册成员 channel id（removed_at 过滤；未知 → None）。
 
-    成员身份的唯一口径 = `pool_preview.manual_member_ids`：官方文档明确
-    `sub.channels[]` 会保留 `removed_at != 0` 的**已移除历史记录**，读取当前成员必须
-    过滤。旧实现把 channels 里所有 channel_id 都当「已 pin 渠道」，于是历史成员混进
-    「当前集合」——幂等判定会误判为「已在池」（真实成员缺失反而不补），计划面也会把
-    已移除渠道当成现成员；这正是计划 P0 的第二条阻塞项。
-    返回 None = 成员**身份**不可判定（channels 缺失/条目非对象/channel_id 非法或重复/
-    removed_at 不可读）→ 调用方必须按「未知」处理（`execute_l1` 跳过幂等判定、计划面
-    标 current_pins 未知），绝不猜某条历史记录算不算成员。
+    成员身份唯一口径 = pool_preview.manual_member_ids（历史记录 removed_at != 0 必须过滤）。
+    None = 身份不可判定 → 调用方按未知处理，绝不猜某条历史记录算不算成员。
     """
     return pool_preview.manual_member_ids(sub)
 
 
 def pool_l1_write_gate(subs: list[dict] | None) -> dict | None:
-    """L1 applier 的**池模式写闸**：None = 允许写；非 None = 本轮让出写面（原因外显）。
+    """L1 applier 的池模式写闸：None = 允许写；非 None = 本轮让出写面（原因外显）。
 
-    计划（A6API_MANUAL_ROUTE_PLAN）管理范围内的自管池，成员（PATCH/DELETE）与 config
-    收敛都由 `a6api_route_pin` 的成员调整逻辑**单写**；守卫 L1 再走旧的 preview/config
-    写者，就是两条腿各自 PUT/PATCH 同一订阅（互相覆盖刚读到的池，双写事故）。因此：
-      · `manual`（含极严门签名：`auto_pool_enabled=true` + `max_ratio<=0.0001` +
-        bps>=9000，见 `pool_preview.pool_mode`）→ 让出（`POOL_MODE_MANUAL_HOLD`），零写；
-      · `unknown`（字段残缺/判据异常）→ **fail-closed** 让出并外显
-        （`POOL_MODE_UNKNOWN_HOLD`）：模式不确定就去猜写面 = 双写事故；
-      · `auto`（迁移期遗留、尚未纳入计划）→ 允许既有「与 CLI 同源」的 config 收敛路径
-        继续：该路径的成员面已由 `reconcile_plan` 的缺省 target=current 保证不删成员，
-        config 写带 `expected_config_version`，与迁移写冲突时 409 → held。
-    多订阅时按 `reconcile_plan` 的同一 canonical 选择（min(id)）判模式。
-    **硬失败/资金隔离不走这条闸**：L4 breaker 电路（本地 circuits.json）与
-    `disable_channel`（只产待人工行、从不调 applier）都不经过这里。
+    自管池成员与 config 由 a6api_route_pin 单写，守卫再写 = 双写事故。manual（含极严门
+    签名）→ 让出零写；unknown → fail-closed 让出并外显；auto（迁移遗留）→ 走既有 CLI
+    同源收敛（缺省 target=current 不删成员）。breaker 与 disable_channel 不走这条闸。
     """
     sub = pool_preview.canonical_subscription(subs)
     if sub is None:
@@ -1799,10 +1511,7 @@ def pool_l1_write_gate(subs: list[dict] | None) -> dict | None:
 def pool_hold_alerts(events) -> list[dict]:
     """L1 模式闸的让出事件 → 告警行。
 
-    · `manual`（计划期望的稳态）→ 一条**非 finding** 汇总行（`pool_l1_write_held`，进了
-      `NON_FINDING_ALERT_KEYS`）：让出事实必须外显，但每轮报 P1 只会把真告警淹掉。
-    · `unknown`（池模式不可判定）→ 每个模型一条 P1 finding：守卫因此 fail-closed 零写，
-      这不是稳态而是「保护面失明」——不报就等于静默退化成 dry_run（计划验收要求可观察）。
+    manual（稳态）→ 非 finding 汇总行；unknown → 每模型一条 P1 finding（保护面失明）。
     """
     out: list[dict] = []
     manual_models: list[str] = []
@@ -1835,112 +1544,6 @@ def pool_hold_alerts(events) -> list[dict]:
     return out
 
 
-def _candidate_ids(channel_ids) -> list[int]:
-    """候选渠道 → 正整数渠道 id（坏项丢弃：布尔/非整数/≤0 不可能是渠道，去重保序）。"""
-    out: list[int] = []
-    for raw in channel_ids or ():
-        if isinstance(raw, bool):
-            continue
-        cid: int | None = None
-        if isinstance(raw, int):
-            cid = raw
-        elif isinstance(raw, str):
-            try:
-                cid = int(raw.strip())
-            except ValueError:
-                cid = None
-        if cid is not None and cid > 0 and cid not in out:
-            out.append(cid)
-    return out
-
-def ratio_evidence(rows: list[dict], model: str, channel_ids) -> tuple[list[dict], list]:
-    """本轮已消费的 market 行 → 候选渠道的倍率证据（`route_pin.ratio_evidence` 同口径）。
-
-    这是 L1 applier 派生订阅 `max_ratio` 的**唯一**证据面：与 `plan_layers` 吃的是同一份
-    市场行（runner 注入 `context["market"]`），因此不二次读盘、不二次联网。max_ratio 是
-    **池级价格收带**（与固定哪个渠道无关，2026-11-18 已取消渠道固定），所以候选面 = 本轮
-    参与判读的渠道集（plan/L1 提案集）：硬编码 canonical 0.1 会让它们中的高倍率成员在
-    平台上不可达。market 行的键是 `model`/`channel`，route_pin 的倍率证据函数吃快照形态
-    （`model_name`/`channel_id`）：这里**只做键适配**，倍率归一（`ratio` 优先 →
-    `realtime_ratio_usd`；`realtime_ratio_unavailable` 非空 = 平台明确无倍率）仍由
-    route_pin 的同一函数实现，绝不另写一套口径。
-    返回 (evidence, missing)：missing = 缺可用倍率证据的候选 id（调用方必须拒绝自动写，
-    不得退回 canonical 兜底冒充「可达」）。
-    """
-    from scripts import a6api_route_pin as route_pin
-
-    snapshot: list[dict] = []
-    for row in rows or ():
-        if not isinstance(row, dict) or str(row.get("model") or "") != str(model):
-            continue
-        channel = row.get("channel", row.get("channel_id"))
-        if not isinstance(channel, int) or isinstance(channel, bool):
-            continue
-        entry = {"model_name": str(model), "channel_id": channel}
-        for field in RATIO_EVIDENCE_FIELDS:
-            if row.get(field) is not None:
-                entry[field] = row[field]
-        snapshot.append(entry)
-    return route_pin.ratio_evidence(snapshot, str(model), channel_ids)
-
-def max_ratio_plan(model: str, channel_ids, rows: list[dict]) -> dict:
-    """L1 写前判定：订阅 `max_ratio` 能否由**候选倍率证据**派生并可自动写（纯函数，零网络）。
-
-    计划 §2.3：max_ratio 必须由候选有效成本集派生、受显式政策上限约束，写后 GET 读回；
-    硬编码 canonical `0.1` 不得让参与判读的渠道在平台上不可达。因此：
-      · `MODEL_CONFIG_OVERRIDES` 显式声明 max_ratio → 人工声明胜出，派生面不适用（放行）；
-      · 候选渠道缺倍率证据（本轮 market 无 ratio/realtime_ratio_usd）→ **拒绝自动写**
-        （canonical 兜底不证明它们可达；写下去只会制造「配置说便宜、平台路由不到」）；
-      · 候选倍率越过 `MAX_RATIO_CEILING` → 拒绝（派生值会被静默夹到上限 = 该渠道不可达，
-        放宽价格收带属人工复核面）；
-      · 派生值必须覆盖全部候选（构造性不变量；政策边界被改坏时响亮失败）。
-    返回 `{"candidates", "derived", "refusal", "detail"}`：`refusal` 非 None = 调用方必须
-    放弃本次写（`ok=False` 外显原因），绝不退化成「写 canonical」。
-    """
-    from scripts import a6api_route_pin as route_pin
-
-    ids = _candidate_ids(channel_ids)
-    if not ids:
-        return {"candidates": [], "derived": None,
-                "refusal": "NO_CANDIDATE：空候选集，max_ratio 无证据面（拒绝自动写）",
-                "detail": "channels=[]"}
-    if "max_ratio" in route_pin.model_overrides(model):
-        return {"candidates": [], "derived": None, "refusal": None,
-                "detail": "max_ratio 由 MODEL_CONFIG_OVERRIDES 显式声明（人工声明胜出）"}
-    candidates, missing = ratio_evidence(rows, model, ids)
-    if missing:
-        return {"candidates": [], "derived": None, "refusal": (
-            f"max_ratio 无法派生：候选渠道 {missing} 在本轮 market 无倍率证据"
-            "（ratio/realtime_ratio_usd）——canonical 兜底不证明它们可达（计划 §2.3），"
-            "拒绝自动写；刷新渠道快照或显式声明 max_ratio 后再放行"),
-            "detail": f"candidates={len(ids)} missing={len(missing)}"}
-    if not candidates:
-        return {"candidates": [], "derived": None, "refusal": (
-            f"max_ratio 无法派生：候选集 {ids} 在本轮 market 无任何倍率证据（拒绝自动写）"),
-            "detail": f"candidates={len(ids)}"}
-    overflow = route_pin.ratio_ceiling_overflow(candidates)
-    if overflow is not None:
-        return {"candidates": candidates, "derived": None, "refusal": (
-            f"max_ratio 派生越过政策上限：渠道 {overflow['channel_id']} 倍率 "
-            f"{overflow['ratio']:g} > ceiling {route_pin.MAX_RATIO_CEILING:g}——"
-            "放宽价格收带属人工复核面，自动腿不得写（夹取会让该渠道不可达）"),
-            "detail": f"candidates={len(candidates)}"}
-    try:
-        derived = route_pin.derive_max_ratio(candidates)
-    except LookupError as exc:
-        return {"candidates": candidates, "derived": None,
-                "refusal": f"max_ratio 无法派生：{exc}",
-                "detail": f"candidates={len(candidates)}"}
-    worst = max(float(c["ratio"]) for c in candidates)
-    if float(derived) + 1e-12 < worst:
-        return {"candidates": candidates, "derived": derived, "refusal": (
-            f"max_ratio 派生不覆盖候选集：derived {derived} < 最高候选倍率 {worst:g}"
-            "（政策边界配置错误）——拒绝自动写"),
-            "detail": f"candidates={len(candidates)}"}
-    return {"candidates": candidates, "derived": derived, "refusal": None,
-            "detail": f"max_ratio={derived}（候选渠道 {len(candidates)} 个，"
-                      f"最高倍率 {worst:g}）"}
-
 def _route_pin_auth_context(route_pin, sess: str, uid: str, token: str,
                             console_token: str = "", model_token: str = ""):
     if not console_token and not model_token:
@@ -1969,24 +1572,12 @@ def make_applier(base: str, sess: str, uid: str, *, token_name: str | None = Non
                  pool_hold_events: list | None = None,
                  console_token: str = "",
                  model_token: str = ""):
-    """L1 生产 applier：fn(model, channels, prune) → {ok, steps, error}（route_pin plan→apply→读回）。
+    """L1 生产 applier：fn(model, channels, prune) → {ok, steps, error}。
 
-    **写面归属（计划 §P0 单写者）**：动手之前先按 `pool_l1_write_gate` 判池模式——
-      · `manual`（计划管理的自管池，含极严门签名）→ **让出零写**：成员与 config 都由
-        `a6api_route_pin` 的 add/remove 成员调整逻辑单写，守卫再写一次就是双写（两条腿
-        互相覆盖刚读到的池）。返回 `ok=True / writes=0`（execute_l1 的 converged_noop：
-        结算 l1_attempt、零写、不占预算），`pool_mode`/`pool_hold`/`note` 带原因；
-      · `unknown` → fail-closed 零写，并把让出事件写进 `pool_hold_events`（调用方转
-        `pool_hold_alerts` 外显为 P1 finding，绝不静默退化成 dry_run）；
-      · `auto`（迁移期遗留）→ 沿用既有与 CLI 同源的收敛：平台 `auto_pool_preview` →
-        `_preview_gate_plan` 的确定性 TOP 3–5 → reconcile → apply_model。该路径不传
-        targets，`reconcile_plan` 的缺省 target=current 保证**不删成员**；config 写带
-        `expected_config_version`（与迁移写冲突 → 409 held）。
-    **硬失败/资金隔离不受这道闸影响**：L4 breaker（本地 circuits.json）与
-    `disable_channel`（只产待人工行、不调 applier）走别的腿。
-    `channels`（pins）与 `market_evidence` 只做只读判读/拒绝闸。
-    token_id 只在首次调用时解析（dry_run 路径永不触网）；不新增任何网络调用：控制面
-    只走既有的 token/订阅 GET + 写后 GET 读回。
+    动手前按 pool_l1_write_gate 判池模式：manual → 让出零写（ok=True/writes=0，结算
+    l1_attempt 不占预算）；unknown → fail-closed 零写并写 pool_hold_events（P1 外显）；
+    auto（迁移遗留）→ CLI 同源收敛，缺省 target=current 不删成员、config 带版本号。
+    channels/market_evidence 只做只读判读；token_id 首用才解析（dry_run 永不触网）。
     """
     token = token_name or route_pin.DEFAULT_TOKEN_NAME
     cache: dict = {}
@@ -2067,9 +1658,42 @@ def make_applier(base: str, sess: str, uid: str, *, token_name: str | None = Non
             k: v for k, v in overrides.items()
             if k in billing_adapter.POOL_SWITCH_FIELDS and live_sub.get(k) != v
         }
-        if not preview_actionable and not override_drift:
+        target_pins = {
+            int(c) for c in (pins or ())
+            if isinstance(c, int) and not isinstance(c, bool) and c > 0
+        }
+        live_cids = _existing_pins(live_sub)
+        # 仅当目标 pin 集非空、存在被剔除的现网成员、且剔除后仍保留 ≥1 条在册成员时执行真删，
+        # 避免 write_config 原样回传旧成员导致 cache_collapse 坏渠道永不出池。
+        to_remove = (
+            [cid for cid in live_cids if cid not in target_pins]
+            if (prune and target_pins and len(live_cids) > 1)
+            else []
+        )
+        if len(live_cids) - len(to_remove) < 1:
+            to_remove = []
+        if not preview_actionable and not override_drift and not to_remove:
             return {"ok": True, "writes": 0, "steps": [], "error": None,
                     "note": f"auto_noop:{decision or 'no_preview'}"}
+        writer_kwargs: dict = {"base": base, "sess": sess, "uid": uid}
+        if console_token:
+            writer_kwargs["console_token"] = console_token
+        if model_token:
+            writer_kwargs["model_token"] = model_token
+        writer = billing_adapter.ManualPoolWriter(**writer_kwargs)
+        all_steps: list[str] = []
+        total_writes = 0
+        if to_remove:
+            for cid in to_remove:
+                rm_rb = writer.remove_member(model, cid)
+                all_steps.extend(rm_rb.steps)
+                if not rm_rb.ok:
+                    return {"ok": False, "writes": total_writes, "steps": all_steps,
+                            "error": rm_rb.error}
+                total_writes += 1
+        if not preview_actionable and not override_drift:
+            return {"ok": True, "writes": total_writes, "steps": all_steps,
+                    "readback_ok": True, "error": None}
         desired_switches: dict = {}
         for key in billing_adapter.POOL_SWITCH_FIELDS:
             if key in live_sub:
@@ -2081,43 +1705,44 @@ def make_applier(base: str, sess: str, uid: str, *, token_name: str | None = Non
         for key, val in overrides.items():
             if key in billing_adapter.POOL_SWITCH_FIELDS:
                 desired_switches[key] = val
-        writer_kwargs: dict = {"base": base, "sess": sess, "uid": uid}
-        if console_token:
-            writer_kwargs["console_token"] = console_token
-        if model_token:
-            writer_kwargs["model_token"] = model_token
-        writer = billing_adapter.ManualPoolWriter(**writer_kwargs)
         try:
             pool = writer.read_pool(model)
         except (billing_adapter.ManualPoolApiError, billing_adapter.ReadbackError,
                 route_pin.ApiError, OSError, ValueError) as exc:
-            return {"ok": True, "held": True, "writes": 0, "steps": [],
+            if total_writes > 0:
+                return {"ok": False, "writes": total_writes, "steps": all_steps,
+                        "error": f"read_failed:{type(exc).__name__}"}
+            return {"ok": True, "held": True, "writes": 0, "steps": all_steps,
                     "error": None, "note": f"read_failed:{type(exc).__name__}"}
         try:
             rb = writer.write_config(
                 model, switches=desired_switches,
                 expected_config_version=pool.get("config_version"))
         except billing_adapter.ConfigVersionConflict as exc:
-            return {"ok": True, "held": True, "writes": 0, "steps": [],
+            if total_writes > 0:
+                return {"ok": True, "writes": total_writes, "steps": all_steps,
+                        "readback_ok": True, "error": None,
+                        "note": "members_pruned_config_version_conflict"}
+            return {"ok": True, "held": True, "writes": 0, "steps": all_steps,
                     "error": None, "note": "config_version_conflict"}
+        all_steps.extend(rb.steps)
         if not rb.ok:
-            return {"ok": False, "writes": 0, "steps": list(rb.steps),
+            return {"ok": False, "writes": total_writes, "steps": all_steps,
                     "error": rb.error}
-        return {"ok": True, "writes": 1, "steps": list(rb.steps), "error": None}
+        return {"ok": True, "writes": total_writes + 1, "steps": all_steps,
+                "readback_ok": True, "error": None}
 
     return applier
 
 
 def make_current_pins(base: str, sess: str, uid: str, *, token_name: str | None = None,
                       console_token: str = "", model_token: str = ""):
-    """L1 幂等判定的当前**在册成员**读取器：fn(model) -> list[int] | None。
+    """L1 幂等判定的当前在册成员读取器：fn(model) -> list[int] | None。
 
-    单轮只建一次凭据/订阅视图（token_id 首用解析、订阅表一次拉取），逐模型复用；
-    成员身份走 `_existing_pins`（`removed_at` 过滤，历史记录不算成员）；读取失败/
-    身份不可判定 → None（未知：execute_l1 跳过幂等判定，不阻断）。这是执行控制读
-    （与 applier 同一授权面），不是检测探针；dry_run 路径永不调用它。
+    单轮只建一次凭据/订阅视图，逐模型复用；身份走 _existing_pins（removed_at 过滤）。
+    读取失败/身份不可判定 → None（execute_l1 跳过幂等判定）；dry_run 永不调用。
     """
-    from scripts import a6api_route_pin as route_pin
+    from . import a6api_route_pin as route_pin
 
     token = token_name or route_pin.DEFAULT_TOKEN_NAME
     cache: dict = {}
@@ -2139,14 +1764,12 @@ def make_current_pins(base: str, sess: str, uid: str, *, token_name: str | None 
 
 def make_pins_snapshot(base: str, sess: str, uid: str, *, token_name: str | None = None,
                        console_token: str = "", model_token: str = ""):
-    """计划面的当前**在册成员**快照：fn() -> {model: [channel_id] | None}（单轮一次订阅拉取）。
+    """计划面的当前在册成员快照：fn() -> {model: [channel_id] | None}（单轮一次拉取）。
 
-    与 `make_current_pins` 同一控制面授权（不是检测探针）。计划面必须看到真实成员集，
-    否则 L1 永远提案 rebuild_pool、执行腿 skip 后不会再规划 L2/L3（复核 P1：升级不可达）。
-    成员身份 = `pool_preview.manual_member_ids`（`removed_at != 0` 历史记录不算成员）；
-    `None` = 该模型成员身份不可判定，`billing_autopilot` 按 current_pins 未知处理。
+    与 make_current_pins 同一控制面授权。计划面必须看到真实成员集，否则 L1 永远提案、
+    升级不可达。身份 = manual_member_ids（removed_at 过滤）；None = 不可判定。
     """
-    from scripts import a6api_route_pin as route_pin
+    from . import a6api_route_pin as route_pin
 
     token = token_name or route_pin.DEFAULT_TOKEN_NAME
     cache: dict = {}
@@ -2168,11 +1791,9 @@ def make_pins_snapshot(base: str, sess: str, uid: str, *, token_name: str | None
 
 def executors_gate(enable_executors: bool, on_path: Path, *,
                    offline: bool = False, replay: bool = False) -> tuple[bool, str]:
-    """远端控制面执行三重门（缺一 → 强制 dry_run）：①--apply ②--enable-executors ③executors-on。
+    """远端控制面执行三重门（缺一 → 强制 dry_run）：--apply / --enable-executors / executors-on。
 
-    `--offline`（remote_control 锁 0、禁 setup 联网）与 `--replay`（只走注入依赖）额外关门，
-    且理由字符串逐条可追溯（完成包 executor_gate 原样外显）。本地电路发布见
-    `local_executors_gate`（offline 不关它：离线不等于放弃止付）。
+    --offline 与 --replay 额外关门，理由逐条可追溯；本地电路见 local_executors_gate。
     """
     if replay:
         return False, "gate: --replay 只走注入依赖（禁生产 applier/setup/切换）"
@@ -2187,11 +1808,9 @@ def executors_gate(enable_executors: bool, on_path: Path, *,
 
 def local_executors_gate(apply_changes: bool, enable_executors: bool, on_path: Path, *,
                          replay: bool = False) -> tuple[bool, str]:
-    """本地写面闸（只覆盖 `breaker` 的 circuits.json 发布，§4.5/§7.6）。
+    """本地写面闸（只覆盖 breaker 的 circuits.json 发布）。
 
-    计划把两件事分开：**远端控制**（setup 联网、pin 事务、模板写）在 `--offline` 一律
-    关死；**本地精确电路**只是原子写本机 circuits.json，offline 下仍须能发布——否则
-    「严格离线」等于把 429 止付能力也一起关掉。`--replay` 是零写面（连本地电路都不发）。
+    offline 只锁远端控制，本地原子写仍须放行（否则等于关掉 429 止付）；--replay 零写面。
     """
     if replay:
         return False, "local: --replay 零写面（本地电路也不发布）"
@@ -2204,16 +1823,14 @@ def local_executors_gate(apply_changes: bool, enable_executors: bool, on_path: P
     return True, "local: all gates open"
 
 
-# ---------------------------------------------------------------- 决策面接线（兄弟模块壳）
 
 def apply_events(verdicts: dict, events: list[dict], frame: int = 0, *,
                  quotes: dict | None = None, contract: dict | None = None,
                  aliases: dict | None = None) -> dict:
-    """billing_guard.apply_events 接线壳（事件 → 账本证据；缺失=依赖未就绪 → 显式失败）。
+    """billing_guard.apply_events 接线壳（事件 → 账本证据；依赖未就绪 → 显式失败）。
 
-    quotes（渠道报价快照）与 contract（models.yml 锚价）是事件侧价格可比证据的唯一来源；
-    缺失即 None，由决策面按 unknown 处理，绝不补 0。aliases 是已登记 wire 别名
-    （§2.6 被动身份证据：只认大小写与已登记别名，未登记前缀/日期不盲剥）。
+    quotes/contract 是价格可比证据的唯一来源，缺失即 None（绝不补 0）；aliases 只认
+    已登记别名与大小写，未登记前缀/日期不盲剥。
     """
     fn = getattr(bg, "apply_events", None)
     if fn is None:
@@ -2223,12 +1840,9 @@ def apply_events(verdicts: dict, events: list[dict], frame: int = 0, *,
 
 
 def load_aliases(fallback: dict) -> dict:
-    """回退表 → **按站作用域**的已登记 wire 别名（`{station_id: {model: set(wire)}}`）。
+    """回退表 → 按站作用域的已登记 wire 别名（{station_id: {model: set(wire)}}）。
 
-    身份判据的作用域是 (station, model)：A 站登记的 wire 不能拿去证伪 B 站的 served
-    （订阅站/未登记站根本没有表 → 该站 served 无法证伪，只 finding 不累计）。
-    优先用 `billing_guard.station_aliases`；不支持时退回单站表拼接（语义一致）。
-    缺失/异常 → {}（等价判据退化为「只认大小写」，绝不猜别名）。
+    作用域是 (station, model)：A 站别名不能证伪 B 站 served。缺失/异常 → {}（只认大小写）。
     """
     fn = getattr(bg, "station_aliases", None)
     try:
@@ -2260,8 +1874,7 @@ def replay_identity_evidence(verdicts: dict, aliases: dict, *,
                              clean_frames: int = 2, now: int | None = None) -> dict | None:
     """billing_guard.replay_identity_evidence 接线壳（别名迁移回放；缺失 → None=不迁移）。
 
-    每 tick 一次：某个 wire 名补登记进回退表后，旧累计 mismatch / 旧身份隔离必须能改判
-    （账本不会自己回滚）。缺失该依赖时返回 None，调用方按「未迁移」外显，绝不自己重算。
+    只转交：缺失依赖时按「未迁移」外显，绝不自己重算。
     """
     fn = getattr(bg, "replay_identity_evidence", None)
     if fn is None:
@@ -2271,27 +1884,14 @@ def replay_identity_evidence(verdicts: dict, aliases: dict, *,
 
 def identity_admission_report(verdicts: dict, events: list[dict], aliases: dict, *,
                               limit: int = 8) -> dict:
-    """身份隔离的**证据充分性**外显（§4.1「两帧清洁证据」；只读，不改任何状态）。
+    """身份隔离的证据充分性外显（只读，不改任何状态）。
 
-    为什么要这一层：`replay_identity_evidence` 是解除身份隔离的唯一实现（裁决态 + 写回），
-    但它只回答「按当前别名表重算后解没解」。当证据已经够格、隔离却还挂着时，从外面看
-    只有一个 `still_mismatch` 计数，无法区分「证据不够」与「解除路径没走到」。
-
-    本函数只做一件事：把**已登记别名 + 真实 route_event** 按 60min 帧重算一遍，用
-    `billing_events.alias_admission` 给出 eligible/reasons，作用域限定在**当前仍被身份
-    阻断**的 (station, model)。它绝不写 verdicts、绝不改 state、绝不发请求；解除动作仍只
-    由 `replay_identity_evidence` 做（本报告只是外显，不是第二条解除路径）。
-
-    - 判据复用：帧重算走 `billing_events.identity_evidence_frames`（其内部调
-      `billing_guard.passive_identity`），准入门走 `billing_events.alias_admission`
-      ——两者都是既有单写者的实现，这里不复制任何别名/清洁帧判据。
-    - 只认**显式** `state_reason` 以 `identity` 开头的阻断条目：旧档没有 `state_reason`
-      时身份归属只能由 `billing_guard` 回推（那是它的权限），本报告不猜、不列。
-    - 返回 `{blocked, eligible, insufficient, routes:[{station_id, model, reason,
-      eligible, reasons, clean_frame_count, required_clean_frames, served_mismatch,
-      unregistered_wires, evidence_ref}]}`；`routes` 有界（`limit`），计数不受影响。
+    把已登记别名 + 真实 route_event 按 60min 帧重算（billing_events.identity_evidence_frames
+    + alias_admission），作用域限定在当前仍被身份阻断的 (station, model)。不写 verdicts、
+    不改 state、不发请求；解除仍只由 replay_identity_evidence 做。只认显式 state_reason
+    以 identity 开头的条目；返回 {blocked, eligible, insufficient, routes}（routes 有界）。
     """
-    from scripts.libs import billing_events as billing_events
+    from .. import billing_events as billing_events
 
     out: dict = {"blocked": 0, "eligible": 0, "insufficient": 0, "routes": []}
     if not isinstance(verdicts, dict):
@@ -2358,8 +1958,7 @@ def record_switch_applied(verdicts: dict, action: dict, *, applied_at: str,
                           evidence_cursor: str) -> dict | None:
     """billing_guard.record_switch_applied 接线壳（只收真实 apply+读回通过；缺失 → None）。
 
-    生产路径由 execute_switches 经 autopilot 直接调 billing_guard（单写者，runner 不再
-    二次记账）；本壳保留给直接调用方与测试（同一契约，不复制台账逻辑）。
+    生产路径由 autopilot 直调 billing_guard；本壳给直接调用方与测试（不复制台账逻辑）。
     """
     fn = getattr(bg, "record_switch_applied", None)
     if fn is None:
@@ -2370,21 +1969,18 @@ def record_switch_applied(verdicts: dict, action: dict, *, applied_at: str,
 def make_ledger(root: Path, routing_dir: Path | None, *, charge_snapshot: Path,
                 balance_snapshot: Path):
     """事件账本工厂（billing_events.EventLedger；缺失 → RuntimeError=监控故障）。"""
-    from scripts.libs.billing_events import EventLedger
+    from ..billing_events import EventLedger
 
     return EventLedger(root, routing_dir=routing_dir, charge_snapshot=charge_snapshot,
                        balance_snapshot=balance_snapshot)
 
 
-# ---------------------------------------------------------------- 计划面（plan_layers context）
 
 def denylist_context(fallback: dict) -> dict:
-    """plan_layers 的 denylist 面：**只认策略排除**，绝不搬观测态。
+    """plan_layers 的 denylist 面：只认策略排除，绝不搬观测态。
 
-    verdicts 的 blacklist/hold/quarantine 是观测态：由 layer1_pool 按出池规则消费，白名单
-    免疫也在那里生效。把它们塞进 denylist 会绕掉白名单免疫并二次判罚（同一份证据两处
-    定罪），所以这里只取回退表显式声明的策略面（stations/channels/suppliers 三个列表）；
-    缺声明 = 空集（无排除），绝不按「最近失败过」猜排除。
+    观测态（blacklist/hold/quarantine）由 layer1_pool 消费，塞进 denylist 会绕掉白名单
+    免疫并二次判罚。只取回退表显式声明；缺声明 = 空集，绝不按「最近失败过」猜。
     """
     raw = (fallback or {}).get("denylist")
     if not isinstance(raw, dict):
@@ -2402,15 +1998,8 @@ def plan_usage_rows(events: list[dict], *, now: float,
                     window_s: float = PLAN_USAGE_WINDOW_S) -> list[dict]:
     """近 2h route_event → plan_layers 的 usage 面（真实负载/命中/成功率画像输入）。
 
-    只取 route_event：账单行是实付视图，不是路由请求视图（二者绝不相加）；站归属用
-    event_station_id（route 视图没有 station_id → carrier uid，与卡片同一口径）。缺时间/
-    缺模型的行剔除——画像宁可 unknown，也不拿猜出来的身份算同一负载。
-
-    **分区语义必须随行透传**：决策面 `_event_total_input` 按
-    `evidence_ref.usage_protocol` 区分 anthropic（`in` 不含 cache，需合并分区）与
-    openai/gemini（总输入已含 cache，需减分区）。丢了协议就只能按 openai 猜——
-    in=1000/cache_read=9000 会被算成 100% 命中而不是 90%，负载与同负载成本一起失真，
-    直接影响 L1/L2/L3 排序与 1.30 成本护栏。缺失保持 None（不猜）。
+    只取 route_event（账单行是实付视图，绝不相加）；站归属用 event_station_id。
+    分区语义必须随行透传 usage_protocol（anthropic 的 in 不含 cache），缺失保持 None。
     """
     floor = float(now) - float(window_s)
     out: list[dict] = []
@@ -2455,9 +2044,8 @@ def plan_usage_rows(events: list[dict], *, now: float,
 def switch_target_identity(row: dict, fallback: dict | None = None) -> dict:
     """switch 行/台账项 → 目标身份 {stations, providers, model}（只认已声明值）。
 
-    `station_id`/`provider_id` 在动作里是**源**身份，观察面只认 `target`（目的地）：
-    拿源站身份去数事件会把「旧站还在失败」误读成「新目标仍命中谓词」。
-    provider 块名 → 站 uid 的映射取回退表 stations.<sid>.provider_ids（唯一真源）。
+    station_id/provider_id 在动作里是源身份，观察面只认 target（目的地），否则会把「旧站
+    还在失败」误读成「新目标仍命中」。provider→站取 provider_ids。
     """
     target = row.get("target") if isinstance(row.get("target"), dict) else {}
     model = target.get("model") or row.get("model")
@@ -2477,11 +2065,10 @@ def switch_target_identity(row: dict, fallback: dict | None = None) -> dict:
 
 
 def _switch_applied_row(row: dict) -> bool:
-    """journal 行是否证明「真的执行了」：冷切换/热 overlay 结果行 ∧ (applied ∨ ok 且读回未失败)。
+    """journal 行是否证明「真的执行了」：结果行 ∧ (applied ∨ ok 且读回未失败)。
 
-    动作名必须同时认 `apply_switch` 与 `route_overlay_applied`（单一真源
-    `switch_applied_actions()`）：热 overlay 是本地写面，但它是**同一本执行账**里的
-    真实切换，漏认会让 post_switch/冷却/升级判据对 overlay 全部失明。
+    动作名同时认 apply_switch 与 route_overlay_applied（真源 switch_applied_actions），
+    漏认会让 post_switch/冷却/升级对 overlay 失明。
     """
     if str(row.get("action") or "") not in switch_applied_actions():
         return False
@@ -2491,10 +2078,9 @@ def _switch_applied_row(row: dict) -> bool:
 
 
 def _l1_applied_row(row: dict) -> bool:
-    """L1 行是否证明「真的执行了」：`action=="apply"` ∧ (applied ∨ ok 且读回未失败)。
+    """L1 行是否证明「真的执行了」：action=="apply" ∧ (applied ∨ ok 且读回未失败)。
 
-    L1（rebuild_pool）不产 apply_switch 行——它改的是同一路由的 pin 池，执行证据就是
-    这条 apply 行本身；不认它，观察面就给该路由永远停在 awaiting_evidence。
+    L1 不产 apply_switch 行；不认它观察面会永远停在 awaiting_evidence。
     """
     if str(row.get("action") or "") != "apply":
         return False
@@ -2504,12 +2090,9 @@ def _l1_applied_row(row: dict) -> bool:
 
 
 def _l1_identity(row: dict, fallback: dict | None = None) -> dict:
-    """L1 成功动作的**观察身份 = 源路由本身**（pin 池重建不换站、不换模型）。
+    """L1 成功动作的观察身份 = 源路由本身（pin 池重建不换站、不换模型）。
 
-    与 switch 相反：switch 的观察面只认 target（目的地），拿源站身份数事件会把「旧站
-    还在失败」误读成「新目标仍命中谓词」；而 L1 的目的地就是源路由，所以
-    station_id/provider_id/model 都是观察对象。provider 块名 → 站 uid 的映射同
-    switch_target_identity（回退表 stations.<sid>.provider_ids 唯一真源）。
+    L1 的目的地就是源路由，故 station_id/provider_id/model 都是观察对象。
     """
     model = row.get("model")
     providers = set()
@@ -2534,12 +2117,8 @@ def route_key_of(station_id, provider_id, model) -> str:
 def build_applied_switches(verdicts: dict, journal_rows: list[dict]) -> list[dict]:
     """verdicts["switches"]（真实 apply 台账）→ plan_layers 的 applied_switches 面。
 
-    route_key 由**同 action_id 的 journal 执行行**补全（源站/块名/模型）：switch 认
-    apply_switch 行，L1（rebuild_pool）认 apply 行（该行本身带 station_id/provider_id/
-    model）；补不出源身份就不带 route_key——观察面只认能证明执行身份的记录，绝不按
-    模型近邻猜。
-    `key` 保留 verdicts 台账键（model:…/station:…）供审计；`predicate` 不下发（理由文本
-    不可跨证据期比较，predicate 未知时以「新目标失败证据 + 双桶」判升级）。
+    route_key 由同 action_id 的 journal 行补全（switch 认 apply_switch，L1 认 apply）；
+    补不出源身份就不带 route_key。key 保留台账键供审计；predicate 不下发。
     """
     switches = (verdicts or {}).get("switches")
     if not isinstance(switches, dict) or not switches:
@@ -2575,25 +2154,21 @@ def build_applied_switches(verdicts: dict, journal_rows: list[dict]) -> list[dic
 
 
 def _price_reason_hints() -> tuple[str, ...]:
-    """价格族理由线索词（单一真源 billing_autopilot.PRICE_REASON_HINTS）。
-
-    模块缺失 → 返回空元组（价格族判不出来就退化为故障族：观察面只多不少地保守）。
-    """
+    """价格族理由线索词（真源 billing_autopilot.PRICE_REASON_HINTS）；缺失 → 空元组。"""
     try:
-        from scripts.libs.billing_autopilot import PRICE_REASON_HINTS
+        from ..billing_autopilot import PRICE_REASON_HINTS
     except Exception:  # noqa: BLE001 — 依赖缺失不得让观察面崩
         return ()
     return tuple(str(hint) for hint in PRICE_REASON_HINTS or ())
 
 
 def _failed_event(event: dict) -> bool:
-    """该路由事件是否真实失败（§2.7 失败闭集：client/429/auth/未知都不算站点失败）。
+    """该路由事件是否真实失败（失败闭集：client/429/auth/未知都不算站点失败）。
 
-    判据单一真源=billing_autopilot._event_outcome（观察面与计划面同一套闭集，杜绝两份
-    失败定义漂移）；依赖缺失/异常 → False（宁可不升级，也不凭未知状态开电路）。
+    真源 billing_autopilot._event_outcome；依赖缺失/异常 → False（宁可不升级）。
     """
     try:
-        from scripts.libs.billing_autopilot import _event_outcome
+        from ..billing_autopilot import _event_outcome
     except Exception:  # noqa: BLE001
         return False
     try:
@@ -2606,15 +2181,8 @@ def derive_post_switch(journal_rows: list[dict], events: list[dict], *,
                        fallback: dict | None = None, now: float) -> dict:
     """journal 执行行 + 动作后事件 → {action_id|route_key: {buckets, still_matching}}。
 
-    §3.5 切换后观察：只看**新目标自己**在动作之后产生的真实流量，按 60min 归桶；升级
-    判定（≥2 个不同桶仍命中同一谓词）由 plan_layers/gate 做，本函数只给证据。
-    - 只认真实执行行（switch 的 apply_switch ∧ 已执行、L1 的 apply ∧ ok）；提案/dry_run/
-      失败不是观察对象。L1 的目的地就是源路由，身份取 `_l1_identity`（level=rebuild_pool），
-      否则该路由会永远停在 awaiting_evidence。
-    - 桶里只数目标身份的事件（同 model ∧ 站/provider 命中 target）；没流量 → 不产桶
-      （上游因此是 awaiting_evidence，绝不凭空升级，也不定时造恢复探针）。
-    - `still_matching` 只对**故障族**成立（桶内真实失败请求）；价格族要独立账单证据、
-      缓存族由 v5 实时闸单写，慢层观察面无权把单次读数当「同一谓词」→ 恒 False（不升级）。
+    只看新目标自己在动作之后的真实流量（60min 归桶）；升级判定由 plan_layers/gate 做。
+    只认真实执行行，没流量不产桶（绝不凭空升级）；still_matching 只对故障族成立。
     """
     price_hints = _price_reason_hints()
     out: dict = {}
@@ -2717,14 +2285,10 @@ def _overlay_target_route(row: dict) -> dict | None:
 
 
 def _overlay_publication_verdict(row: dict) -> str | None:
-    """`route_overlay_applied` 完成行 → `"failed"` / `"resolved"` / None（不可证=跳过）。
+    """route_overlay_applied 完成行 → "failed" / "resolved" / None（不可证=跳过）。
 
-    只认执行器写下的**完成结果真值**（`ok`/`applied`/`readback_ok`/`changed`），绝不看
-    attempt 行、告警文案或理由措辞：
-      - resolved：发布且读回通过（`ok ∧ applied ∧ readback_ok`），或 no_change
-        （`ok ∧ changed=false`：目标态已在、零写入且无失败）——两者都解除发布失败态；
-      - failed：`ok=false`，或成功标记缺失/读回未通过（`applied=false`/`readback_ok=false`）；
-      - None：`ok` 不是布尔（旧格式/坏行）→ 既不立失败也不清除（不凭不可证行保护路由）。
+    只认完成结果真值：resolved = 发布且读回通过，或 no_change；failed = ok=false 或成功
+    标记缺失/读回未过；None = ok 非布尔（既不立失败也不清除）。
     """
     ok = row.get("ok")
     if not isinstance(ok, bool):
@@ -2744,15 +2308,13 @@ def _overlay_publication_verdict(row: dict) -> str | None:
 
 
 def _ordinary_attempt_caps(policy: dict | None) -> tuple[int, int]:
-    """当日常规尝试上限 `(per_route, global)`：与 execute_switches 同一套取值口径。
+    """当日常规尝试上限 (per_route, global)：与 execute_switches 同一取值口径。
 
-    生产 runner 传的是 merged_pol（已含 `per_model_per_day`/`global_per_day`）；两者缺失
-    时退回 `ordinary_per_route_day`/`ordinary_global_day` 与模块默认常量。策略值不可用
-    → 用默认常量（绝不把坏配置读成「额度=0/已耗尽」）。
+    缺 per_model_per_day/global_per_day 时退回 ordinary_* 再退回默认常量（绝不读成 0）。
     """
     pol = policy if isinstance(policy, dict) else {}
     try:
-        from scripts.libs import billing_autopilot as autopilot
+        from .. import billing_autopilot as autopilot
 
         per_route_default = int(getattr(autopilot, "BUDGET_PER_MODEL_PER_DAY", 1))
         global_default = int(getattr(autopilot, "BUDGET_GLOBAL_PER_DAY", 3))
@@ -2774,33 +2336,11 @@ def _ordinary_attempt_caps(policy: dict | None) -> tuple[int, int]:
 def build_overlay_publish_failures(journal_rows: list[dict], *,
                                    policy: dict | None = None,
                                    now: float) -> dict[str, dict]:
-    """已读 journal 行 → `{源路由键: 最近一次热 overlay 发布失败}`（§3.3 反馈面，零 IO）。
+    """已读 journal 行 → {源路由键: 最近一次热 overlay 发布失败}（零 IO）。
 
-    调用方只传**本轮已经读完**的 journal 行（绝不重读档/发请求/发探针），因此这一面
-    与 `applied_switches`/`post_switch` 同源、同窗。判定规则：
-
-      - 只认 `action=="route_overlay_applied"` 的**完成结果**行：attempt 行只是「开始」，
-        没有发布结论，绝不据此立失败；任意告警/缓存/价格信号也不进入本面。
-      - 只认**当前北京日**内、`ts` 可解析的行：昨日（或不可定日）的失败不代表今天，
-        一律忽略（既不触发保护，也不清除当日事实）。
-      - 源身份必须**精确**（station/provider/model 全在）：缺项不按 `_route_key` 的 `*`
-        通配归并，避免把不同路由的失败串到一条源路由上；目标身份（provider/model）同样
-        必须完整，否则该行不可归因，跳过。
-      - 同一源路由取**最近一条**完成结果：后来的成功发布或 no_change（`ok ∧ changed=false`）
-        即视为已解决，不产出失败条目；只有最近结果仍是失败（`ok=false` 或 applied/readback
-        未过）才保留。
-      - `attempt_budget_exhausted` 复用 `billing_autopilot._ordinary_budget_state`/
-        `_switch_key`（与 execute_switches 同一份计数语义，不另立一套）：当日 per-route
-        已用 = `per_key[key] + (1 if 同模型当日做过 L1)`，与 `total` 一起对照
-        `per_model_per_day`/`global_per_day`（缺省落 ordinary_* 再落模块常量）。调用方
-        **只认显式 True** 才允许走精确源电路。
-
-    条目字段（planner 冻结形状 + 本面附加审计字段）：
-    `route_key`、`station_id`/`provider_id`/`model`、`kind`/`scope`/`supplier`、
-    `action_id`、`ts`、`ok`/`readback_ok`/`changed`、`reason`、`target`、
-    `overlay_entries`、`identities`、`budget_key`、`error`、`attempts`/`per_route_cap`/
-    `global_attempts`/`global_cap`、`attempt_budget_exhausted`（调用方只认显式 True），
-    另附 `source`/`day` 供审计与卡片。
+    只认 route_overlay_applied 完成行、当前北京日、源/目标身份精确齐全；同一源路由取最近
+    一条（后来的成功/no_change 即已解决）。attempt_budget_exhausted 复用 autopilot 的
+    计数语义，调用方只认显式 True。条目含 planner 冻结形状 + source/day 审计字段。
     """
     now_ts = float(now)
     day, day_start = beijing_day(now_ts)
@@ -2832,7 +2372,7 @@ def build_overlay_publish_failures(journal_rows: list[dict], *,
         return {}
     per_route_cap, global_cap = _ordinary_attempt_caps(policy)
     try:
-        from scripts.libs import billing_autopilot as autopilot
+        from .. import billing_autopilot as autopilot
 
         l1_per_model, per_key, _switched, total = autopilot._ordinary_budget_state(
             journal_rows, now_ts)
@@ -2909,8 +2449,7 @@ def quality_alerts(events, *, now: float, state: dict | None = None,
                    reemit_s: float = QUALITY_REEMIT_S):
     """被动质量代理 → P2 告警（finding-only，永不产动作/电路）。
 
-    只消费已发生的 route_event（不探测、不联网）；同一 (station,provider,model,reason)
-    在 reemit_s 内只报一次。返回 (alerts, 新 state 映射)。
+    只消费已发生 route_event；同一身份在 reemit_s 内只报一次。返回 (alerts, 新 state)。
     """
     prev = state if isinstance(state, dict) else {}
     try:
@@ -2948,9 +2487,8 @@ def quality_alerts(events, *, now: float, state: dict | None = None,
 def plan_alerts(plan: dict) -> list[dict]:
     """plan_layers 的 findings → 告警面（只外显，不执行）。
 
-    deferred/proposed/refusals 留在完成包各自字段：提案要人工确认、等待观察桶不是故障、
-    L5 拒绝只是决策（不发 HTTP）。缺证据类 findings（cache/capabilities）用
-    NON_FINDING_ALERT_KEYS 降噪：证据不存在 ≠ 站点有问题。
+    deferred/proposed/refusals 留在各自字段；缺证据类 findings 用 NON_FINDING_ALERT_KEYS
+    降噪（证据不存在 ≠ 站点有问题）。
     """
     out: list[dict] = []
     for item in (plan or {}).get("findings") or []:
@@ -2985,7 +2523,6 @@ def plan_summary(plan: dict) -> dict:
     }
 
 
-# ---------------------------------------------------------------- 事件面
 
 def event_frame(event: dict) -> int | None:
     """事件帧号（occurred_at // 3600）；缺时间=不可归帧。"""
@@ -3013,11 +2550,7 @@ def new_events(events: list[dict], applied_ids: dict) -> list[dict]:
 def prune_applied(applied: dict, now: float) -> dict:
     """applied_event_ids 只留 APPLIED_ID_RETAIN_S（48h）内。
 
-    保留窗只需覆盖「最近 24h 事件窗 + 一次崩溃重放」：事件的应用时间永远 ≥ 其
-    occurred_at，故 48h 前的应用记录对应的 occurred_at 必在 24h 窗之外、不可能再被
-    recent() 读回；而 48h 窗又容得下一天以上的失败重试循环（游标未推进时按 ID 重放
-    不会双计）。保留窗过长会让 runner-state.json 随每日请求量线性膨胀（本机 24h
-    约 3 万条 ≈ 3MB），属于无收益的写放大。
+    48h 覆盖「24h 事件窗 + 一次崩溃重放」，更长只会让 runner-state.json 线性膨胀。
     """
     cutoff = now - APPLIED_ID_RETAIN_S
     out = {}
@@ -3043,7 +2576,6 @@ def _invalid_event_alert(item: dict) -> dict:
     }
 
 
-# ---------------------------------------------------------------- 覆盖（relay guard）
 
 class CoverageError(RuntimeError):
     """coverage 输入不可读/非法：覆盖不可证 = 部署失败（不得报 healthy）。"""
@@ -3060,20 +2592,17 @@ def current_env(env: str | None = None, *, env_fn=None) -> tuple[str, str]:
         return str(env), env_base(env)
     fn = env_fn
     if fn is None:
-        from scripts.libs import setup_env as setup_env_lib
+        from .._host_bridge import last_setup_env
 
-        fn = setup_env_lib.last_setup_env
+        fn = last_setup_env
     name = str(fn())
     return name, env_base(name)
 
 
 def projection_envs(env_name: str) -> list[str]:
-    """生成物候选 env 目录：**完整 env 优先**，其次 base（三段式 work-online-gui → work）。
+    """生成物候选 env 目录：完整 env 优先，其次 base（三段式 work-online-gui → work）。
 
-    live 投影按 last_setup_env() 的原值落地（本机实测 = home-online-gui），base 目录可能
-    是另一套渲染（站清单不同：home 无 hyperapi/keyvia、ducksoft/enlhz 未标记 off）。
-    用 base 顶替 live 会把「已停用站」和「另一套投影」算成覆盖缺口——故完整 env 优先，
-    base 只在完整目录缺失时兜底（两者都没有=覆盖不可证 → fail-closed）。
+    用 base 顶替 live 会把已停用站与另一套投影算成覆盖缺口；都没有 = 覆盖不可证。
     """
     name = str(env_name or "").strip()
     base = env_base(name)
@@ -3103,10 +2632,8 @@ def resolve_projection(env_name: str, *, generated_dir: Path | None = None
 def load_plugins(plugins_path: Path) -> tuple[set[str], dict, set[str]]:
     """plugins.json → (relay guard 承载者 uid, {station_uid: 展示名}, 已停用 uid)。
 
-    guard 证据 = 生成插件目录 index.mjs 是否 import relay-plugin/provider.mjs；
-    `off: true` 的插件**不承载请求**（_DISABLED_PROVIDER_UIDS 口径），单列为 disabled——
-    这类站的路由既不算 protected 也不算 total（已停用≠保护缺口），但要可审计。
-    非本地路径（npm/github）插件不是本仓 relay，读不到 index.mjs 即不算覆盖。
+    guard 证据 = 生成插件目录 index.mjs 是否 import relay-plugin/provider.mjs；off:true 的
+    插件单列 disabled（既不算 protected 也不算 total）；非本地路径插件不算覆盖。
     """
     try:
         data = json.loads(Path(plugins_path).read_text(encoding="utf-8"))
@@ -3148,10 +2675,8 @@ def load_plugins(plugins_path: Path) -> tuple[set[str], dict, set[str]]:
 def guard_coverage(routes_path: Path, plugins_path: Path) -> dict:
     """覆盖明细：{coverage:{protected,total,unguarded,disabled}, stations:{...}, names}。
 
-    scope 与投影不变量 _assert_relay_coverage 同域：订阅走原生、私有按量只加本地 guard，
-    二者不计入 total；插件条目 `off:true` 的站（请求根本到不了 relay）同样不计 total，
-    单列 disabled 供审计。其余每条按量路由的 upstream 必须是 relay 插件承载者（缺即
-    unguarded=fail-closed）。
+    订阅/私有按量/off:true 都不计入 total（单列 disabled 供审计）；其余按量路由的 upstream
+    必须是 relay 承载者，缺即 unguarded（fail-closed）。
     """
     guarded, names, disabled_carriers = load_plugins(plugins_path)
     try:
@@ -3205,25 +2730,11 @@ def guard_coverage(routes_path: Path, plugins_path: Path) -> dict:
 
 
 def relay_coverage_from(coverage_detail: dict | None, fallback: dict | None = None) -> dict:
-    """覆盖明细 → `{站 uid: {模型: bool}}`：relay 是否**真的**承载这条生成路由。
+    """覆盖明细 → {站 uid: {模型: bool}}：relay 是否真的承载这条生成路由。
 
-    用途单一（换路前置门）：只有 relay 承载的按量路由才享受熔断/热 overlay/预算闸；
-    请求绕过 relay 的目标即使价格最好也不得被自动选中。因此只投影**生成物里真实存在**
-    的按量路由，绝不按「站 × 模型」铺满全家桶：
-
-    · 键 = 生成物 `routes.json` 的 `upstream`（站 uid）+ `model`（wire 名，逐字同该文件）。
-      规划面按回退表把 provider 块映射到站（`stations.<sid>.provider_ids`），模型侧同时
-      登记**已注册**的 canonical ↔ wire 对应身份（回退表 `stations.<sid>.aliases`）：二者
-      是同一个真实生成目标，查哪个键都得同一答案；未登记的前缀/日期绝不剥着猜。
-    · 值 = `true` 仅当该站插件在岗（`coverage.stations[sid]` 的 protected == total，
-      与 `guard_coverage` 同一口径：只有 carrier ∈ guarded 才会 protected++）；
-      `unguarded`（插件缺位/非本仓 relay）与 `disabled`（插件 off，请求根本到不了
-      relay）→ `false`。
-    · 订阅/私有路由不经 relay 按量面 → **不投影**（缺键 = unknown，绝不写 false 冒充
-      「不可用」）；覆盖明细自相矛盾（既不在 unguarded 也证不出在岗）→ 同样缺键。
-    · 同名读数冲突（同一站同一名字既 true 又 false）→ 缺键（unknown 优先于猜）。
-
-    返回 `{}` = 没有可证明的承载面（缺生成物/解析失败）；绝不返回「整站可承载」。
+    只投影生成物里真实存在的按量路由：键 = routes.json 的 upstream + wire 名（模型侧认
+    已登记别名）。值 true 仅当该站在岗（protected == total）；unguarded/disabled → false。
+    订阅/私有/矛盾/冲突读数一律缺键（unknown），绝不返回「整站可承载」。
     """
     detail = coverage_detail if isinstance(coverage_detail, dict) else {}
     routes = detail.get("routes")
@@ -3307,7 +2818,6 @@ def relay_coverage_from(coverage_detail: dict | None, fallback: dict | None = No
     return out
 
 
-# ---------------------------------------------------------------- 热 overlay 失败 finding
 
 OVERLAY_FINDINGS_NAME = "overlay-findings.jsonl"
 # 只读尾部：relay 逐请求追加，长期运行的文件会很长；冷却只关心「最近还在失败」。
@@ -3335,21 +2845,11 @@ def overlay_findings_path(state_dir: Path | str) -> Path:
 
 
 def read_overlay_findings(state_dir: Path | str) -> dict:
-    """读 `<state>/overlay-findings.jsonl` **尾部** → 按 kind 分类的近期 finding。
+    """读 <state>/overlay-findings.jsonl 尾部 → 按 kind 分类的近期 finding。
 
-    只看尾部（不整档解析）：relay 每个退源请求追加一行，生产档会持续增长；冷却判定只
-    需要最近窗口。返回 `{source, stale, truncated, bad_lines, records, guard_blocked,
-    peek_errors, path}`：
-    · 缺失档 → `source="missing"` / `stale=True` / 空记录（**不是**「一切正常」）；
-    · 读不动（权限/IO）→ `source="unreadable"` / `stale=True`；
-    · 尾部有坏行（并发追加的半个 JSON 行）→ `bad_lines>0`，其余行照常解析（不整档失败）。
-    · `records` **只收** `overlay_target_unavailable`（目标本身不可用）→ 唯一的冷却证据源；
-    · `guard_blocked` 收 `overlay_guard_blocked`（本地缓存闩锁/慢层电路拒绝）与旧版
-      `guard_blocked:` detail 前缀行——**不进冷却**，只作分类/审计（计划 §4.3：缓存信号
-      不得变成目标硬排除）；
-    · `peek_errors` 收 `overlay_guard_peek_error`（inspect 抛异常）——预筛失效可见化，
-      同样不进冷却。
-    单条记录只保留身份/审计需要的字段（未知键丢弃：这不是自由注记本）。
+    只解析尾部（relay 每退源请求追加一行）。缺档 → missing/stale；读不动 → unreadable；
+    坏行计数但其余照常解析。records 只收 overlay_target_unavailable（唯一冷却证据）；
+    guard_blocked/peek_errors 只作分类审计，绝不进冷却。未知键丢弃。
     """
     path = overlay_findings_path(state_dir)
     out: dict = {"source": "missing", "stale": True, "truncated": False,
@@ -3417,15 +2917,10 @@ OVERLAY_FALLBACK_FIELD = "fallback_targets"
 
 
 def overlay_entry_targets(entry: dict) -> list[dict]:
-    """active overlay 条目 → 该条目承载的**全部目标身份**（主目标在前 + 冷备目标）。
+    """active overlay 条目 → 该条目承载的全部目标身份（主目标在前 + 冷备目标）。
 
-    热 overlay 条目可带一个冷备目标（`hot_route` 契约：`fallback_targets` ≤1 条，逐项
-    `{target_station,target_provider,target_model,target_wire}`，生命周期/证据继承父条目）。
-    relay 的退源 finding 写的是**实际尝试的那个目标**：只按主目标匹配会让备目标永远攒不
-    到冷却证据（relay 持续退源、计划面照旧选它），所以这里把条目摊平成主目标 + 每个合法
-    备目标；返回项只带三个字符串字段，`target_wire` 不参与身份（wire 会被发布面改写）。
-
-    坏形态只跳过该目标（不猜、不编）：缺字段/空白/非字符串一律不进身份集合。
+    relay 的退源 finding 写实际尝试的那个目标，故必须摊平主目标 + 合法备目标（≤1 条）。
+    只用三个字符串身份字段（target_wire 不参与）；坏形态只跳过该目标，不猜不编。
     """
     if not isinstance(entry, dict):
         return []
@@ -3462,31 +2957,17 @@ def _finding_detail_counts(records: list[dict] | None) -> dict:
 
 def overlay_target_findings(state_dir: Path | str, doc: dict | None,
                             *, now: float) -> dict:
-    """失败 finding → `context["overlay_findings"]`（失效目标的冷却证据）。
+    """失败 finding → context["overlay_findings"]（失效目标的冷却证据）。
 
-    只对**当前仍生效的同一条 overlay 条目**成立：`carrier/source_model/target_station/
-    target_provider/target_model` 必须与 `doc` 里某条 active entry（**主目标或它的
-    `fallback_targets` 冷备目标**）逐字相同，且 finding 的 `overlay_revision` 等于该档
-    revision、`overlay_opened_at` 等于该**父条目**的 `opened_at`（备目标没有自己的时间轴，
-    继承父条目）。
-    因此：新的 revision / 新开的条目 / 别的模型 / 别的站都不会被误伤（不是全站降级，也
-    不是「这个站曾经失败过就永远不选」）。过期条目天然不在 active 集合里 → 不产冷却。
-
-    发布者读回 ok 只证明**文件写对了**，不证明 relay 真的能把请求改派过去；relay 每次退源
-    都写一行 finding，这里把它变成「该目标暂不可用」的上下文证据（消费者
-    `billing_autopilot._target_candidate` 按 route_key 硬拒）。冷却键是**被尝试的那个
-    目标**的 route_key，不是父条目的主目标：主目标好、备目标坏时只冷备目标（反之亦然）。
-    返回 `{source, stale, truncated, bad_lines, targets, guard_blocked, peek_errors}`；
-    `stale=True` = 无可靠证据（缺档/读不动）→ 调用方按「无冷却」处理，绝不当作覆盖健康。
-    **冷却只认 `overlay_target_unavailable`**：本地闸门拒绝（`overlay_guard_blocked`，含
-    旧的 `guard_blocked:` 前缀行）与 peek 异常只按分类计数外显，绝不变成目标硬冷却
-    （计划 §4.3：缓存/电路信号只能进排序，一次闩锁不该把同模型目标永久打出局）。
+    只对当前仍生效的同一条 overlay 条目成立：身份逐字相同 + finding.revision 等于档
+    revision + opened_at 等于父条目。冷却键是被尝试的那个目标（主/备各自独立）。
+    stale=True = 无可靠证据（按「无冷却」处理）；只有 overlay_target_unavailable 进冷却。
     """
     collected = read_overlay_findings(state_dir)
     revision = doc.get("revision") if isinstance(doc, dict) else None
     entries = []
     try:
-        import scripts.libs.hot_route as hot_route
+        from .. import hot_route
         entries = hot_route.active_entries(doc, now=now)
     except Exception:  # noqa: BLE001 — 坏档/依赖缺失 = 无 active 条目（不产冷却）
         entries = []
@@ -3549,7 +3030,6 @@ def overlay_target_findings(state_dir: Path | str, doc: dict | None,
     }
 
 
-# ---------------------------------------------------------------- 快照 / 电路 / 卡片
 
 class ImportInvalid(ValueError):
     """快照导入源非法（exit 2 且原快照不变）。"""
@@ -3576,8 +3056,7 @@ def canonical_station_id(station_id: str | None) -> str | None:
 def snapshot_stations(path: Path) -> dict:
     """快照 → {station_id: entry}；坏档 → {}（未知≠0，绝不当成余额为零）。
 
-    同一站在两个命名面出现（console `chuanan`/`yanplus` vs 路由 `chuanapi`/`yan+`）：
-    读侧归一，否则资金电路释放与余额门永远看不到读数。
+    同一站在两个命名面出现（console vs 路由）：读侧归一，否则资金门看不到读数。
     """
     data = load_json(path, {})
     stations = data.get("stations") if isinstance(data, dict) else None
@@ -3630,7 +3109,6 @@ def active_circuits(circuits: dict, *, station_id: str | None = None,
     return out
 
 
-# ---------------------------------------------------------------- 电路观察消费（§4.4）
 
 def observations_path_of(circuits_file: Path) -> Path:
     """观察账本与 circuits.json **同目录**（relay 的 stateDir 是两者唯一真源）。"""
@@ -3638,10 +3116,7 @@ def observations_path_of(circuits_file: Path) -> Path:
 
 
 def observation_epoch_of(value) -> int:
-    """观察 epoch 归一（与 relay `epochOf` 同口径）：只有非负整数有效，其余归 0。
-
-    坏字段既不抛进主链，也不能让一次坏写把 epoch 推进（那等于白送一次观察）。
-    """
+    """观察 epoch 归一（与 relay epochOf 同口径）：只有非负整数有效，其余归 0。"""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return 0
     return int(value)
@@ -3662,11 +3137,9 @@ def observation_key(record: dict) -> str | None:
 
 
 def load_circuit_observations(path: Path) -> tuple[list[dict], list[dict]]:
-    """`circuit-observations.jsonl` → (phase=seam_observe 记录, 坏行明细)。
+    """circuit-observations.jsonl → (phase=seam_observe 记录, 坏行明细)。
 
-    写方是 relay 的追加式账本：半行/坏行只进坏行明细（调用方外显），绝不因此作废整份
-    账本；文件不存在 = 还没发生过观察（空表，不是错误）。OSError 上抛——「读不到」不等于
-    「没观察过」，把它当空表会让电路永远等不到闭环。
+    坏行只进明细不作废整份账本；文件不存在 = 空表。OSError 上抛（读不到 ≠ 没观察过）。
     """
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -3697,7 +3170,7 @@ def route_outcome_class(event: dict) -> str:
     if not isinstance(event, dict):
         return "unknown"
     try:
-        from scripts.libs.billing_autopilot import _quality_outcome
+        from ..billing_autopilot import _quality_outcome
 
         return str(_quality_outcome(event) or "unknown")
     except Exception:  # noqa: BLE001 — 依赖缺失/坏行：unknown（绝不猜恢复）
@@ -3716,11 +3189,9 @@ def _route_evidence(event: dict) -> str | None:
 
 
 def _circuit_station_decl(fallback: dict | None, entry: dict) -> dict | None:
-    """电路条目自身的站声明（回退表 `stations.<sid>`）；定位不唯一/没有 → None。
+    """电路条目自身的站声明（回退表 stations.<sid>）；定位不唯一/没有 → None。
 
-    只按**条目**身份定位：`station_id` 命中站键，或 `provider_id` 命中该站 `provider_ids`
-    /站键（块名与 uid 常只差大小写）。绝不用事件（对侧）的站去查别名表——源站与目标站的
-    模型别名不能互借，否则源路由的 wire 会替目标电路做「恢复」证明。
+    只按条目身份定位；绝不用事件的站查别名表（跨站别名互借会伪造恢复证明）。
     """
     stations = fallback.get("stations") if isinstance(fallback, dict) else None
     if not isinstance(stations, dict):
@@ -3742,11 +3213,9 @@ def _circuit_station_decl(fallback: dict | None, entry: dict) -> dict | None:
 
 
 def observation_model_group(entry: dict, fallback: dict | None = None) -> set[str]:
-    """该电路条目可接受的模型身份集合（canonical 本身 + **已登记** wire 别名；小写）。
+    """该电路条目可接受的模型身份集合（canonical + 已登记 wire 别名；小写）。
 
-    别名只认回退表 `stations.<sid>.aliases`（canonical → [wire...]）且只取条目自身站的
-    那一份；未登记前缀/日期（`cb/...`、`zzz/...`）一律不剥、不猜。返回空集 = 该条目没有
-    模型身份（全局/站级条目按站内任意模型匹配，由调用方判）。
+    只取条目自身站的别名表；未登记前缀/日期不剥不猜。空集 = 条目没有模型身份。
     """
     model = _circuit_token(entry.get("model"))
     if model is None:
@@ -3781,8 +3250,7 @@ _PROTECTION_REJECTION_MARKS = (
 def _is_protection_rejection(event: dict) -> bool:
     """route 事件是否只是保护层（慢层电路 / v5 缓存闸）的自拒，而非上游真实结果。
 
-    判定只认错误文本标记（attempts 逐条 + 顶层 error）：真实上游 429/失败不带这些
-    文案；按文本不按状态码，避免把上游真 rate_limit 也当成自拒洗掉。
+    只认错误文本标记（按文本不按状态码，避免把上游真 rate_limit 当自拒洗掉）。
     """
     route = event.get("route")
     if not isinstance(route, dict):
@@ -3806,14 +3274,10 @@ def _is_protection_rejection(event: dict) -> bool:
 def observation_result_events(events: list[dict], *, entry: dict, since: float,
                               window_s: float = OBSERVATION_RESULT_WINDOW_S,
                               models: set[str] | None = None) -> list[dict]:
-    """观察时刻后 `window_s` 内、同一 (站, provider, 模型) 的 route_event（按时间升序）。
+    """观察时刻后 window_s 内、同一 (站, provider, 模型) 的 route_event（按时间升序）。
 
-    身份匹配认 provider 块名**或**站 uid（route 事件的站归属由 `event_station_id` 决定，
-    块名与 uid 常常只差大小写：`A6API` vs `a6api`）；模型只认 `models`（= canonical +
-    该站**已登记**的 wire 别名，见 `observation_model_group`）或逐字相等——relay 的电路
-    seam 同时按 wire 与 canonical 命中，慢层必须同口径，否则目标流量永远证不出恢复。未登记
-    wire 不靠剥前缀猜并；事件侧只多认 `route.served`（同样只与 `models` 相交）。
-    全局条目没有目标身份 → 只按模型匹配。
+    身份认 provider 块名或站 uid；模型只认 canonical + 该站已登记 wire 别名（或逐字相等），
+    事件侧多认 route.served——必须与 relay 的 seam 同口径。全局条目只按模型匹配。
     """
     wanted = {str(v).strip().lower() for v in
               (entry.get("provider_id"), entry.get("station_id"))
@@ -3872,11 +3336,8 @@ def observation_result_events(events: list[dict], *, entry: dict, since: float,
 def observation_verdict(rows: list[dict]) -> dict | None:
     """观察窗内的 route 结果 → release / rearm / inconclusive（None = 还没有任何结果）。
 
-    `rows` 必须按时间升序（`observation_result_events` 保证）。判据：
-    - 最近一次**可判**结论是 ok 且其后没有 failed/auth_error/partial_failure → release；
-    - 有失败证据（失败或与成功同刻）→ rearm（重新武装**一次**真实观察，绝不解封）；
-    - 只有 client_cancel/unknown → inconclusive（既不自动解封，也不白送下一次观察）；
-    - 无任何结果 → None（awaiting：这一轮还不知道，观察留给下一轮，不消费）。
+    rows 必须按时间升序。最近可判结论 ok 且其后无失败 → release；有失败证据 → rearm；
+    只有 client_cancel/unknown → inconclusive；无结果 → None（awaiting，不消费）。
     """
     if not rows:
         return None
@@ -3916,11 +3377,9 @@ def _circuit_token(value) -> str | None:
 
 
 def _block_tokens(entry: dict, blocked_states) -> list[str]:
-    """条目上的活跃阻断裁决/价格资金身份理由（去重保序；空 = 该条目不是反向证据）。
+    """条目上的活跃阻断裁决/价格资金身份理由（去重保序；空 = 不是反向证据）。
 
-    `state == "allow"` 时的 `state_reason` 是解封/恢复原因（例如
-    `identity_replay_alias_registered` / `identity_replay_clean_tail`），绝不是活跃
-    阻断理由；仅当 `state != "allow"` 时检查 `state_reason`，`pending.reason` 照常检查。
+    state=="allow" 时 state_reason 是解封原因，绝不是阻断理由；pending.reason 照常检查。
     """
     tokens: list[str] = []
     state = _circuit_token(entry.get("state"))
@@ -3943,16 +3402,9 @@ def _block_tokens(entry: dict, blocked_states) -> list[str]:
 def circuit_release_blockers(verdicts: dict | None, entry: dict) -> list[dict]:
     """该电路身份下仍然活跃的价格/资金/身份 finding 或阻断裁决（release 的反向证据门）。
 
-    §4.4：观察窗内最近一次真实请求成功 ≠ 可以解封——同名目标若还有活跃的价格偏离/
-    欠费/身份隔离/额度/联锁 finding，解封等于让下一次请求立刻再撞同一事故。作用域按
-    circuit 条目的身份收窄：station（`station_id`/`supplier_id` 回退）、provider、model，
-    以及 channel_ids（渠道电路的证据面；route 视图条目 `channel=None` 覆盖整条路由）。
-    命中条件 = `state ∈ billing_guard.BLOCK_STATES`（blacklist/quarantine/hold）**或**
-    当前 `state_reason` / 未确认提案理由属于 `CIRCUIT_RELEASE_BLOCK_REASONS` 族；
-    supplier 容器的 `blocked` 按供货商身份命中。空列表 = 没有反向证据（可 release）。
-
-    `verdicts` 不可读（None/非 dict）= 无法证明「没有活跃 finding」：fail-closed 返回
-    `verdicts_unavailable`，绝不因为读不到裁决面就放行解封。
+    一次成功不等于可解封：同名目标还有活跃 finding 时解封会立刻再撞同一事故。作用域按
+    条目身份收窄（station/provider/model/channel_ids）。verdicts 不可读 → fail-closed
+    verdicts_unavailable，绝不放行。
     """
     blocked_states = set(getattr(bg, "BLOCK_STATES", ("blacklist", "quarantine", "hold")))
     entry = entry if isinstance(entry, dict) else {}
@@ -4008,20 +3460,13 @@ def circuit_release_blockers(verdicts: dict | None, entry: dict) -> list[dict]:
 def release_fund_circuits_on_fresh_balance(circuits_file: Path, balance_snapshot: dict,
                                            *, now: float, local_open: bool,
                                            local_why: str = "") -> dict:
-    """资金类永久电路（`expires_at=null`）的新鲜余额释放闭环。
+    """资金类永久电路（expires_at=null）的新鲜余额释放闭环。
 
-    背景（2026-11-21 实证）：`_circuit_expiry` 对资金类原因**故意**不给 expires_at，
-    注释假设「余额变新鲜后慢层会走 release 路径」——但 relay 的 F11 观察闭环只在
-    `expiredOpen(entry)` 为真时启动，`expires_at=null` 的条目永不过期 ⇒ 永不观察 ⇒
-    永无恢复证据（本次 `debt_402_watch` 把 a6api/1017 死锁 8h+，且根因还是别站改派）。
-
-    本函数补上这条闭环：只对 `state=open ∧ expires_at 为空 ∧ 资金类 reason` 的条目，
-    用**同站新鲜余额 > 0** 作为释放证据（`fresh_balance` 的 TTL 语义），写
-    `state=released / released_by=fresh_balance`。余额缺失/陈旧/为 0 ⇒ 保持原状。
-
-    写面与其它本地动作同一个 `local_executors_gate`：未授权时只出 preview，不改档。
+    expires_at=null 的条目永不过期 → relay 永不观察 → 永无恢复证据。只对 open ∧ 无
+    expires_at ∧ 资金类 reason 的条目，用同站新鲜余额 > 0 释放（released_by=fresh_balance）。
+    余额缺失/陈旧/为 0 保持原状；写面受 local_executors_gate（未授权只出 preview）。
     """
-    from scripts.libs import billing_switch as switch_mod
+    from .. import billing_switch as switch_mod
 
     out: dict = {"released": [], "preview": [], "skipped": [], "findings": [],
                  "changed": False, "revision": None, "gate": local_why or None}
@@ -4085,12 +3530,10 @@ def release_channel_scoped_model_circuits(circuits_file: Path, *, now: float,
                                           local_why: str = "") -> dict:
     """存量纠偏：把 A6API 的 model 级渠道证据电路标为 released。
 
-    2026-12-03 事故：`cache_collapse` 是单渠道降级证据，却被旧 planner 升级成
-    `scope=model` 的 429，连续 4h+ 杀死所有 Agent 会话。新 planner 已禁止该升级；
-    这里只迁移存量条目，保留 evidence/opened_at，写 `released_by=scope_correction`，
-    不动资金/站级/真正 model 级硬故障电路。
+    cache_collapse 是单渠道证据，旧 planner 曾升级成 scope=model 的 429。只迁移存量条目
+    （保留 evidence/opened_at，released_by=scope_correction），不动资金/站级/真硬故障。
     """
-    from scripts.libs import billing_switch as switch_mod
+    from .. import billing_switch as switch_mod
 
     out: dict = {"released": [], "preview": [], "changed": False,
                  "revision": None, "gate": local_why or None}
@@ -4142,38 +3585,16 @@ def consume_circuit_observations(*, circuits_file: Path, observations_file: Path
                                  local_why: str = "",
                                  verdicts: dict | None = None,
                                  fallback: dict | None = None) -> dict:
-    """消费 relay 观察账本（§4.4 恢复闭环）：release / re-arm / awaiting（全程 fail-soft）。
+    """消费 relay 观察账本：release / re-arm / awaiting（全程 fail-soft）。
 
-    口径（单一真源，调用方不得另判）：
-    - 只消费 `phase="seam_observe"` 的记录；消费键 = `(entry_key, observation_epoch, ts)`，
-      已记账的键永不重复处理（runner-state 持久化）。
-    - 电路身份按 scope/station/provider/model/supplier/channel_ids 匹配（relay 的
-      `entry_key` 是字符串标签，重新发布后可能变化）；reason 也不一致时视为旧事故不作数。
-    - 同 (站, provider, 模型) 在观察时刻后 1h 内的 route 事件是这次观察的结果（判据见
-      `observation_verdict`）；无结果 → awaiting（不消费，下一轮再看）。
-    - **模型身份只认已登记别名**：条目的 canonical + 回退表 `stations.<条目站>.aliases`
-      里登记的 wire（`observation_model_group`）互为身份，事件侧再认 `route.served`。
-      未登记 wire（`cb/...`、`zzz/...`）不剥前缀猜并——relay 的 seam 也按同一对
-      (provider, wire) 命中，猜错等于用别的模型的成功替这条电路作恢复证明。源站与目标站
-      的别名表**不互相借用**（只查条目自己的站）。
-    - **inconclusive 不是终态**：结果窗仍开着且只有客户端取消/未知 → awaiting（不消费，
-      等可判证据）；结果窗关闭后仍是取消/未知 → 重新武装一次**有界**观察（与失败证据
-      同一条 rearm 路径，`expires_at = now + min(1800, 300×2^attempts)`），并记
-      `observation_rearm_reason="inconclusive"`。否则条目永远停在 relay 的
-      `unverified_release`（新请求一律 429）= 永久死锁；重开有上限，不会变成探针。
-    - **写面门**：release/rearm 是对 circuits.json 的本地写，与 breaker 发布同一个
-      `local_executors_gate`（`--apply ∧ --enable-executors ∧ executors-on`）。`local_open`
-      为假时只出 `preview`（committed=False），**不写 circuits、不记消费标记**——观察记录
-      留在账本里，授权后同一观察仍可消费（dry-run 绝不能提前吞掉待授权动作的证据）。
-      不改档的结论（orphan/not_open/already_rearmed/invalid_ts）
-      照常记账：它们没有可丢的可执行证据，不消费只会让同一行每轮重放。
-    - **反向证据门**：`release` 还要求该身份没有活跃的价格/资金/身份 finding 或阻断裁决
-      （`circuit_release_blockers`）；有则不改档、不消费，记 `blocked` + P2 finding，
-      保留原电路，新帧/证据清除后重判。
-    - 写回一律 `_atomic_write_json` + `_readback_circuits`；任何异常只转 finding，绝不
-      让保护逻辑停摆，也绝不把「写失败」当成「已处理」（下一轮重试）。
+    只消费 phase=seam_observe；消费键 (entry_key, observation_epoch, ts) 永不重复处理。
+    电路身份按 scope/station/provider/model/supplier/channel_ids 匹配；结果取观察后 1h 内
+    同身份 route 事件，无结果 → awaiting（不消费）。模型身份只认条目自身站的已登记别名。
+    inconclusive 不是终态（窗口关闭后有界重开，避免 unverified_release 死锁）。写面受
+    local_executors_gate（未授权只出 preview 且不记消费标记）；release 还要过反向证据门；
+    写回原子写 + 读回断言，异常只转 finding。
     """
-    from scripts.libs import billing_switch as switch_mod
+    from .. import billing_switch as switch_mod
 
     result: dict = {"path": str(observations_file), "loaded": 0, "bad_lines": 0,
                     "actions": [], "findings": [], "revision": None, "writes": 0,
@@ -4306,7 +3727,7 @@ def consume_circuit_observations(*, circuits_file: Path, observations_file: Path
         models = observation_model_group(entry, fallback)
         # 恢复结果必须认真实派发站：把 relay 决策行并入观察事件（宿主 routing 行缺站，
         # 目标站电路否则永远拿不到证据；2026-11-21 复核 P1）。
-        from scripts.libs import route_dispatch
+        from .. import route_dispatch
 
         observation_events = list(events or []) + route_dispatch.as_route_events(
             route_dispatch.load_dispatch_rows(now=now))
@@ -4468,11 +3889,10 @@ def consume_circuit_observations(*, circuits_file: Path, observations_file: Path
 
 
 def cache_snapshot_from_evidence(evidence: dict, verdicts: dict | None = None) -> dict:
-    """v5 断路证据 + 本工具实测命中 → 卡片用 `{"stations": {carrier: {state, ratio}}}`。
+    """v5 断路证据 + 实测命中 → 卡片用 {"stations": {carrier: {state, ratio}}}。
 
-    state：任一 pair incident → "incident"；仅 probation → "probation"；否则 "ok"。
-    ratio：该 carrier 下所有 model 条目 `hit_bps` 的均值 / 100（无样本 → None，不写 0）。
-    证据 stale（>24h）→ 该 carrier 不写（未知，不冒充 healthy）。
+    state：任一 incident → incident；仅 probation → probation；否则 ok。ratio 为 hit_bps
+    均值/100（无样本 None）。证据 stale（>24h）→ 不写该 carrier（不冒充 healthy）。
     """
     carriers = (evidence or {}).get("carriers") if isinstance(evidence, dict) else None
     if not isinstance(carriers, dict):
@@ -4522,12 +3942,9 @@ def cache_state_of(cache_snapshot: dict, station_id: str) -> tuple[str | None, f
 
 
 def _default_cache_paths() -> tuple[Path, Path]:
-    """缓存证据默认路径（与 cache_hit_rate 同一解析器：CACHE_HIT_RATE_STATE/SUMMARY 覆盖）。
-
-    分析器不可导入时退回固定默认目录（读不到=unknown，不猜）。
-    """
+    """缓存证据默认路径（与 cache_hit_rate 同一解析器）；分析器不可导入 → 固定默认。"""
     try:
-        from scripts.libs import cache_hit_rate as analyzer
+        from .. import cache_hit_rate as analyzer
         return (Path(analyzer.get_state_path()).parent,
                 Path(analyzer.get_summary_path()))
     except Exception:  # noqa: BLE001 — 缺分析器不影响其它检测面
@@ -4574,8 +3991,7 @@ CACHE_DEGRADATION_FIELDS = (
 def _degradation_value(raw, kind: str):
     """证据字段归一：bool 只认 true/false，数值只认有限数；其余一律 None（unknown）。
 
-    绝不把缺失折成 0/False：`warmSuppressed` 缺失≠「没被暖对照拦下」，`run` 缺失≠
-    「没有低命中」——把它当 0 会让「没有证据」冒充「健康读数」。
+    绝不把缺失折成 0/False（否则「没有证据」会冒充「健康读数」）。
     """
     if kind == "flag":
         return raw if isinstance(raw, bool) else None
@@ -4899,15 +4315,6 @@ def usage_protocol_of(event: dict) -> str | None:
     return text if text in billing_adapter.PROTOCOLS else None
 
 
-def _beijing_day_of(event: dict) -> str | None:
-    """事件所属北京日（按 `occurred_at`）；缺/非法时间 → None（归日不可证）。
-
-    归日口径与账本一致（`billing_budget.beijing_day`），不另写一套时区推算。
-    """
-    ts = _parse_iso(event.get("occurred_at")) if isinstance(event, dict) else None
-    return None if ts is None else billing_budget.beijing_day(ts)
-
-
 def reserve_route_events(state_dir: Path, events: list[dict], station_costs: dict,
                          *, ledger=None, limit_usd: float | None = None,
                          warn_usd: float | None = None,
@@ -5011,7 +4418,7 @@ def reserve_route_events(state_dir: Path, events: list[dict], station_costs: dic
     # request_id；**动作预留 action_id 不参与 ingest 预过滤**——普通 action-kind 重放
     # 照旧流进 `reserve_many` 由其 record_id 幂等计 `existing`）。
     if items:
-        from scripts.libs.billing_autopilot import dedupe_request_reservations
+        from ..billing_autopilot import dedupe_request_reservations
         deduped = dedupe_request_reservations(ledger, items)
         out["request_owned"] = int(deduped.get("skipped") or 0)
         items = deduped["items"]
@@ -5498,7 +4905,6 @@ def build_stations(*, events: list[dict], station_costs: dict, balance_snapshot:
     }
 
 
-# ---------------------------------------------------------------- 快照导入（§5 / §7.1）
 
 def station_identity(value, *, source: Path) -> str | None:
     """站身份归一：去空白 + 小写（magpie uid 硬约束）；空/非字符串 → None（不猜）。
@@ -5614,7 +5020,7 @@ def _whitelist_charge_rows(rows: list[dict], source: Path
     价格元数据（type 缺失的半截行按 a6api_status 契约退化为纯元数据），被丢弃的键名
     逐条计数外显（packet.import_skipped_keys），不静默吞掉。
     """
-    from scripts import a6api_status as status
+    from . import a6api_status as status
 
     clean_rows: list[dict] = []
     skipped: set[str] = set()
@@ -5645,7 +5051,7 @@ def _write_snapshot(dest: Path, name: str, stations: dict) -> dict:
 
     绝不用整文件 save_atomic：那会抹掉另一个 CLI/另一站同时写入的读数。返回写后内容。
     """
-    from scripts import provider_status
+    from . import provider_status
 
     doc = {"schema_version": provider_status.SNAPSHOT_SCHEMA_VERSION, "stations": stations}
     dest = _snapshot_target(dest, name)
@@ -5667,7 +5073,7 @@ def import_charge(src: Path, dest: Path, *, station_id: str | None = None,
     多站输入一律保留自己的站身份（不再整批写单站）；任一站投影后零有效行 →
     整次导入失败（原子：一个字都不写）。`station_id` 只作用于无身份的行（裸数组）。
     """
-    from scripts import provider_status
+    from . import provider_status
 
     src = Path(src)
     try:
@@ -5701,7 +5107,7 @@ def import_balance(src: Path, dest: Path, *, station_id: str | None = None,
     标量形态没有站身份，必须显式给 `station_id`（CLI `--import-station`）：默认写 a6api
     会把别站余额记到 A6API（与账单导入同一身份红线，不猜）。
     """
-    from scripts import provider_status
+    from . import provider_status
 
     src = Path(src)
     try:
@@ -5782,7 +5188,6 @@ def load_replay(path: Path) -> list[dict]:
     return out
 
 
-# ---------------------------------------------------------------- 主流程
 
 def _locked_packet(*, now: float, sdir: Path, policy: dict | None, lock_path: Path) -> dict:
     """锁占用出口：不读事件、不写状态、不执行动作（status=busy / exit 0）。
@@ -6105,7 +5510,7 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
     cursor = _num(rstate.get("events_applied_through"))
 
     # ---- 台账迁移（旧 switch 提案不得冒充执行冷却；幂等）----
-    from scripts.libs import billing_autopilot as autopilot
+    from .. import billing_autopilot as autopilot
 
     try:
         journal_rows = autopilot.read_journal(journal)
@@ -6290,7 +5695,7 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
         if isinstance(event, dict):
             candidates.append(event)
     # relay 决策行 → 站级债务证据（宿主 routing 行缺站，债务闸永远收不到）。
-    from scripts.libs import route_dispatch
+    from .. import route_dispatch
 
     dispatch_rows = route_dispatch.load_dispatch_rows(now=now)
     candidates.extend(route_dispatch.debt_events(dispatch_rows))
@@ -6375,7 +5780,7 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
         budget_ledger = billing_budget.BudgetLedger(state_dir=sdir, now=now)
         # 超过 4 MiB 时裁剪 7 天前的历史北京日行（保留近 7 天全部审计与请求足迹），防止账本无界膨胀拖慢每轮 _load。
         try:
-            budget_ledger.compact_old_days(keep_days=7, min_bytes=4 << 20, now=now)
+            budget_ledger.compact_old_days(keep_days=3, min_bytes=4 << 20, max_bytes=16 << 20, now=now)
         except OSError:
             pass
         # 结算：一次 records() 预筛 + 只对新/改账行 settle（按事件北京日）。
@@ -6550,7 +5955,7 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
         })
     # dispatch：relay 决策行（真实派发站）——质量/恢复观察的唯一可信站位证据；
     # 与 usage 面分开，绝不把决策行当负载/花费相加。
-    from scripts.libs import route_dispatch
+    from .. import route_dispatch
 
     context["dispatch"] = dispatch_rows
     # usage：近 2h route_event（真实负载画像/命中/成功率；账单行不相加）
@@ -6783,7 +6188,7 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
     try:
         overlay_doc = ctx.get("hot_route_doc")
         if overlay_doc is None:
-            from scripts.libs import hot_route as hot_route_mod
+            from .. import hot_route as hot_route_mod
             overlay_doc = hot_route_mod.load(state_dir=sdir).get("doc")
         overlay_state = overlay_target_findings(sdir, overlay_doc, now=now)
     except Exception as exc:  # noqa: BLE001 — 读不动只降级为 stale，不影响防护逻辑
@@ -7313,7 +6718,6 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
             "stations_path": stations_path, "journal": journal}
 
 
-# ---------------------------------------------------------------- CLI
 
 def render_table(pkt: dict) -> str:
     cov = pkt.get("guard_coverage") or {}

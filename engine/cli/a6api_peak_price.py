@@ -53,6 +53,17 @@ a6api_spend_watch.require_credentials 校验）；绝不打印/落盘。
 
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import datetime
 import json
@@ -81,7 +92,7 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import a6api_spend_watch as sw  # noqa: E402
+from . import a6api_spend_watch as sw  # noqa: E402
 
 SCHEMA_VERSION = 1
 TZ = ZoneInfo("Asia/Shanghai")
@@ -271,7 +282,7 @@ def _scope_lib():
     退化成空模型集）。
     """
     try:
-        from scripts.libs import a6api_scope
+        from .. import a6api_scope
     except ImportError as exc:
         raise RuntimeError(
             f"缺少模型范围库 scripts/libs/a6api_scope.py：{exc}") from exc

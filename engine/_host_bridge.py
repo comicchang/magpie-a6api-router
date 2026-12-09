@@ -1,0 +1,174 @@
+"""a6api-router 引擎对可选宿主（如 dotai）的单一解耦桥接层。
+
+设计目标：
+- 让 engine/ 与 engine/cli/ 内部彻底摆脱对 `scripts.*` 的静态耦合，可独立发布与运行；
+- 运行在 dotai 宿主工作区内时，按需延迟加载宿主模块，保持与宿主测试 `mock.patch` 和
+  角色/投影规则 100% 一致；
+- 独立运行时自动退回纯标准库 / 独立包实现（PyYAML / stdlib tomllib / osascript 等）。
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+DEFAULT_EFFORT_SUFFIXES: frozenset[str] = frozenset(
+    {"minimal", "low", "medium", "high", "xhigh", "max"}
+)
+DEFAULT_ROLES_RELPATH = Path("profiles/omp/roles.yml")
+
+
+def _try_import(module_name: str) -> ModuleType | None:
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        # 仅当顶层或目标模块本身缺失时视为独立模式；传递依赖损坏必须暴露
+        if exc.name and (exc.name == module_name or module_name.startswith(f"{exc.name}.")):
+            return None
+        raise
+
+
+def get_yaml_compat() -> Any:
+    """优先复用宿主 yaml_compat；独立模式退回 PyYAML。"""
+    mod = _try_import("scripts.libs.yaml_compat")
+    if mod is not None:
+        return mod
+    import yaml  # type: ignore[import-untyped]
+
+    return yaml
+
+
+def yaml_safe_load(text: str) -> Any:
+    return get_yaml_compat().safe_load(text)
+
+
+def get_toml_compat() -> Any:
+    """优先使用标准库 tomllib（Python 3.11+）。"""
+    return tomllib
+
+
+def get_role_routes() -> ModuleType | None:
+    return _try_import("scripts.libs.role_routes")
+
+
+def get_role_effort_suffixes() -> frozenset[str]:
+    mod = get_role_routes()
+    if mod is not None and hasattr(mod, "EFFORT_SUFFIXES"):
+        return frozenset(mod.EFFORT_SUFFIXES)
+    return DEFAULT_EFFORT_SUFFIXES
+
+
+def get_roles_relpath() -> Path:
+    mod = get_role_routes()
+    if mod is not None and hasattr(mod, "ROLES_RELPATH"):
+        return Path(mod.ROLES_RELPATH)
+    return DEFAULT_ROLES_RELPATH
+
+
+def load_role_routes(repo_root: Path, env_base: str) -> dict[str, Any]:
+    mod = get_role_routes()
+    if mod is None:
+        raise RuntimeError("独立模式缺少宿主 role_routes 模块，无法读取角色绑定")
+    return dict(mod.load_role_routes(Path(repo_root), env_base))
+
+
+def get_role_routes_error_type() -> type[Exception]:
+    mod = get_role_routes()
+    if mod is not None and hasattr(mod, "RoleRoutesError"):
+        return mod.RoleRoutesError
+    return RuntimeError
+
+
+def get_magpie_projection() -> ModuleType | None:
+    return _try_import("scripts.libs.magpie_projection")
+
+
+def get_native_providers() -> ModuleType | None:
+    return _try_import("scripts.libs.native_providers")
+
+
+def get_usage_snapshot() -> ModuleType | None:
+    return _try_import("scripts.libs.usage_snapshot")
+
+
+def get_setup_env() -> ModuleType | None:
+    return _try_import("scripts.libs.setup_env")
+
+
+def last_setup_env() -> str | None:
+    mod = get_setup_env()
+    if mod is not None and hasattr(mod, "last_setup_env"):
+        return mod.last_setup_env()
+    state_file = Path.home() / ".local" / "share" / "dotai" / "setup-env.json"
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        val = data.get("env") if isinstance(data, dict) else None
+        return str(val).strip() if val else None
+    except (OSError, ValueError):
+        return None
+
+
+def env_is_offline(env: str) -> bool:
+    mod = _try_import("scripts.libs.env_names")
+    if mod is not None and hasattr(mod, "env_is_offline"):
+        return bool(mod.env_is_offline(env))
+    return "offline" in str(env or "").lower().split("-")
+
+
+def reject_offline_env(env: str, *, context: str = "") -> None:
+    mod = _try_import("scripts.libs.env_names")
+    if mod is not None and hasattr(mod, "reject_offline_env"):
+        mod.reject_offline_env(env)
+        return
+    if env_is_offline(env):
+        prefix = f"{context}: " if context else ""
+        raise ValueError(f"{prefix}离线环境 {env!r} 禁止访问外网 A6API")
+
+
+def notify_mac(title: str, message: str, *args: Any, **kwargs: Any) -> Any:
+    mod = _try_import("scripts.notify_mac")
+    if mod is not None and hasattr(mod, "notify"):
+        return mod.notify(title, message, *args, **kwargs)
+    if sys.platform != "darwin":
+        return False
+    safe_title = str(title).replace('"', '\\"')
+    safe_msg = str(message).replace('"', '\\"')
+    try:
+        res = subprocess.run(
+            ["osascript", "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+__all__ = [
+    "DEFAULT_EFFORT_SUFFIXES",
+    "DEFAULT_ROLES_RELPATH",
+    "env_is_offline",
+    "get_magpie_projection",
+    "get_native_providers",
+    "get_role_effort_suffixes",
+    "get_role_routes",
+    "get_role_routes_error_type",
+    "get_roles_relpath",
+    "get_setup_env",
+    "get_toml_compat",
+    "get_usage_snapshot",
+    "get_yaml_compat",
+    "last_setup_env",
+    "load_role_routes",
+    "notify_mac",
+    "reject_offline_env",
+    "yaml_safe_load",
+]

@@ -51,15 +51,7 @@ REPO_ROOT = _find_optional_repo_root(__file__)
 if REPO_ROOT is not None and str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-try:
-    from scripts.libs.yaml_compat import safe_load as _yaml_load  # noqa: E402
-except ImportError:
-    try:
-        import yaml as _pyyaml
-
-        _yaml_load = _pyyaml.safe_load
-    except ImportError:
-        _yaml_load = None  # type: ignore[assignment]
+from ._host_bridge import yaml_safe_load as _yaml_load  # noqa: E402  # type: ignore[assignment]
 
 MODELS_YML = (
     REPO_ROOT / "profiles" / "omp" / "models.yml"

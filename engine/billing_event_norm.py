@@ -1,10 +1,8 @@
-"""统一被动事件归一化与价格三栏证据引擎（从 billing_adapter.py 正交拆出）。
+"""统一被动事件归一化与价格三栏证据引擎。
 
-三个事件族只消费「已经发生的请求/响应/账单」证据，绝不为检测发探针：
-- `route_event`       ← magpie routing 日志（真实请求的路由/usage/served）
-- `charge_event`      ← 站方账单行（独立实付；settled_usd 的唯一来源）
-- `price_observation` ← relay 旁路价格元数据（只补价格，不加请求数/实付）
-- `partition_cost_usd` / `comparable_cost` / `price_evidence`：分区重算与三栏价格比对。
+三个事件族只消费已发生的证据，绝不为检测发探针：
+`route_event`（routing 日志）／`charge_event`（站方账单，settled_usd 唯一来源）／
+`price_observation`（relay 旁路价格，不增计数）。`price_evidence` 只认分区齐全的可比证据。
 """
 from __future__ import annotations
 
@@ -20,7 +18,6 @@ QUOTA_PER_USD_BALANCE = 500_000
 DEBT_MARKER = "欠"
 PRICE_GUARD_SIGNATURES = ("固定路线因价格变化而暂停",)
 
-
 def parse_other(row: dict) -> dict:
     """解析 A6API 账面行 other 字段（dict 或 JSON 字符串）。"""
     other = row.get("other")
@@ -34,10 +31,8 @@ def parse_other(row: dict) -> dict:
             return {}
     return {}
 
-
 def usd_charge(quota: int | float) -> float:
     return (quota or 0) / QUOTA_PER_USD_CHARGE
-
 
 def usd_balance(quota: int | float) -> float:
     return (quota or 0) / QUOTA_PER_USD_BALANCE
@@ -45,7 +40,6 @@ def usd_balance(quota: int | float) -> float:
 EVENT_SCHEMA_VERSION = 2
 EVENT_SOURCES = ("route_event", "charge_event", "price_observation")
 
-# 单价白名单（micros / 1M tokens）。契约 §1 固定五键；站方未暴露的保持 None，禁猜。
 PRICE_FIELDS = (
     "input_price_micros",
     "output_price_micros",
@@ -71,7 +65,6 @@ _DEFAULT_PROTOCOL = "openai"
 _INVALID = object()
 _PARTITION_KEYS = ("prompt", "completion", "cache_read", "cache_write", "cache_write_1h")
 
-
 class EventInvalid(ValueError):
     """事件非法（缺必需身份/非法数值）。reason 为英文短标识，供 invalid_event finding 记账。"""
 
@@ -90,7 +83,6 @@ class EventInvalid(ValueError):
         self.field = field
         self.source_ref = source_ref
 
-
 def _row_ref(raw: dict) -> str:
     """源行标识（只用于异常消息定位）：账单 row id / routing 原生 id|seq，全缺标 unlabeled。"""
     for key in ("id", "seq"):
@@ -99,9 +91,7 @@ def _row_ref(raw: dict) -> str:
             return f"{key}={value}"
     return "unlabeled"
 
-
 CURRENCIES = ("USD",)
-
 
 def _opt_str(value: object) -> str | None:
     """去空白字符串；空串/None → None（未知不写成 ""）。"""
@@ -109,7 +99,6 @@ def _opt_str(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
-
 
 def _check_currency(raw: dict, other: dict | None = None) -> None:
     """行内声明的币种必须 ∈ CURRENCIES；缺省视为 USD。"""
@@ -119,7 +108,6 @@ def _check_currency(raw: dict, other: dict | None = None) -> None:
         token = _opt_str(holder.get("currency"))
         if token is None or token.upper() not in CURRENCIES:
             raise EventInvalid("invalid_currency", field="currency", source_ref=_row_ref(raw))
-
 
 def _opt_int_field(value: object) -> int | None:
     """整数字段（bool 不算数；整值 float/数字字符串接受）。非法 → None。"""
@@ -135,7 +123,6 @@ def _opt_int_field(value: object) -> int | None:
             return int(text)
     return None
 
-
 def _token_value(value: object) -> int | None | object:
     """token 计数：非负整数 → int；缺值 → None；负数/小数/非数字 → _INVALID。"""
     if value is None:
@@ -150,7 +137,6 @@ def _token_value(value: object) -> int | None | object:
         return int(value) if value >= 0 else _INVALID
     return _INVALID
 
-
 def _price_value(value: object) -> float | None | object:
     """单价/金额：非负有限数（int/float 保留原类型）→ 原值；缺值 → None；非法 → _INVALID。"""
     if value is None:
@@ -163,10 +149,8 @@ def _price_value(value: object) -> float | None | object:
         return _INVALID
     return value if value >= 0 else _INVALID
 
-
 def _is_route_line(raw: object) -> bool:
     return isinstance(raw, dict) and ("conv" in raw or "usage" in raw or "tries" in raw)
-
 
 def _is_charge_line(raw: object) -> bool:
     return (
@@ -175,10 +159,8 @@ def _is_charge_line(raw: object) -> bool:
         and ("type" in raw or "quota" in raw)
     )
 
-
 def _is_price_line(raw: object) -> bool:
     return isinstance(raw, dict) and isinstance(raw.get("prices"), dict)
-
 
 def event_source_of(raw: object) -> str | None:
     """判定原始行属于哪个事件族；账本分派用，与三个 normalizer 的判定同源。"""
@@ -189,7 +171,6 @@ def event_source_of(raw: object) -> str | None:
     if _is_price_line(raw):
         return "price_observation"
     return None
-
 
 def _usage_entry(usage: object, provider: str, model: str) -> dict | None:
     """取与 cache_hit_rate.extract_cache_read 同一选取规则的 usage 条目。"""
@@ -211,7 +192,6 @@ def _usage_entry(usage: object, provider: str, model: str) -> dict | None:
         matched = usage[0]
     return matched
 
-
 MAX_ATTEMPTS = 20
 ERROR_TEXT_LIMIT = 120
 
@@ -229,13 +209,11 @@ STREAM_ERROR_MARKERS = (
 CANCEL_MARKERS = ("canceled", "cancelled")
 CLIENT_ERROR_STATUSES = frozenset({400, 404, 405, 409, 413, 422})
 
-
 def _mentions(text: str | None, markers: tuple[str, ...]) -> bool:
     if not text:
         return False
     lowered = text.lower()
     return any(marker in lowered for marker in markers)
-
 
 def _flag(value: object) -> bool | None:
     if isinstance(value, bool):
@@ -243,7 +221,6 @@ def _flag(value: object) -> bool | None:
     if isinstance(value, int) and value in (0, 1):
         return bool(value)
     return None
-
 
 def _route_attempt(attempt: object) -> dict | None:
     if not isinstance(attempt, dict):
@@ -260,7 +237,6 @@ def _route_attempt(attempt: object) -> dict | None:
         "done": done if isinstance(done, bool) else None,
     }
 
-
 def _attempt_clean(attempt: dict) -> bool:
     status = attempt["status"]
     return (
@@ -269,7 +245,6 @@ def _attempt_clean(attempt: dict) -> bool:
         and not attempt["fail"]
         and not attempt["error"]
     )
-
 
 def _route_availability(tries: object) -> dict:
     if not isinstance(tries, list):
@@ -302,7 +277,6 @@ def _route_availability(tries: object) -> dict:
             "failed_attempts": failed, "stream_error": stream_error,
             "client_cancel": client_cancel, "last_status": last_status}
 
-
 def _outcome_class(
     final_status: int | None, *, partial_failure: bool, final_ok: bool | None,
     client_cancel: bool,
@@ -322,7 +296,6 @@ def _outcome_class(
     if final_status is not None:
         return "failed"
     return "unknown"
-
 
 def normalize_route_event(raw: dict, *, event_id: str) -> dict | None:
     """routing 行 → route_event 包；非 routing 行返回 None。"""
@@ -450,7 +423,6 @@ def normalize_route_event(raw: dict, *, event_id: str) -> dict | None:
         "evidence_ref": evidence,
     }
 
-
 def normalize_charge_event(raw: dict, *, station_id: str, event_id: str) -> dict | None:
     """账单行 → charge_event 包；非账单行返回 None。"""
     if not _is_charge_line(raw):
@@ -563,7 +535,6 @@ def normalize_charge_event(raw: dict, *, station_id: str, event_id: str) -> dict
         "evidence_ref": evidence_ref,
     }
 
-
 def normalize_price_observation(raw: dict, *, event_id: str) -> dict | None:
     """relay 价格旁路行 → price_observation 包；非价格行返回 None。"""
     if not _is_price_line(raw):
@@ -611,7 +582,6 @@ def normalize_price_observation(raw: dict, *, event_id: str) -> dict | None:
         "evidence_ref": {"carrier": _opt_str(raw.get("carrier"))},
     }
 
-
 def _partition_tokens(usage: object, protocol: str) -> tuple[int, int, int, int, int] | None:
     if protocol not in PROTOCOLS:
         raise ValueError(f"未知协议: {protocol!r}（允许 {PROTOCOLS}）")
@@ -632,7 +602,6 @@ def _partition_tokens(usage: object, protocol: str) -> tuple[int, int, int, int,
     return (uncached, counts["cache_read"], counts["cache_write"],
             counts["cache_write_1h"], counts["completion"])
 
-
 def _required_price_missing(parts: tuple[int, int, int, int, int], prices: dict) -> bool:
     uncached, read, write, write_1h, output = parts
     used = (
@@ -643,7 +612,6 @@ def _required_price_missing(parts: tuple[int, int, int, int, int], prices: dict)
         (output, "output_price_micros"),
     )
     return any(prices.get(field) is None for tokens, field in used if tokens)
-
 
 def partition_cost_usd(usage: dict, prices: dict, *, protocol: str = _DEFAULT_PROTOCOL) -> float | None:
     parts = _partition_tokens(usage, protocol)
@@ -669,7 +637,6 @@ def partition_cost_usd(usage: dict, prices: dict, *, protocol: str = _DEFAULT_PR
             return None
         total += tokens * float(price)
     return total / 1e12
-
 
 def comparable_cost(
     usage: dict,
@@ -714,7 +681,6 @@ def comparable_cost(
         "protocol": protocol,
     }
 
-
 def _protocol_of(event: dict, contract: dict | None) -> str:
     if isinstance(contract, dict):
         protocol = contract.get("protocol")
@@ -726,7 +692,6 @@ def _protocol_of(event: dict, contract: dict | None) -> str:
         if isinstance(protocol, str) and protocol in PROTOCOLS:
             return protocol
     return _DEFAULT_PROTOCOL
-
 
 def _observed_at_dt(value: object) -> datetime.datetime | None:
     if isinstance(value, datetime.datetime):
@@ -756,7 +721,6 @@ def _observed_at_dt(value: object) -> datetime.datetime | None:
             return None
     return None
 
-
 def _contract_age(contract: dict, now_ts: float) -> tuple[float | None, datetime.datetime | None, float]:
     ttl: float = PRICE_EVIDENCE_TTL_S
     ttl_raw = contract.get("price_evidence_ttl_s")
@@ -767,7 +731,6 @@ def _contract_age(contract: dict, now_ts: float) -> tuple[float | None, datetime
     if observed is None:
         return None, None, ttl
     return max(now_ts - observed.timestamp(), 0.0), observed, ttl
-
 
 def price_evidence(event: dict, contract: dict | None, *, now: float | None = None) -> dict:
     """价格三栏证据（契约 §3）：reported / expected / settled 分栏，绝不合并覆盖。"""
@@ -925,7 +888,6 @@ def price_evidence(event: dict, contract: dict | None, *, now: float | None = No
         "settled_request_usd": settled_value,
         "ratio": ratio,
     }
-
 
 __all__ = [
     "BILL_PRICE_KEYS",

@@ -2,6 +2,17 @@
 """Rank channel JSON, generate the 16-model report, or solve cache break-even."""
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import json
 import sys
@@ -21,7 +32,7 @@ except ImportError:
 REPO = _find_repo_root(__file__)
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-from scripts.libs.channel_ranker import (Workload, break_even, load_channels,
+from ..channel_ranker import (Workload, break_even, load_channels,
                                        rank_channels, recommendation_markdown)
 
 

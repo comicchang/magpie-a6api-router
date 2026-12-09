@@ -43,6 +43,24 @@ NEGATED_BAIT = (
     "绝不切换", "不切换模型", "不自动切换", "不切换其他模型",
     "绝非非满血", "非量化", "不量化", "绝不以次充好", "不以次充好",
 )
+# 商家自述明确无缓存（如「无缓存」「0缓」「特价无缓」）：不可按市场中位先验估成高命中渠道
+NO_CACHE_DESCRIPTION = re.compile(
+    r"无缓存|无缓(?!冲)|0\s*缓|零缓|\bno[\s_-]?cache\b|\bzero[\s_-]?cache\b",
+    re.I,
+)
+NEGATED_NO_CACHE = ("并非无缓", "不是无缓", "非无缓", "并非0缓", "不是0缓")
+# 商家自述上游提示词注入/网页反代 UA 清洗（0 探针被动识别，直接剔除候选面）
+PROMPT_INJECT_DESCRIPTION = re.compile(
+    r"上游内置[^\n，。；;]{0,20}提示词|内置\s*\d+\s*token[^\n，。；;]{0,12}提示词|"
+    r"附带[^\n，。；;]{0,16}系统提示词|(?<![0零无不非])注入[^\n，。；;]{0,16}提示词|"
+    r"有防封提示词|anti-?ban[^\n,.]{0,20}prompt\s*inject|built-?in[^\n,.]{0,20}prompt\s*inject|"
+    r"ua\s*清洗[^\n，。；;]{0,16}模型名可能不一致|系统提示计入用量",
+    re.I,
+)
+NEGATED_PROMPT_INJECT = (
+    "禁止破限、提示词注入", "禁止提示词注入", "严禁提示词注入",
+    "0注入", "零注入", "无注入", "不注入", "非注入",
+)
 # Failure codes that fingerprint model-identity or routing problems even when a later
 # success resolved them; used for suspicion, never as identity evidence.
 IDENTITY_FAILURES = {"model_not_found", "upstream_malformed_stream_frame"}
@@ -70,11 +88,23 @@ ULTRA_HIT = .85
 # 单一源：a6api_route_pin（pin 候选/override）与 billing_autopilot.pool_candidates
 # （L1 自动腿）都从这里取，两处不允许各写一份。
 SHORT_CONTEXT_CHANNELS: dict[str, frozenset[int]] = routing_policy.load_short_context_channels()
+# 上游注入提示词渠道排除（2026-12-08 实测；用户裁定「网页反代不能被当官方 API 用」）：
+# A6API 若干 GLM 渠道（卖家自述「上游内置 200 token 提示词 / UA 清洗 / 模型名可能不一致」）
+# 实为网页/订阅号反代，会在每条请求里塞入自己的系统提示词。实测同一 13-token 请求：
+# 官方/自部署渠道 prompt_tokens = 13–37，glm-5.3 #6972 = 2198，glm-5.3-flash #6964 = 335。
+# 这类渠道会扭曲指令遵循与工具调用，且计费按被注入后的 prompt 结算；与短上下文排除同样
+# 只做候选面剔除（不记仇、不写平台黑名单），键 = 模型、值 = 渠道 id 集合。
+PROMPT_INJECTED_CHANNELS: dict[str, frozenset[int]] = routing_policy.load_prompt_injected_channels()
 
 
 def short_context_excluded(model: str) -> frozenset[int]:
     """该模型声明之外（短上下文）的渠道 id 集合；未登记模型返回空集（不猜）。"""
     return SHORT_CONTEXT_CHANNELS.get(str(model), frozenset())
+
+
+def prompt_injected_excluded(model: str) -> frozenset[int]:
+    """该模型已知上游注入提示词的渠道 id 集合；未登记模型返回空集（不猜）。"""
+    return PROMPT_INJECTED_CHANNELS.get(str(model), frozenset())
 
 
 @dataclass(frozen=True)
@@ -128,6 +158,22 @@ def bait_description(description: Any) -> bool:
     return bool(BAIT_DESCRIPTION.search(text))
 
 
+def no_cache_description(description: Any) -> bool:
+    """商家描述明确自述无缓存/0缓（如「无缓存」「0缓 0缓」「特价无缓」）。"""
+    text = str(description or "")
+    for phrase in NEGATED_NO_CACHE:
+        text = text.replace(phrase, "\u2588" * len(phrase))
+    return bool(NO_CACHE_DESCRIPTION.search(text))
+
+
+def prompt_inject_description(description: Any) -> bool:
+    """商家描述自述上游注入提示词/防封提示词/UA清洗（纯被动 0 探针识别，先屏蔽否定表述）。"""
+    text = str(description or "")
+    for phrase in NEGATED_PROMPT_INJECT:
+        text = text.replace(phrase, "\u2588" * len(phrase))
+    return bool(PROMPT_INJECT_DESCRIPTION.search(text))
+
+
 EXTREME_PRICE_BAIT_RATIO = 100.0
 EXTREME_PRICE_BAIT_MIN_REQS = 2
 # 对比挂牌价的超额结算（非绝对价格）：实结单价 ≥ 2× 自己挂牌、结算/预期 ≥4×，
@@ -174,6 +220,12 @@ def detect_bait_channels(
         except (TypeError, ValueError):
             continue
         if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
+            disabled_cids.add(cid)
+            continue
+        cs = row.get("circuit_status")
+        if row.get("circuit_blocked") is True or (
+            isinstance(cs, dict) and str(cs.get("state") or "").strip().lower() in ("cooling", "open", "half_open")
+        ):
             disabled_cids.add(cid)
             continue
         if row.get("listing_availability", 1) not in (1, True):
@@ -429,18 +481,25 @@ def cache_rate(row: dict, flags: list[str], *, prior: float | None = None) -> fl
     `prior` 显式给定时，未知证据改用该先验，而不是把“未知”当成“实测 0%”。
     评分入口 `rank_candidates` 传同模型市场中位先验；`rank_channels` 等只读报告
     调用方保持旧语义，避免展示口径突变。
+    显式零缓存（`cache_hit_state == "zero"`，即使 `cache_hit_rate_24h` 为 None）
+    或描述明确自述无缓存且缺实测数据时，直接判 0.0，绝不套用市场先验。
     """
     state, raw = row.get("cache_hit_state"), row.get("cache_hit_rate_24h")
+    if state == "zero":
+        if raw is not None and fraction(raw, "cache_hit_rate_24h") != 0:
+            raise ValueError("cache_hit_state=zero contradicts nonzero rate")
+        return 0.0
     if state in ("no_calls", "no_data") or raw is None:
+        if no_cache_description(row.get("description")):
+            flags.append("no_cache_description_assume_zero")
+            return 0.0
         if prior is None:
             flags.append("cache_rate_unknown_assume_zero")
             return 0.0
         flags.append("cache_rate_unknown_use_prior")
         return max(0.0, min(1.0, float(prior)))
     h = fraction(raw, "cache_hit_rate_24h")
-    if state == "zero" and h != 0:
-        raise ValueError("cache_hit_state=zero contradicts nonzero rate")
-    if state not in (None, "rate", "zero"):
+    if state not in (None, "rate"):
         raise ValueError(f"unknown cache_hit_state={state!r}")
     return h
 
@@ -526,6 +585,11 @@ def rank_channels(rows: list[dict], model: str, workload: Workload | None = None
         try:
             if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
                 raise ValueError("channel disabled")
+            cs = row.get("circuit_status")
+            if row.get("circuit_blocked") is True or (
+                isinstance(cs, dict) and str(cs.get("state") or "").strip().lower() in ("cooling", "open", "half_open")
+            ):
+                raise ValueError("circuit blocked")
             if row.get("listing_availability", 1) not in (1, True):
                 raise ValueError("listing unavailable")
             p, flags = prices(row)
@@ -561,8 +625,10 @@ def rank_channels(rows: list[dict], model: str, workload: Workload | None = None
                 speed = 40.0
                 flags.append("ttft_missing_neutral_speed")
             cost = effective_cost(p, h, w)
-            has_rate = row.get("cache_hit_state") not in ("no_calls", "no_data") \
+            has_rate = row.get("cache_hit_state") == "zero" or (
+                row.get("cache_hit_state") not in ("no_calls", "no_data")
                 and row.get("cache_hit_rate_24h") is not None
+            )
             eligible.append({"channel_id": cid, "supplier_id": row.get("supplier_id"),
                              "supplier": row.get("supplier_nickname") or row.get("supplier_name"),
                              "description": row.get("description") or "",
@@ -785,7 +851,8 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
       · 持续硬失败（未恢复的 `HARD_FAILURES`，见文件头）；
       · 经既有模型内基线确认的病态首字（`latency_gate.verdict == "slow"`：≥5σ **且**
         ≥2.5×同模型中位，样本条件同 `ttft_ms`）；
-      · 已登记短上下文档渠道（`SHORT_CONTEXT_CHANNELS`，承载不了 1M 上下文）。
+      · 已登记短上下文档渠道（`SHORT_CONTEXT_CHANNELS`，承载不了 1M 上下文）；
+      · 已登记上游注入提示词渠道（`PROMPT_INJECTED_CHANNELS`，网页/号池反代会改写指令）。
     缺失/旧测量/暂时冷却/证据冲突只进 `unknown`，绝不当作硬失败。
 
     排序：合格者在前、按 `score` 升序；精确并列先比 `eff_cost` 再比 `channel_id`
@@ -813,6 +880,7 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
     median_tps = stats.get("tps_median")
     tps_reliable = stats.get("tps_reliable") is True
     excluded = short_context_excluded(model)
+    injected = prompt_injected_excluded(model)
     workload = Workload()
     check_price_age = (now is not None and price_max_age_s is not None
                        and not isinstance(now, bool)
@@ -847,10 +915,19 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
                 unknown.append("price_stale")
         if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
             reasons.append("channel_disabled")
+        cs = row.get("circuit_status")
+        if row.get("circuit_blocked") is True or (
+            isinstance(cs, dict) and str(cs.get("state") or "").strip().lower() in ("cooling", "open", "half_open")
+        ):
+            reasons.append("circuit_blocked")
         if row.get("listing_availability", 1) not in (1, True):
             reasons.append("listing_unavailable")
         if channel_id in excluded:
             reasons.append("short_context_excluded")
+        if channel_id in injected:
+            reasons.append("prompt_injected_excluded")
+        if prompt_inject_description(row.get("description")):
+            reasons.append("prompt_injected_description")
         if bait_description(row.get("description")):
             reasons.append("bait_or_cross_model_description")
         failure = str(row.get("last_failure_code") or "")
@@ -869,7 +946,7 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
             try:
                 h = cache_rate(row, [], prior=cache_prior)
                 if (shrink_cache
-                        and row.get("cache_hit_state") not in ("no_calls", "no_data")
+                        and row.get("cache_hit_state") not in ("no_calls", "no_data", "zero")
                         and row.get("cache_hit_rate_24h") is not None):
                     n = row.get("sample_count")
                     if (isinstance(n, (int, float)) and not isinstance(n, bool)
@@ -908,8 +985,9 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
             unknown.append("tps")
         elif not tps_reliable:
             unknown.append("tps_baseline")
-        if (row.get("cache_hit_state") in ("no_calls", "no_data")
-                or row.get("cache_hit_rate_24h") is None):
+        if (row.get("cache_hit_state") != "zero"
+                and (row.get("cache_hit_state") in ("no_calls", "no_data")
+                     or row.get("cache_hit_rate_24h") is None)):
             unknown.append("cache_rate")
         eff = effective_cost(p, h, workload) if p is not None and h is not None else None
         ttft_factor = latency_gate.ttft_factor(ttft_value, median_ttft)

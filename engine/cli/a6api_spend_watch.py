@@ -81,6 +81,17 @@ A6API_CONSOLE_SESSION）。告警时 osascript 弹通知（--quiet 关闭）。
 
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import contextlib
 import datetime
@@ -114,12 +125,12 @@ if str(REPO_ROOT) not in sys.path:
 
 # 缓存命中门槛的唯一真源（scripts/a6api_route_pin.CACHE_FLOORS）：本模块的 cache /
 # collapse 分支③ 只从它派生，绝不自持数值常量（门槛由池地板覆盖，见 route_pin 注释）。
-from scripts import a6api_route_pin as route_pin  # noqa: E402
+from . import a6api_route_pin as route_pin  # noqa: E402
 
 # 分析范围的唯一真源（models.yml 的 A6API 模型表）与两级取数的账户级 stat 端点。
 # 单向依赖：a6api_scope 不 import 本模块（见其 docstring），故可直接模块级导入。
-from scripts.libs import a6api_scope  # noqa: E402
-from scripts.routing._plugin_engine import load_engine_module as _load_engine_module  # noqa: E402
+from .. import a6api_scope  # noqa: E402
+from .. import load_engine_module as _load_engine_module  # noqa: E402
 
 _http = _load_engine_module("a6api_http")
 _accounts_mod = _load_engine_module("a6api_accounts")
@@ -1128,7 +1139,7 @@ def persist_balance_snapshot(balance_usd: float | None, *,
     """
     if balance_usd is None:
         return None
-    from scripts.libs import billing_events as be  # 延迟导入：与账本目录解析同源
+    from .. import billing_events as be  # 延迟导入：与账本目录解析同源
 
     target = be.state_dir() / "balance_snapshot.json"
     doc: dict = {}
@@ -1173,8 +1184,8 @@ def persist_charge_snapshot(
     去重并入既有行（保序截断至最新 `max_rows` 条），既不清空当天较早行、也不覆盖其它站点条目。
     原子写（tmp + rename，0600）。
     """
-    from scripts.libs import billing_events as be
-    from scripts import a6api_status as _status_mod
+    from .. import billing_events as be
+    from . import a6api_status as _status_mod
 
     target = be.state_dir() / "charge_snapshot.json"
     doc: dict = {}
@@ -1260,6 +1271,12 @@ def notify(alerts: list[dict]) -> bool:
     """
     title = "A6API 用量巡检告警"
     text = "; ".join(a["msg"] for a in alerts)[:200]
+    url = os.environ.get("A6API_CONSOLE_URL", "https://cf.a6api.net/")
+    try:
+        from .._host_bridge import notify_mac as _mac_notify
+        return _mac_notify(title, text, url=url, group="a6api-spend")
+    except Exception:
+        pass
     try:
         proc = subprocess.run(
             ["osascript", "-e",
@@ -1524,7 +1541,7 @@ def main(argv: list[str] | None = None) -> int:
                 # lazy 档（§3.5 双档）：只跑统一成本守卫、只查窗口内活跃模型（用户裁定
                 # 「只检测最近几分钟在用的模型」）；预算族/烧速/余额告警永不 lazy，留全量档。
                 # 2026-11-18：窗口行同样只拉我们的模型（每模型 model_name 过滤，不再全站逐页）。
-                from scripts.libs import billing_adapter as ba  # 延迟导入破环（ba 顶层 import 本模块）
+                from .. import billing_adapter as ba  # 延迟导入破环（ba 顶层 import 本模块）
 
                 since_ts = now_ts - args.tail_window_min * 60
                 window_start = since_ts

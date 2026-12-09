@@ -27,6 +27,17 @@
 
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import json
 import sys
@@ -48,7 +59,7 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:      # 支持直接 `python3 scripts/route_candidates.py`
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.libs import route_catalog  # noqa: E402  （路径注入后再导入，仓库惯例）
+from .. import route_catalog  # noqa: E402  （路径注入后再导入，仓库惯例）
 
 
 def _load_json(path: Path):
@@ -60,8 +71,8 @@ def _load_json(path: Path):
 
 def ledger_inputs(state_dir, *, now: float) -> dict:
     """本地只读证据：事件账本 + 余额快照 + 实测渠道命中（缺一项就降级为 unknown）。"""
-    from scripts import a6api_route_pin as route_pin
-    from scripts.libs.billing_events import EventLedger, state_dir as resolve_state_dir
+    from . import a6api_route_pin as route_pin
+    from ..billing_events import EventLedger, state_dir as resolve_state_dir
 
     root = resolve_state_dir(state_dir)
     notes: list[str] = []
@@ -82,9 +93,9 @@ def ledger_inputs(state_dir, *, now: float) -> dict:
 def _env_name(explicit: str | None) -> str:
     if explicit:
         return explicit
-    from scripts.libs import setup_env
+    from .._host_bridge import last_setup_env
 
-    return setup_env.last_setup_env()
+    return last_setup_env()
 
 
 def _summary(report: dict, *, published: dict | None = None) -> dict:

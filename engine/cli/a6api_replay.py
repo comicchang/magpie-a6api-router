@@ -19,6 +19,17 @@ balance 告警；balance/debt 的真实触发由 fixture 内 debt 行驱动）�
 
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import datetime
 import json
@@ -40,7 +51,7 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.a6api_spend_watch import (  # noqa: E402
+from .a6api_spend_watch import (  # noqa: E402
     DEFAULT_THRESHOLDS,
     alert_keys,
     evaluate,

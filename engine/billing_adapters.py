@@ -1,21 +1,12 @@
-"""站适配器：A6API 特有内部逻辑与普通中转站通用逻辑的**唯一分叉点**。
-
-三层架构（用户 2026-11-15 裁定，详见 `docs/billing-guard.md`）：
-
-| 层 | 模块 | 职责 | 禁止 |
-|---|---|---|---|
-| 采集器 collector | `billing_adapter` / `billing_events` / runner 的本地读取 | 把 routing / 账单 / 价格旁路 / 余额快照归一成统一事件包 | 决策、写控制面、发探针 |
-| 核心算法 core | `billing_guard`（证据+gate）、`billing_autopilot.plan_layers`（层序规划） | 纯判据 → 动作提案/拒绝 | 网络、setup、写模板 |
-| 执行器 executor | `billing_switch`、`execute_l1` / `execute_switches`、applier、circuits 发布 | 唯一写面（模板/电路/站方控制） | 改变判据 |
+"""站适配器：A6API 特有内部逻辑与普通中转站通用逻辑的唯一分叉点。
 
 适配器只回答三个问题，不承载检测或写入：
 1. 这个站支持哪些维度（渠道池 / 供货商 / 控制台凭据 / 渠道健康门）；
 2. 这条市场快照行是否健康（能否作为 L1 自动 pin 候选）；
-3. 站级身份如何归一到 registry uid（A6API 的 channel 属于 a6api 站，不是外部中转站）。
+3. 站级身份如何归一到 registry uid（A6API 的 channel 属于 a6api 站）。
 
-普通中转站（jiji / bytecat / humanwill / chuanapi / a6api 之外的按量站）只有
-station/provider/model 三级；它们永远走 L2/L3 换路与 L4 精确电路，**不会**被要求提供
-渠道池或控制台凭据——这是把 A6API 特殊逻辑隔离出去的意义。
+普通中转站只有 station/provider/model 三级，永远走 L2/L3 换路与 L4 精确电路，不会被
+要求提供渠道池或控制台凭据——这是把 A6API 特殊逻辑隔离出去的意义。
 """
 from __future__ import annotations
 
@@ -94,9 +85,8 @@ _CACHE: dict[str, StationAdapter] = {A6API_STATION: _A6API}
 
 
 def adapter_for(station_id: str | None, fallback: dict | None = None) -> StationAdapter:
-    """站 id → 适配器（进程内缓存）。
+    """站 id → 适配器（进程内缓存）；fallback 只用于声明未知站的能力。
 
-    `fallback` 只用于声明未知站的能力（`stations.<id>.channel_pool=true` 等）——
     未声明的一律按通用中转站处理，绝不把 A6API 的渠道语义套到别人身上。
     """
     sid = str(station_id or "").strip().lower()

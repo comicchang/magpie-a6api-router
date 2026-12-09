@@ -8,6 +8,17 @@
 """
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import json
 import os
@@ -30,8 +41,10 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.libs import yaml_compat as yaml
-from scripts.libs.channel_fingerprint import (
+from .._host_bridge import get_yaml_compat as _get_yaml_compat
+
+yaml = _get_yaml_compat()
+from ..channel_fingerprint import (
     PROBES,
     DEFAULT_LEDGER_PATH,
     is_suspicious,

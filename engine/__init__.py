@@ -1,9 +1,18 @@
 """A6API Router Python 路由优化与账单防护引擎包（支持独立安装与 dotai 仓库模式）。"""
 from __future__ import annotations
 
+import importlib
 import os
 from collections.abc import Mapping
 from pathlib import Path
+from types import ModuleType
+
+
+def load_engine_module(name: str) -> ModuleType:
+    """包内加载同级引擎模块（不依赖外部宿主加载器，支持独立运行与 dotai 嵌入双模式）。"""
+    if not name or not name.isidentifier():
+        raise ValueError(f"非法引擎模块名: {name!r}")
+    return importlib.import_module(f".{name}", __name__)
 
 
 def find_plugin_root(start: str | Path | None = None) -> Path:
@@ -46,10 +55,14 @@ def find_optional_repo_root(
         cur = Path(start).resolve()
     if cur.is_file():
         cur = cur.parent
+    fallback: Path | None = None
     for candidate in (cur, *cur.parents):
         if (candidate / "profiles" / "components.json").is_file():
-            return candidate
-    return None
+            if (candidate / "scripts" / "setup.py").is_file():
+                return candidate
+            if fallback is None:
+                fallback = candidate
+    return fallback
 
 
 def find_repo_root(
@@ -69,4 +82,9 @@ def find_repo_root(
     )
 
 
-__all__ = ["find_optional_repo_root", "find_plugin_root", "find_repo_root"]
+__all__ = [
+    "find_optional_repo_root",
+    "find_plugin_root",
+    "find_repo_root",
+    "load_engine_module",
+]

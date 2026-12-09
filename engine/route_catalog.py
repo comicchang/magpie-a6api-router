@@ -1,54 +1,16 @@
 #!/usr/bin/env python3
 """route_catalog — 候选路由目录（统一账单控制 / 亲和负载均衡 · 契约一）。
-
-职责（单一实现，绝不第二份）：
-
-1. 把**本地**证据收敛成候选路由目录：A6API 渠道快照、换路回退表、生成路由
-   （`magpie/generated/<env>/routes.json`）、`profiles/omp/models.yml` 注册价目、
-   余额快照、价目观测事件、实测渠道命中、订阅声明（`profiles/magpie/subscriptions.json`
-   + `plugins.json` auth 插件 + `docs/providers.md` 登记的 OpenCode Go）；
-2. 按 canonical model + **兼容请求类**排序（复用 `channel_ranker` 的
-   `prices`/`effective_cost`/`reliability`/`Workload`/`DEFAULT_WEIGHTS`/`short_context_excluded`
-   数学，绝不重写），产出 `selectable` / `observable_only` / `unavailable` 分类与精确
-   `exclusion_reasons`；
-3. 原子发布 `<state-dir>/route-candidates.json`（revision 严格递增；`route_id` 重复 ⇒
-   发布中止并保留上一份）；
-4. 给出清单报告：每个已配置付费 provider / 订阅（含被排除者）、覆盖段（哪些客户端路由
-   经共享 Magpie 网关、哪些绕开）、registry 价目 vs 本地存档证据的**漂移（只报告）**、
-   A6API 三宽度（推荐 / 平台合格 / 本地可选）。
-
-**只读、零网络、零凭据**：目的地与凭据只经既有生成路由与注册表解析；本模块不发明
-endpoint、不读 API key、不写平台/控制台。
-
-state dir 唯一真值 = 预算账本目录（`billing_events.state_dir`：显式 override >
-`MAGPIE_BILLING_STATE_DIR` > `BILLING_GUARD_STATE_DIR` > `~/.local/share/dotai/billing-guard`；
-`billing_budget._resolve_state_dir` 就是同一个函数对象）。读方可再用 env
-`DOTAI_ROUTE_CANDIDATES_PATH` 覆盖路径。
-
-分类语义（硬口径）：
-
-- `unavailable`：**已证**不能派发——能力不足/协议不符、hold/quarantine/deny/circuit、
-  余额 ≤ 0、relay 明确不承载。
-- `observable_only`：证据不足**但未被证伪**——价目/余额/质量证据缺失或过期、配置价不是
-  观测证据、relay 承载缺键、质量门不过、越出规划成本边界、订阅无逐模型授权证据、
-  A6API 计费上限未证。
-- `selectable`：证据齐全、过全部门，且落在该模型规划成本边界（第 5 便宜合格报价）内的
-  前 ≤5 名。
-
-**未知一律不当作合格**：没有「缺键 = 兼容」「未声明 = 免费缓存」这类放宽。契约 schema 里
-不可空的能力/质量/价目字段在「无证据」时写 `0`/`False` 占位，并由同名 `exclusion_reasons`
-（`capability_*_unknown` / `quality_unknown` / `tariff_missing` …）显式标注 —— 读者必须先看
-分类与原因，绝不能把占位 0 读成「已声明为 0」或「免费」。同理 `freshness.*_at` 与
-`tariff.observed_at` 在「没有该族证据」时写 `null`（绝不用别的族的时间冒充）。
-
-可计费上限 = **价目上限 ∧ 可计费尝试上限**，两者缺一都不是合格条目：
-`control == "endpoint"`（可控单目标）由派发实现保证「一个入站请求最多一次上游上行」，
-尝试上限 = 1；`control == "opaque_pool"`（A6API 这类不透明池）的**平台内**派发/计费次数
-来自平台计费日志的自报值：`<state-dir>/charge_snapshot.json` 的
-`stations.a6api.rows[].other.attempt_count`（窗口 30 天、有效样本 ≥20 行才认；上限取窗口内
-最大值，合理性区间 1..8）。样本不足/无快照/行全解析失败 ⇒ 未证，只能 `observable_only`
-+ `exclusion_reasons=["opaque_bound_unproven"]`，报告面用 `attempt_bound_evidence`/
-`bound_gap` 说明缺的是哪一条证据。绝不拿常量 1 冒充证据。
+职责：把本地证据（渠道快照/回退表/生成 routes.json/models.yml/余额/价目观测/实测命中/
+订阅声明）收敛成候选目录，按 canonical model + 兼容请求类排序（复用 channel_ranker 数学），
+产出 selectable/observable_only/unavailable 与 exclusion_reasons，原子发布
+<state-dir>/route-candidates.json（revision 严格递增；route_id 重复 ⇒ 中止并保留上一份）。
+只读、零网络、零凭据；state dir 唯一真值 = 预算账本目录（billing_events.state_dir，读方
+可用 DOTAI_ROUTE_CANDIDATES_PATH 覆盖）。
+分类：unavailable = 已证不能派发；observable_only = 证据不足但未被证伪；selectable =
+证据齐全、过全部门且落在规划成本边界（第 5 便宜合格报价）内的前 ≤5 名。
+未知一律不当作合格：缺证据的能力/质量/价目写 0/False 占位并由 exclusion_reasons 标注，
+绝不能把占位 0 读成「已声明为 0」或「免费」；可计费上限 = 价目上限 ∧ 尝试上限（未证
+→ observable_only，绝不拿常量 1 冒充）。
 """
 
 from __future__ import annotations
@@ -78,13 +40,15 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.libs import billing_autopilot  # noqa: E402
-from scripts.libs.billing_events import state_dir as ledger_state_dir  # noqa: E402
-from scripts.libs.cache_hit_rate import file_lock  # noqa: E402
-from scripts.libs.channel_ranker import (DEFAULT_WEIGHTS, DuplicateChannelRows, Workload,  # noqa: E402
+from . import billing_autopilot  # noqa: E402
+from .billing_events import state_dir as ledger_state_dir  # noqa: E402
+from .cache_hit_rate import file_lock  # noqa: E402
+from .channel_ranker import (DEFAULT_WEIGHTS, DuplicateChannelRows, Workload,  # noqa: E402
                                          load_channel_rows, prices, rank_channels,
                                          short_context_excluded)
-from scripts.libs import yaml_compat as yaml  # noqa: E402
+from ._host_bridge import get_yaml_compat as _get_yaml_compat  # noqa: E402
+
+yaml = _get_yaml_compat()
 
 # 快照发布、节流单调读取、新鲜度判定与清单报告已抽离至 catalog_publish.py。
 from .catalog_publish import (
@@ -139,8 +103,8 @@ INTERNAL_STATIONS = frozenset({"mify", "mify-home"})
 # 排；价格永远不参与跨站排名。表由各环境 modelRoles 与生成路由的承载面归纳：
 #   work     内网主场景：mify（Mify/Mify-mimo/anthropic/ppio）全部角色；外部仅设计师
 #   worklite 内网场景 + a6api 作业面：mify 优先，作业面按角色绑定 a6api
-#   wfh      mify 场景固定 + codex 默认（订阅层）+ a6api 作业面
-#   home     无内网：mify-home（付费同源）+ codex 默认（订阅层）+ a6api 作业面；
+#   wfh      mify 场景固定 + a6api 默认与作业面
+#   home     无内网：mify-home（付费同源）+ a6api 默认与作业面；
 #            `mify` 不在 home 列表里（内网不可达），出现也只排最后、绝不优先
 SCENARIO_STATION_PRIORITY = {
     "work": ("mify", "a6api", "humanwill", "jiji", "bytecat", "chuanapi",
@@ -199,7 +163,6 @@ MIFY_RMB_PER_USD = 7.18   # docs/pricing-evidence/README.md 换算口径
 A6API_STATION = "a6api"
 
 
-# ---------------------------------------------------------------- 基础助手
 
 _INVISIBLE = "\u200b\u200c\u200d\u2060\ufeff\u00a0\u3000"
 
@@ -207,8 +170,7 @@ _INVISIBLE = "\u200b\u200c\u200d\u2060\ufeff\u00a0\u3000"
 def _text(value) -> str | None:
     """去空白字符串；空串/None/纯不可见字符 → None。
 
-    零宽字符/BOM/NBSP/全角空格一并视作空白：它们一旦留在身份串里就会造出「看起来一样、
-    比较却不相等」的 route_id，去重与别名校验会同时失真。
+    零宽/BOM/NBSP/全角空格一并视作空白（否则会造出「看起来一样、比较却不等」的 route_id）。
     """
     if value is None:
         return None
@@ -224,10 +186,9 @@ def _num(value) -> float | None:
 
 
 def _valid_attempt_bound(value) -> int | None:
-    """可计费尝试上限的合理区间：1..8 的整数；其余（bool/float/字符串/越界）一律 None。
+    """可计费尝试上限的合理区间：1..8 的整数；其余一律 None。
 
-    证据面与读方各自校验同一个区间：发布面按它算 `attempt_bound`，网关/适配器按它判
-    「这条快照能不能给不透明池做预算乘子」。越界值不截断到边界——那会把异常值伪装成证据。
+    发布面与网关各自校验同一区间；越界值不截断到边界（否则异常值会被伪装成证据）。
     """
     if isinstance(value, bool) or not isinstance(value, int):
         return None
@@ -254,10 +215,9 @@ def _slug(text) -> str:
 
 
 def route_id_for(station_id, provider_id, wire, account_alias, channel_id=None) -> str:
-    """契约一的 route_id：`station--provider--wire--account_alias[--ch<id>]`。
+    """契约一的 route_id：station--provider--wire--account_alias[--ch<id>]。
 
-    渠道段**只在渠道可被证实为可选路时**出现（A6API 现行 no-pin 政策下渠道不可选，
-    因此不出现）。账号别名恒为非秘密标识（按量 = provider 块名，订阅 = 订阅 provider 键）。
+    渠道段只在渠道可被证实为可选路时出现；账号别名恒为非秘密标识。
     """
     parts = [_slug(station_id), _slug(provider_id), _slug(wire), _slug(account_alias)]
     if channel_id is not None:
@@ -277,10 +237,9 @@ ROUTE_FAILURE_TTL_S = 3600
 
 def load_balance_failures(state_dir=None, *, now=None,
                           ttl_s: float = BALANCE_FAILURE_TTL_S) -> dict[str, dict]:
-    """`<state-dir>/balance-failures.jsonl` → {station_id: 最新一条新鲜记录}。
+    """<state-dir>/balance-failures.jsonl → {station_id: 最新一条新鲜记录}。
 
-    账本由 relay（`profiles/magpie/relay-plugin/provider.mjs`）在真实上游 402/403 +
-    余额措辞时追加；读方只认 TTL 内的条目，缺档/坏行/过期一律忽略（零副作用、绝不抛）。
+    由 relay 在真实上游 402/403 时追加；只认 TTL 内条目，缺档/坏行/过期一律忽略。
     """
     path = Path(ledger_state_dir(state_dir)) / BALANCE_FAILURES_NAME
     now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
@@ -369,7 +328,6 @@ def _load_yaml(path) -> dict:
     return doc if isinstance(doc, dict) else {}
 
 
-# ---------------------------------------------------------------- 站/模型映射
 
 def _station_of(fallback: dict) -> dict:
     """provider 块名 → 站 uid（回退表 `stations.<sid>.provider_ids` 唯一真源）。"""
@@ -402,16 +360,10 @@ class ModelGroupInvalid(ValueError):
     """`model_groups` 声明不自洽：目录构建**报错**（fail-closed），绝不猜归属。"""
 
 def pool_model_map(decl) -> dict:
-    """`model_groups` 声明 → `{成员模型: 池名}`（组键自身也是成员）。
+    """model_groups 声明 → {成员模型: 池名}（组键自身也是成员）。
 
-    声明形状（`profiles/omp/billing-route-fallback.json` 顶层独立键）：
-    `{"<组名>": ["<成员>", ...]}`；成员也可写成单个字符串。
-
-    自洽校验（任一违反即 `ModelGroupInvalid`，**不降级**为「忽略该组」——静默忽略会让
-    候选池悄悄变窄，正是本机制要消灭的故障）：
-    - 声明必须是对象，组名必须是非空字符串，成员必须是非空字符串（或字符串数组）；
-    - 组内重复成员归一（同组重复无害）；
-    - **同一模型不得跨组**（含组名与组名的碰撞）：池归属唯一，两组合并后的语义无从推断。
+    形状 {组名: [成员...]}；任一违反（非对象/空名/跨组）即 ModelGroupInvalid，绝不降级为
+    「忽略该组」（静默忽略会让候选池悄悄变窄）。同一模型不得跨组：池归属必须唯一。
     """
     if decl is None:
         return {}
@@ -478,10 +430,9 @@ BALANCE_STATION_ALIASES = {
 
 
 def _balance_map(doc) -> dict:
-    """余额快照 → `{站: {at, usd}}`（`usd` 未知保持 None，绝不当 0）。
+    """余额快照 → {站: {at, usd}}（usd 未知保持 None，绝不当 0）。
 
-    两种形态都认：整份档 `{"stations": {...}}`（`balance_snapshot.json`）与已解析成
-    `{站: entry}` 的映射（runner 的 `snapshot_stations()` 结果）。
+    两种形态都认：整份档 {"stations": {...}} 与已解析的 {站: entry} 映射。
     """
     out: dict[str, dict] = {}
     if not isinstance(doc, dict):
@@ -499,10 +450,9 @@ def _balance_map(doc) -> dict:
 
 
 def _measured(report) -> tuple[dict, dict]:
-    """实测命中报告（`a6api_route_pin.measured_hit_evidence` 形态）→ (hits, samples)。
+    """实测命中报告（measured_hit_evidence 形态）→ (hits, samples)。
 
-    只认 (model, channel) 级「同渠道 24h 实测」证据：其它形态（扁平 floats、面板声明
-    命中）一律返回空 —— 契约要求「仅同渠道实测 ≥20 样本」，声明值/跨渠道聚合绝不算数。
+    只认 (model, channel) 级同渠道 24h 实测；扁平 floats/面板声明值/跨渠道聚合一律不算。
     """
     if not isinstance(report, dict):
         return {}, {}
@@ -521,12 +471,10 @@ def _measured(report) -> tuple[dict, dict]:
 
 
 def _price_observations(events) -> dict:
-    """价目观测事件 → `{(station, model): 行}` 与 `{(station, provider, model): 行}`。
+    """价目观测事件 → {(station, model): 行} 与 {(station, provider, model): 行}。
 
-    与 `a6api_billing_guard.observation_price_rows` 同一口径：只吃 `price_observation`
-    与 `charge_event.reported_prices` 两族的**真实实测**（配置价族 `source=configured`
-    不是观测证据，一律跳过）；input/output 缺一即整行不出（半价不是更弱的证据，是错误
-    的证据）；同槽只留最新 `observed_at`。
+    与 observation_price_rows 同口径：只吃真实实测（configured 跳过）；input/output 缺一即
+    整行不出（半价是错误证据）；同槽只留最新 observed_at。
     """
     by_station: dict[tuple[str, str], dict] = {}
     by_provider: dict[tuple[str, str, str], dict] = {}
@@ -571,7 +519,6 @@ def _price_observations(events) -> dict:
     return {"by_station": by_station, "by_provider": by_provider}
 
 
-# ---------------------------------------------------------------- 能力/证据行
 
 def _cap_bool(value) -> bool | None:
     if isinstance(value, bool):
@@ -610,9 +557,8 @@ def _capabilities(item: dict, *, protocol: str | None) -> dict:
 def _required_envelopes(models_doc: dict, fallback: dict) -> dict:
     """canonical model → 必需能力包线（该模型注册声明，池必须服务得了的最大请求）。
 
-    没有 per-request 选择器的前提下，池里任何一条路都必须能承载**该模型自己声明的**
-    上下文/输出/模态；否则长请求会被静默截断（`SHORT_CONTEXT_CHANNELS` 同一条裁定）。
-    缺声明的字段保持 None = 未知（调用方据此只标 `requirement_*_unknown`，绝不猜）。
+    池里任何一路都必须承载该模型自己声明的上下文/输出/模态，否则长请求会被静默截断；
+    缺声明保持 None（只标 requirement_*_unknown，绝不猜）。
     """
     out: dict[str, dict] = {}
     providers = (models_doc or {}).get("providers") or {}
@@ -634,12 +580,10 @@ def _required_envelopes(models_doc: dict, fallback: dict) -> dict:
 
 
 def _relay_map(routes: list) -> dict:
-    """生成路由 → `{(站 uid, 模型名): True}`；生成物里没有这条路由 ⇒ 缺键（unknown）。
+    """生成路由 → {(站 uid, 模型名): True}；生成物里没有这条路由 ⇒ 缺键（unknown）。
 
-    只投影生成物里真实存在的按量路由。`private: true`（内网私有域模型）**照常投影**：
-    私有是数据域属性，不改变「这条路由经共享 Magpie 网关承载」这一事实——把它排除会让
-    整批内网模型永远 relay_coverage_missing。订阅路由仍不投影（订阅按量面语义不同）。
-    缺键绝不写 False 冒充「不可用」——unavailable 只给**已证**不承载的结论。
+    只投影真实存在的按量路由；private 照常投影（数据域属性不改变承载事实）。订阅不投影。
+    缺键绝不写 False 冒充「不可用」——unavailable 只给已证不承载的结论。
     """
     out: dict[tuple[str, str], bool] = {}
     for row in routes or ():
@@ -664,10 +608,9 @@ def _blocked_reasons(denylist, model: str) -> list[str]:
 
 
 def _quality_profile(route_events, fallback: dict, now: float, sid, pid, model) -> dict:
-    """质量画像：复用 `billing_autopilot.target_quality`（单一实现，不另算一套）。
+    """质量画像：复用 billing_autopilot.target_quality（单一实现，不另算一套）。
 
-    内部失败尝试按 `outcome_class=failed` 计入成功率分母；客户端取消单独计数（绝不进
-    分母）——与 runner 质量门同一口径。
+    失败尝试计入分母，客户端取消单独计数（绝不进分母），与 runner 质量门同口径。
     """
     ctx = {"usage": route_events, "fallback": fallback, "now": now}
     profile = billing_autopilot.target_quality(ctx, sid, pid, model, now=now,
@@ -703,8 +646,7 @@ def _configured_tariff(item: dict, *, sid: str, pid: str, model: str, observed_a
                        observations: dict) -> dict:
     """价目证据优先级：真实观测（station/provider/model 精确）> 配置价（非观测证据）。
 
-    配置价的 `source="configured"`，分类阶段会被标 `tariff_source_configured`：配置锚只
-    解释价目，**不是**「价格被观测过」的证据（§3.1 同一纪律）。
+    配置锚只解释价目，不是「价格被观测过」的证据，分类阶段标 tariff_source_configured。
     """
     obs = observations.get("by_provider", {}).get((sid, pid, model)) \
         or observations.get("by_station", {}).get((sid, model))
@@ -735,36 +677,26 @@ def _configured_tariff(item: dict, *, sid: str, pid: str, model: str, observed_a
             "source": "configured", "observed_at": observed_at}
 
 
-# ---------------------------------------------------------------- env 组合闸
 
 class OfflineEnvRejected(RuntimeError):
     """非法离线组合（env 名显式 offline 而 location 不是 work）。
 
-    库面**绝不 `sys.exit`**：`route_catalog` 的调用方既有 CLI 也有常驻 runner
-    （`a6api_billing_guard` 用 `except Exception` 记录「目录本轮失败」而不打断防护链路），
-    SystemExit 会穿透 `except Exception` 直接杀掉 tick。故闸抛普通异常，退出码由 CLI 决定。
+    库面绝不 sys.exit：SystemExit 会穿透调用方的 except Exception 杀掉 runner tick；
+    故闸抛普通异常，退出码由 CLI 决定。
     """
 
 
 def refuse_offline_env(env) -> None:
-    """非法离线组合闸：显式 offline 且 location 不是 work ⇒ 抛 `OfflineEnvRejected`。
+    """非法离线组合闸：显式 offline 且 location 不是 work ⇒ 抛 OfflineEnvRejected。
 
-    候选目录是「按 env 投影的运行时路由」清单：`home-offline-gui` 这类组合没有对应的运行时
-    投影（setup 预检同样拒绝它），继续 build/publish 只会发布一份永远无人消费的快照，把
-    选择器指向一个不存在的能力档。`work-offline-gui`（离线唯一合法档）与所有非 offline 名
-    照常放行。
-
-    判定复用既有文法，绝不新写解析、也绝不探测连通性（本目录契约是零网络只读）：
-    - 「显式 offline」= `magpie_projection.env_is_offline`（文法唯一真源 =
-      `scripts.libs.env_names`，只认三段式 `LOCATION-(online|offline)-(gui|nogui|devtools)`；
-      简写的连通性由 setup 预检负责，`last_setup_env()` 记录里能被判非法的只可能是显式三段名）；
-    - 「offline 档只与 work 组合」与拒绝文案 = `orchestrator.reject_offline_env`
-      （它先打 stderr 再 `SystemExit(2)`，此处只把退出转成异常，文案/文法零复制）。
+    这类组合没有运行时投影，继续 build/publish 只会发布永远无人消费的快照。
+    判定复用既有文法（env_is_offline / orchestrator.reject_offline_env），不新写解析、
+    不探测连通性；只把 SystemExit 转成异常，文案/文法零复制。
     """
     name = str(env or "").strip()
     if not name:
         return                     # 未指定/空 env：不构成组合，交给调用方处理
-    from scripts.libs.env_names import env_is_offline, reject_offline_env
+    from ._host_bridge import env_is_offline, reject_offline_env
 
     if not env_is_offline(name):
         return
@@ -774,17 +706,12 @@ def refuse_offline_env(env) -> None:
         raise OfflineEnvRejected(f"offline 档只支持 work profile（env={name!r}）") from exc
 
 
-# ---------------------------------------------------------------- 输入收集
 
 def _identity_channel_rows(rows: list[dict]) -> tuple[list[dict], int]:
-    """→ (有渠道身份的行, 无身份行数)。**排序/派生门槛/计费上限的唯一合法输入**。
+    """→ (有渠道身份的行, 无身份行数)；排序/派生门槛/计费上限的唯一合法输入。
 
-    渠道快照里的无 `channel_id` 行是**跨站挂牌行**（market 面：只承载别站观测价，见
-    `channel_ranker.load_channel_rows` 的 docstring），它们没有渠道身份，进不了任何
-    「按渠道排序/取上限」的判定：`rank_channels` 用 `row["channel_id"]` 建索引，直接喂
-    这类行会抛未处理的 `KeyError`（`channel_ranker.py` 的 `cid = row["channel_id"]`），
-    一条挂牌行就能让整份 A6API 诊断面连同目录构建一起失败。判定与
-    `channel_ranker.load_channels` 完全一致（`channel_id` 为 str/int），不再另写一套形状。
+    无 channel_id 行是跨站挂牌行（market 面），喂给 rank_channels 会抛 KeyError 拖垮整份
+    诊断面。判定与 channel_ranker.load_channels 一致（channel_id 为 str/int）。
     """
     kept = [r for r in rows if isinstance(r.get("channel_id"), (str, int))]
     return kept, len(rows) - len(kept)
@@ -801,10 +728,8 @@ def collect_inputs(*, now=None, env: str | None = None, models_doc: dict | None 
                    state_dir=None) -> dict:
     """本地证据 → 候选证据行 + 清单/覆盖/漂移/A6API 诊断（零网络、零凭据）。
 
-    所有输入都可注入（测试与 runner 复用同一份已读证据）；缺省按仓库默认路径只读加载。
-    `state_dir` 只用于读 `<state-dir>/charge_snapshot.json` 的 A6API 尝试上限证据
-    （缺省 = 预算账本目录，与快照/账本同源）。
-    返回 `{"rows", "inventory_only", "coverage", "drift", "a6api", "required", "notes"}`。
+    所有输入都可注入；state_dir 只用于读 charge_snapshot.json 的尝试上限证据。
+    返回 {rows, inventory_only, coverage, drift, a6api, required, notes}。
     """
     # 非法离线组合（`home-offline-gui` 等）在读任何证据、派生任何行之前就拒绝：没有运行时
     # 投影这个 env，产出只能是误导性的清单/快照。`work-offline-gui` 与非 offline 名照常。
@@ -997,10 +922,9 @@ ARCHIVE_FILES = {
 
 
 def _drift_archive(models_doc, root) -> list[dict]:
-    """每个已配置 provider 的**存档证据**面：有档 / 可比 / 不可比原因（只报告）。
+    """每个已配置 provider 的存档证据面：有档 / 可比 / 不可比原因（只报告）。
 
-    「不可比」不是因为没证据，而是本地存档的计价面（分组倍率/时段倍率/JS 内嵌表）
-    与 registry 的单一挂牌价不构成一一映射——硬比会产出成百条假漂移，比不报更糟。
+    计价面（分组/时段倍率/内嵌表）与 registry 挂牌价不构成一一映射，硬比会产出假漂移。
     """
     out: list[dict] = []
     providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
@@ -1019,36 +943,14 @@ def _drift_archive(models_doc, root) -> list[dict]:
     return out
 
 
-# ---------------------------------------------------------------- A6API（不透明单目标）
 
 def _a6api_attempt_evidence(state_dir, now_ts) -> dict:
     """平台自报的可计费尝试上限（不透明池 bound 的另一半：价目上限 ∧ 尝试上限）。
 
-    证据 = `<state-dir>/charge_snapshot.json` 的 `stations.a6api.rows[]`：每行 `other`（JSON
-    字符串，容错解析）里的 `attempt_count`（平台自报派发次数）。判定口径：
-
-    - 窗口 = 30 天，按**行自身**的 `created_at`（epoch 秒；不是 `imported_at`）。attempt
-      语义是平台的稳定行为，快照由用户显式导入，7 天窗口会在两次导入间隔里让 A6API 无谓
-      退回 observable_only。窗口外的行整行忽略（不是本窗口的证据，也不算缺）。
-    - 有效样本下限 20 行：只数带合法 `attempt_count`（1..8 整数）**且可归窗**的行；
-      缺字段/不可解析/越界的行，以及**没有 `created_at` 因而无法归窗**的行（市场 listing
-      行就是这种形态）进 `missing` 计数，**绝不替缺失行补 1**（那正是把「未知」当成
-      「已证 1 次」）。
-    - `attempt_bound` = 窗口内有效行的**最大值**（实测：当前快照 300 条有效行里 `attempt_count`
-      1 有 102 条、2 有 198 条 ⇒ bound = 2，平台内部确实会重试派发并计费）。平台以后加更多
-      内部重试时它会自动变大，不需要改代码。
-
-    方向的正确性不依赖窗口长短：若平台在证据之后新增更多内部重试，实测单请求结算越过预留下限
-    时，账本只追写 `request_incident` **审计行**（扣款越界这条事实必须落账可审计）。**请求级
-    预算准入已于 2026-11-19 撤除**：`route_blocked` 只剩历史原因分类/观测标签（拒绝范围表里
-    的死键），不阻断任何新准入——新证据只能靠下一次构建重算（见下一段），旧证据靠条目级
-    TTL 自然退化。
-
-    发布面**每次构建都重算**这份证据：条目发布后随价目 24h TTL 自然退化，超过窗口的旧证据
-    不会无限期放行（重新发布时 bound 自动消失 ⇒ 退回 observable_only）。
-
-    无快照/行数不足/全部行读不出有效值 ⇒ 未证（`attempt_bound=None` + `gap`），调用方只能
-    `observable_only`；这是「未知一律不当合格」的直接推论。
+    证据 = charge_snapshot.json 的 stations.a6api.rows[].other.attempt_count。窗口 30 天按
+    行自身 created_at；有效样本 ≥20 行；bound = 窗口内最大值（1..8）。缺字段/不可解析/
+    越界/无法归窗的行进 missing，绝不替缺失行补 1。每次构建都重算，旧证据随 TTL 退化。
+    无快照/样本不足/全读不出 ⇒ 未证（attempt_bound=None + gap），只能 observable_only。
     """
     path = Path(ledger_state_dir(state_dir)) / CHARGE_SNAPSHOT_NAME
     doc = _load_json(path)
@@ -1094,15 +996,10 @@ def _a6api_attempt_evidence(state_dir, now_ts) -> dict:
 
 def _a6api_diagnostics(channel_rows, models_doc, fallback, hits, denylist,
                        peak_profile, notes, attempt=None) -> dict:
-    """A6API 逐模型三宽度诊断：推荐（我方 ≤10 ID）/ 平台合格（`derive_pool_gates`）。
+    """A6API 逐模型三宽度诊断：推荐（我方 ≤10 ID）/ 平台合格（derive_pool_gates）。
 
-    只读：平台池策略的派生结果只作**预览**，本模块绝不写平台（no-pin 政策不变）。
-    推荐面复用 `a6api_route_pin.rank_pin_candidates`（同一排序源），合格渠道集复用
-    `derive_pool_gates`（同一门槛派生源）——两处都不另算一套。
-
-    `attempt` = `collect_inputs` 算过**一次**的平台计费日志证据（`_a6api_attempt_evidence`，
-    所有模型共用同一份样本窗：attempt 是平台行为，不随模型变化）。未注入时按「无证据」
-    处理（未证），绝不臆造一个界。
+    只读预览，绝不写平台；推荐面复用 rank_pin_candidates、合格集复用 derive_pool_gates。
+    attempt 是全模型共用一次的计费日志证据；未注入按未证处理，绝不臆造上界。
     """
     attempt = attempt if isinstance(attempt, dict) else {}
     try:
@@ -1157,16 +1054,11 @@ def _a6api_diagnostics(channel_rows, models_doc, fallback, hits, denylist,
 
 def _a6api_ceiling(channel_rows, model, *, candidates, platform_eligible, peak_profile,
                    route_pin) -> dict:
-    """不透明目标的**计费上限**：可达价目逐字段最大值 × 24h 最坏峰谷倍率。
+    """不透明目标的计费上限：可达价目逐字段最大值 × 24h 最坏峰谷倍率。
 
-    可达集口径（2026-11-19 复核更正）：`platform_eligible` 是 `derive_pool_gates` 的
-    **提案集**（只收紧、apply 之前不生效），因此它 ⊆ 平台当前生效门槛下的可达集；用它取
-    最大值得到的是**下界**而非上界。故 `basis` 如实写 `platform_pool_gates(proposed)`，
-    并在需要更宽口径时退到 `ranked_candidates`（`tier_note` 同步）。逐字段取最大值后再乘
-    该渠道 24h 最坏倍率：峰时翻倍的线路不因非峰便宜而低估上界。
-
-    任何**可达行**价目不可评 ⇒ 上限**未证**（`tariff=None` + `gap`），绝不拿其余行冒充
-    「全平台上限」。没有任何可达渠道 ⇒ 同样未证，调用方只能 observable_only。
+    platform_eligible 是提案集（⊆ 生效可达集），故 basis 如实写 platform_pool_gates(proposed)，
+    更宽口径退到 ranked_candidates。任何可达行价目不可评/无可达渠道 ⇒ 未证（tariff=None
+    + gap），绝不拿其余行冒充全平台上限。
     """
     by_cid = {int(r["channel_id"]): r for r in channel_rows
               if r.get("channel_id") is not None}
@@ -1211,12 +1103,10 @@ def _a6api_ceiling(channel_rows, model, *, candidates, platform_eligible, peak_p
 
 
 def _opaque_bound_proven(diag: dict) -> bool:
-    """不透明路的「可计费上限已证」= 价目上限 ∧ **平台内可计费尝试上限**。
+    """不透明路的「可计费上限已证」= 价目上限 ∧ 平台内可计费尝试上限。
 
-    尝试上限必须同时给出**合法值**（1..8 整数）与 `attempt_bound_proven` 标记：只有标记
-    没有值是伪造面（证据与标记同源产出，见 `_a6api_attempt_evidence`）；只有值没有标记
-    同样不算（分类面要能独立复核这条证据）。两者齐备时 `_gate_membership` 不再打
-    `opaque_bound_unproven`，该行才可能进 selectable。
+    尝试上限必须同时有合法值（1..8 整数）与 attempt_bound_proven 标记（同源产出）；缺一
+    即不算，_gate_membership 会打 opaque_bound_unproven，该行只能 observable_only。
     """
     return (bool(diag.get("ceiling"))
             and diag.get("attempt_bound_proven") is True
@@ -1227,10 +1117,8 @@ def _a6api_rows(diagnostics, models_doc, fallback, quality_for, balance_map,
                 relay_state, denylist) -> list[dict]:
     """A6API 不透明目标 → 每 canonical model 一条证据行（no-pin，单目标）。
 
-    `bound_proven` 必须同时有价目上限与**平台内可计费尝试上限**证据（见
-    `_opaque_bound_proven`）。未证 ⇒ 该行只能 observable_only（`opaque_bound_unproven`），
-    A6API 只 shadow、不 enforce；证出 ⇒ 发布 route 带 `attempt_bound`（预算乘子），
-    未证时该字段写 null（绝不用常量 1 冒充）。
+    未证 ⇒ 只能 observable_only，A6API 只 shadow 不 enforce；证出 ⇒ 发布 route 带
+    attempt_bound（预算乘子），未证写 null（绝不用常量 1 冒充）。
     """
     rows: list[dict] = []
     providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
@@ -1261,15 +1149,13 @@ def _a6api_rows(diagnostics, models_doc, fallback, quality_for, balance_map,
     return rows
 
 
-# ---------------------------------------------------------------- 订阅（fallback 层）
 
 def _subscription_rows(subscriptions, plugins, routes, quality_for, notes
                        ) -> tuple[list[dict], list[dict]]:
     """订阅面 → (证据行, 仅清单条目)。
 
-    逐模型**正向证据** = 生成路由里存在该订阅 provider 的该模型（`subscription: true`
-    且 `upstream == magpieProvider`）。缺证据 ⇒ `no_model_entitlement_evidence`；
-    配额超额语义未知 ⇒ `quota_overage_unproven`（`overage_enforced` 写 null，绝不猜）。
+    正向证据 = 生成路由里存在该订阅 provider 的该模型；缺证据 → no_model_entitlement_evidence，
+    配额语义未知 → quota_overage_unproven（overage_enforced 写 null）。
     """
     rows: list[dict] = []
     inventory_only: list[dict] = []
@@ -1343,7 +1229,6 @@ def _subscription_rows(subscriptions, plugins, routes, quality_for, notes
     return rows, inventory_only
 
 
-# ---------------------------------------------------------------- 覆盖 / 漂移
 
 def _env_base(env: str | None) -> str | None:
     text = _text(env)
@@ -1351,14 +1236,10 @@ def _env_base(env: str | None) -> str | None:
 
 
 def _coverage(*, env, routes, root, routes_path=None, generated_dir=None) -> dict:
-    """已配置客户端路由 → 经共享 Magpie 网关 / 绕开（集中表 + 生成路由 manifest 推导）。
+    """已配置客户端路由 → 经共享 Magpie 网关 / 绕开（集中表 + 生成路由推导）。
 
-    判据只有一条：该绑定在生成 `routes.json` 里有没有对应行（`source` =
-    `profiles/omp/roles.yml#<locator>`）。有行 = 该请求会进 Magpie（因此受 relay 面
-    保护）；无行 = 绕开网关（直连 provider，账单守卫看不见它的流量）。
-    绑定真源 = roles.yml 集中表（`load_role_routes` 合并 common + envs.<base>，完整
-    locator 为键；四个 config 模板不再是角色绑定读取源）；缺 env（env=None）时无有效
-    绑定可对账。
+    判据：该绑定在生成 routes.json 里有没有对应行（source = roles.yml#<locator>）。
+    有行 = 受 relay 面保护；无行 = 绕开（账单守卫看不见）。绑定真源 = roles.yml 集中表。
     """
     base = _env_base(env)
     sources = {str(row.get("source")) for row in routes or ()}
@@ -1366,7 +1247,9 @@ def _coverage(*, env, routes, root, routes_path=None, generated_dir=None) -> dic
     bypass: list[dict] = []
     bindings: list[tuple[str, str]] = []
     if base:
-        from scripts.libs.role_routes import ROLES_RELPATH, load_role_routes
+        from ._host_bridge import get_roles_relpath, load_role_routes
+
+        ROLES_RELPATH = get_roles_relpath()
 
         for locator, value in sorted(load_role_routes(Path(root), base).items()):
             bindings.append((locator, value))
@@ -1399,18 +1282,17 @@ _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
 
 def _client_endpoints(root) -> list[dict]:
-    """Codex/Claude CLI 的 provider 端点（`base_url`）→ 覆盖条目（带 `local_gateway`）。
+    """Codex/Claude CLI 的 provider 端点（base_url）→ 覆盖条目（带 local_gateway）。
 
-    只读配置文本，绝不读凭据字段：`profiles/codex/config.toml` 的
-    `model_providers.<name>.base_url`、`profiles/claude/settings.json` 的
-    `env.ANTHROPIC_BASE_URL`/`ANTHROPIC_API_URL`。端点解析不出 → 记为绕开（宁可少报
-    覆盖，也不谎称受保护）。
+    只读配置文本、绝不读凭据字段；端点解析不出 → 记为绕开（宁可少报覆盖，不谎称受保护）。
     """
     out: list[dict] = []
     toml_path = Path(root) / "profiles/codex/config.toml"
     if toml_path.exists():
         try:
-            from scripts.libs import toml_compat as tomllib
+            from ._host_bridge import get_toml_compat
+
+            tomllib = get_toml_compat()
 
             doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, ImportError) as _exc:   # 坏档 = 无证据
@@ -1464,14 +1346,10 @@ def _gateway_state(url) -> bool | None:
 
 
 def _drift(models_doc, channel_rows, root, notes) -> list[dict]:
-    """registry 价目 vs 本地存档证据的漂移（**只报告，绝不修改**）。
+    """registry 价目 vs 本地存档证据的漂移（只报告，绝不修改）。
 
-    可比证据只有两族（其余站点在本地没有可复算的归一价，显式记为不可比而不是猜）：
-    · A6API：渠道快照每行自带的 `official_price`（官方价目存档，USD/1M µUSD）；
-      **注意口径**：registry 的 A6API 价是「按量渠道参考价」，official 是厂商官方挂牌价，
-      两者本来就不同量级 ⇒ 这里的差异是**口径差**而不是账目错误。
-    · Mify*：`docs/mify-models-pricing.json`（RMB/1M ÷7.18）。
-    每条都带 `basis`，读者必须先看口径再谈漂移。
+    可比只有两族：A6API 的 official_price（厂商挂牌价，与按量参考价是口径差不是账错）与
+    Mify* 的 docs/mify-models-pricing.json（RMB/1M ÷7.18）。每条带 basis，先看口径再谈漂移。
     """
     out: list[dict] = []
     providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
@@ -1552,7 +1430,6 @@ def _drift(models_doc, channel_rows, root, notes) -> list[dict]:
     return out
 
 
-# ---------------------------------------------------------------- 分类
 
 def _add_reason(bucket: list[str], reason: str) -> None:
     if reason and reason not in bucket:
@@ -1560,11 +1437,10 @@ def _add_reason(bucket: list[str], reason: str) -> None:
 
 
 def _gate_capabilities(route, raw_caps: dict, required: dict, *, hard, soft, gap) -> None:
-    """§3.0 能力门：必需字段双端显式；可选字段只在需求面声明后约束。
+    """能力门：必需字段双端显式；可选字段只在需求面声明后约束。
 
-    必需 = `protocol`/`images`/`context_window`/`max_output`（缺就只提案）；可选 =
-    `tools`/`effort`/`privacy`，只有需求面声明了才约束目标（未声明 ⇒ 不约束，也不因
-    目标缺口而失格）。
+    必需 = protocol/images/context_window/max_output（缺就只提案）；可选 = tools/effort/
+    privacy（未声明不约束，也不因目标缺口失格）。
     """
     for field in ("context_window", "max_output", "images"):
         if raw_caps.get(field) is None:
@@ -1865,9 +1741,8 @@ def _entry(row: dict, *, now: float, policy: dict, required: dict,
 def _class_key(entry: dict) -> tuple:
     """兼容请求类：计费类型 / 协议 / 隐私域不同的路不可比（绝不跨类打分）。
 
-    能力差异（上下文/输出/模态/工具/effort）**不由队列拆分**承担——那会把同价同协议的
-    路拆成互不可比的碎片；它由 §3.0 能力门（`capability_*` 硬/软原因）逐条裁决。
-    订阅必须与按量分队列：订阅只作 fallback 层，绝不占用主池「前 ≤5」的名额。
+    能力差异由能力门逐条裁决，不由队列拆分承担（否则同价同协议会被拆成碎片）；
+    订阅必须与按量分队列，绝不占主池「前 ≤5」名额。
     """
     route = entry["route"]
     # 协议不进队列键（用户裁定 2026-11-20）：跨协议同模型可比、可入同一池；同协议只是
@@ -1876,13 +1751,10 @@ def _class_key(entry: dict) -> tuple:
 
 
 def _adaptive_width(costs: list[float]) -> int:
-    """top N + 范围阈值定池宽（用户裁定 2026-11-20）。
+    """top N + 范围阈值定池宽：取最低 N 条为基准，再把价格在第 N 条 ×(1+band) 以内的
+    合格报价一并纳入（同价段整段展开而非被 N 截断），再按硬上限截断。
 
-    规则：取成本最低的 N 条作为基准宽度，再把成本落在「第 N 条价格 ×(1+band)」以内的
-    全部合格报价一并纳入（大量站点卡在相同相似价格时，池子按整段展开而不是被 N 截断）；
-    展开后按硬上限截断。绝不为凑数纳入超过阈值的贵路。
-
-    返回宽度；调用方按「场景分层 → 评分」排序取前 width 条。
+    绝不为凑数纳入超过阈值的贵路；调用方按「场景分层 → 评分」排序取前 width 条。
     """
     top = sorted(float(c) for c in costs)
     if not top:
@@ -1925,8 +1797,7 @@ def _rank_cohort(cohort: list[dict], *, model: str, class_key: tuple, workload,
                  weights: dict | None, env=None) -> dict:
     """一个 (pool_model, 兼容类) 队列：场景分层 → 层内评分 → 按价格分布定宽。
 
-    `model` 是**池名**（`pool_model`）；组内成员的 `canonical_model` 各自保留，列在
-    `canonical_models` 里（读方据此知道这个池由哪些登记身份组成）。
+    model 是池名；组内成员各自的 canonical_model 列在 canonical_models 里。
     """
     pool = {"pool_model": model,
             "canonical_model": model,
@@ -2004,16 +1875,11 @@ def build_snapshot(rows: list[dict], *, now=None, policy: dict | None = None,
                    workload=None, weights: dict | None = None,
                    required: dict | None = None, env=None,
                    model_groups=None, state_dir=None) -> dict:
-    """证据行 → `{"routes": [...], "pools": [...]}`（除余额账本外零 IO、零写盘）。
+    """证据行 → {"routes": [...], "pools": [...]}（除余额账本外零 IO、零写盘）。
 
-    `model_groups` = `billing-route-fallback.json` 的顶层 `model_groups` **原始声明**
-    （`{组名: [成员...]}`）。池分组、ranker 输入与 `pool_thin` 计数一律按 `pool_model`；
-    能力包线（`required`）仍按**成员自己的** `canonical_model` 查——组只放宽「同池竞争」，
-    绝不把一条路的能力要求换成组的能力要求。声明不自洽 ⇒ `ModelGroupInvalid`（fail-closed）。
-
-    `state_dir` 显式给出时只读 `<state-dir>/balance-failures.jsonl`：TTL 内有真实上游
-    余额拒绝的站，全部路由按硬排除 `balance_observed_upstream` 处理（绝不派发到已空账
-    的站）。缺省 `None` = 纯函数路径（测试/纯渲染不隐式读本机状态）。
+    池分组/ranker/pool_thin 按 pool_model，能力包线仍按成员自己的 canonical_model 查（组
+    只放宽同池竞争）。state_dir 给出时读 balance-failures.jsonl，TTL 内有上游余额拒绝的站
+    全部硬排除 balance_observed_upstream；None = 纯函数路径（不隐式读本机状态）。
     """
     now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
     pol = policy if isinstance(policy, dict) else billing_autopilot.DEFAULT_LAYER_POLICY
@@ -2067,10 +1933,7 @@ def build_snapshot(rows: list[dict], *, now=None, policy: dict | None = None,
 
 def build_catalog(*, now=None, policy=None, workload=None, weights=None,
                   **collect_kwargs) -> dict:
-    """收集 → 分类/排序 → 报告（**不发布**）。
-
-    `collect_kwargs` 原样透传 `collect_inputs`（含 `state_dir`：A6API 尝试上限证据源）。
-    """
+    """收集 → 分类/排序 → 报告（不发布）：collect_kwargs 原样透传 collect_inputs。"""
     now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
     inputs = collect_inputs(now=now_ts, **collect_kwargs)
     built = build_snapshot(inputs["rows"], now=now_ts, policy=policy,
@@ -2089,11 +1952,10 @@ def build_catalog(*, now=None, policy=None, workload=None, weights=None,
 
 def build_and_publish(*, now=None, state_dir=None, path=None, reset_revision: bool = False,
                       allow_revision_drop: bool = False, **kwargs) -> dict:
-    """收集 → 构建 → 发布；返回 `{"status", "revision", "path", "catalog", "report"}`。
+    """收集 → 构建 → 发布；返回 {"status", "revision", "path", "catalog", "report"}。
 
-    `state_dir` 同时用于发布落点与 A6API 尝试上限证据（`charge_snapshot.json` 同目录）：
-    读的账本目录与写的快照目录必须是同一个，否则「拿谁的证据估谁的预算」就说不清。
-    发布失败**绝不影响调用方本轮**（runner 只记日志并保留上一份快照）。
+    state_dir 同时用于发布落点与尝试上限证据（读的账本目录与写的快照目录必须同一个）。
+    发布失败绝不影响调用方本轮（runner 只记日志并保留上一份）。
     """
     now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
     catalog = build_catalog(now=now_ts, state_dir=state_dir, **kwargs)

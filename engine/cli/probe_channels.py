@@ -2,6 +2,17 @@
 """Plan, run and compare paired model/cache probes. All conclusions UNVERIFIED."""
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import datetime as dt
 import json
@@ -29,8 +40,8 @@ except ImportError:
 REPO = _find_repo_root(__file__)
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-from scripts.libs.channel_ranker import number
-from scripts.libs.model_probe import (PROBE_IDS, SYSTEM, analyze, build_request, digest,
+from ..channel_ranker import number
+from ..model_probe import (PROBE_IDS, SYSTEM, analyze, build_request, digest,
                                      grade, make_probes, parse_response)
 
 RESERVED_BODY = {"model", "messages", "system", "temperature", "stream", "max_tokens", "max_completion_tokens"}

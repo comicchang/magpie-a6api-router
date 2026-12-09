@@ -13,7 +13,7 @@
 - /v1/models 的模型集合不是价格或分组依据（kiro=awsq 同模型集不同倍率实证）。
 
 用法（库）：
-    from scripts.libs.station_adapters import STATIONS, fetch_billing, normalize_newapi_pricing
+    from .station_adapters import STATIONS, fetch_billing, normalize_newapi_pricing
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ Fetcher = Callable[[str, dict[str, str]], tuple[int, str]]
 
 @dataclass(frozen=True)
 class StationSpec:
-    """一行一档的站点能力登记（能力档位 A/B/C/D 见 docs/relay-plugin-exec-plan.md §2）。"""
+    """一行一档的站点能力登记（能力档位 A/B/C/D 见 docs/providers.md）。"""
 
     id: str
     name: str
@@ -196,8 +196,8 @@ STATIONS: dict[str, StationSpec] = {
             notes="内网边界：管道只在本机/内网跑；余额 API UNLOCATED",
             billing_protocol="unsupported",
             billing_note=(
-                "Mify 余额/用量 API UNLOCATED：查证范围内仅有 /v1/prices、/v1/models 与 SSO 价格面"
-                "（llm.mioffice.cn/api/v1/model/prices/gateway，浏览器 SSO），无 sk- key 可用的余额读面；"
+                "Mify 余额/用量 API UNLOCATED：查证范围内仅有 /v1/prices、/v1/models 与内部网关 SSO 价格面，"
+                "无 sk- key 可用的余额读面；"
                 "查证范围内无 OpenAI /v1/dashboard/billing 支持证据，故不再向该端点发请求"
             ),
         ),

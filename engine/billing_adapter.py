@@ -186,24 +186,6 @@ class Readback:
 
 
 @runtime_checkable
-class BillingAdapter(Protocol):
-    caps: AdapterCaps
-    min_poll_interval_s: int
-
-    # —— 数据面 ——
-    def fetch_ledger_tail(self, since_min: int) -> tuple[list[NormRow], bool]: ...
-    def fetch_ledger(self, since_day: int) -> tuple[list[NormRow], bool]: ...
-    def fetch_balance(self) -> BalanceView: ...
-    def fetch_market(self, model: str) -> list[ChannelView]: ...
-    def probe_model_identity(self, channel: int) -> dict | None: ...
-
-    # —— 站方操作面（plan→apply→GET 读回断言；E2/E3/E4 执行闸在调用方）——
-    def set_pool_params(self, model: str, params: dict) -> Readback: ...
-    def switch_channel(self, model: str, channel: int, on: bool) -> Readback: ...
-    def station_block(self, model: str, on: bool) -> Readback: ...
-
-
-@runtime_checkable
 class ManualPoolProtocol(Protocol):
     """手动/混合自管路由池操作协议（跨模块与开源适配层稳定契约）。
 
@@ -331,9 +313,9 @@ def load_contract_anchor(models_yml: str, provider: str = "A6API") -> dict[str, 
     """
     from pathlib import Path as _Path
 
-    from scripts.libs import yaml_compat
+    from ._host_bridge import yaml_safe_load
 
-    data = yaml_compat.safe_load(_Path(models_yml).read_text(encoding="utf-8"))
+    data = yaml_safe_load(_Path(models_yml).read_text(encoding="utf-8"))
     models = (((data or {}).get("providers") or {}).get(provider) or {}).get("models") or []
     anchor: dict[str, int | None] = {}
     for m in models:

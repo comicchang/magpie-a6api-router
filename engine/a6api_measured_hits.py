@@ -8,8 +8,8 @@ from __future__ import annotations
 import time
 from typing import Any, overload
 
-from scripts.libs import cache_hit_rate
-from scripts.libs.channel_ranker import number
+from . import cache_hit_rate
+from .channel_ranker import number
 
 MEASURED_HIT_STATION = "a6api"
 MEASURED_HIT_PROTOCOL = "openai"
@@ -239,7 +239,7 @@ def load_measured_hits(models=None, *, state_dir=None, routing_dir=None,
                     "protocol": MEASURED_HIT_PROTOCOL,
                     "station": MEASURED_HIT_STATION, "events": 0}
     try:
-        from scripts.libs.billing_events import EventLedger  # 惰性
+        from .billing_events import EventLedger  # 惰性
     except (ImportError, ValueError) as exc:
         report["notes"].append(f"事件账本不可用（{type(exc).__name__}: {exc}）；"
                                "实测命中回填跳过")

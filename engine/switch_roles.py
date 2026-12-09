@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import re
 
-from scripts.libs.role_routes import EFFORT_SUFFIXES as ROLE_EFFORT_SUFFIXES
+from ._host_bridge import get_role_effort_suffixes as _get_role_effort_suffixes
+
+ROLE_EFFORT_SUFFIXES = _get_role_effort_suffixes()
 
 # 绑定定位面（契约 §4.3）：modelRoles.<name>（role）与 <parent>.agentModelOverrides.<name>
 LOCATOR_KINDS = ("role", "agent")
@@ -341,7 +343,7 @@ def _roles_update_binding(
     text: str, env_base: str, locator: str, new_value: str, *, roles_apply_fn=_roles_apply
 ):
     """roles.yml 绑定改写（**结构化键更新**）→ (new_text, old_effective)。"""
-    from scripts.libs.yaml_compat import safe_load
+    from ._host_bridge import yaml_safe_load as safe_load
 
     try:
         doc = safe_load(text) or {}

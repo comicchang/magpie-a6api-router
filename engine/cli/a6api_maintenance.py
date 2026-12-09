@@ -33,6 +33,7 @@ route-peak 30min）。收口成**一个**定时任务后，由本模块按各阶
 | route-log-health| `a6api_log_health.py --json`                                | 900s                        | 读（A6API 错误日志 + 真实消费首字慢渠道聚合） |
 | route-latency   | `a6api_quarantine.py latency-guard [--apply]`               | 1800s                       | **写：病态慢渠道封禁与匿名恢复自动解封** |
 | route-bait      | `a6api_quarantine.py bait-guard [--apply]`                  | 1800s                       | **写：挂羊头卖狗肉/钓鱼渠道全市场扫描封禁** |
+| route-prompt-inject | `a6api_quarantine.py prompt-inject-guard [--apply]` | 1800s | **写：纯旁路提示词注入巡检（市场描述+真实流量膨胀，零主动请求）** |
 | pricing-drift / skills-refresh / a6api-channels / station-models | 见阶段表 | 每日 / 2h | 本地证据与仓库跟踪文件 |
 
 **没有任何隐式写路径**：旧链路「route-plan 报 findings 就注入一个 route-apply」已删除，
@@ -82,6 +83,17 @@ deprecation）。`route-quarantine` / `route-unblock` 保持退役（`a6api_quar
 
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import contextlib
 import datetime
@@ -117,8 +129,8 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.libs import a6api_scope  # noqa: E402
-from scripts.routing._plugin_engine import load_engine_module as _load_engine_module  # noqa: E402
+from .. import a6api_scope  # noqa: E402
+from .. import load_engine_module as _load_engine_module  # noqa: E402
 
 _accounts_mod = _load_engine_module("a6api_accounts")
 _score_cache_mod = _load_engine_module("a6api_score_cache")
@@ -144,7 +156,7 @@ DEFAULT_RETRY_AFTER_S = 300  # 429/503 未给 Retry-After 时的退避
 APPLY_STATE_KEY = "route-members"  # 沿用 state.json 既有条目记成员写状态机，不建第二套台账
 #: 平台写阶段（2026-11-26 用户裁定：定期慢渠道封禁 route-latency + 挂羊头卖狗肉封禁 route-bait 随总开关带 --apply；
 #: route-members 仍为唯一成员增删入口）。
-WRITE_STAGES: tuple[str, ...] = ("route-latency", "route-bait")
+WRITE_STAGES: tuple[str, ...] = ("route-latency", "route-bait", "route-prompt-inject")
 #: 失败阶段的有界退避重试间隔（秒）：避免瞬时故障后长间隔阶段（如 a6api-channels 7200s）静默沉睡数小时。
 ERROR_RETRY_BACKOFF_S: tuple[int, ...] = (120, 300, 600)
 #: A6API 连通性告警阈值（2026-11-26 用户裁定）：
@@ -153,7 +165,7 @@ NET_FAIL_NOTIFY_THRESHOLD = 3
 NET_STATE_KEY = "_net"
 REMOTE_A6API_STAGES: frozenset[str] = frozenset({
     "a6api-channels", "spend-watch", "peak-profile", "route-plan",
-    "route-health", "route-log-health", "route-latency", "route-bait", "route-members",
+    "route-health", "route-log-health", "route-latency", "route-bait", "route-prompt-inject", "route-members",
 })
 NET_ERROR_MARKERS = (
     "网络错误", "SSL", "URLError", "handshake", "Connection reset", "EOF occurred",
@@ -203,9 +215,9 @@ STAGES: tuple[dict, ...] = (
     # 无 apply 面；失败按 findings/error 外显，绝不写站方。
     {"name": "provider-status", "script": "scripts/provider_status.py",
      "args": ["--json", "--write-snapshot"], "interval_s": 900, "timeout_s": 180},
-    # The dedicated A6API writer: resolves the active account, refreshes the
-    # dashboard snapshot and writes the balance/charge/usage cards. Ten minutes
-    # keeps the page's "local snapshot age" from going stale for days.
+    # A6API 主卡/看板快照的唯一写者：按当前活跃账号刷新 catalog/token/market，
+    # 并写 balance/charge/usage 快照。10 分钟节奏保证页面顶部「本地快照」不再
+    # 停在几天前；`provider-status` 已跳过 a6api，避免用默认账号覆盖活跃账号读数。
     {"name": "a6api-status", "script": "scripts/a6api_status.py",
      "args": ["--json", "--write-snapshot", "--write-status-snapshot"], "interval_s": 600, "timeout_s": 180},
     # 只读诊断（900s）：只报范围/自检/逐模型动作清单，**绝不触达写**。
@@ -256,6 +268,12 @@ STAGES: tuple[dict, ...] = (
     # 堵住 1-micro 钓鱼渠道穿透 Strategy B max_ratio=0.0001 自动池；受 DOTAI_A6_ROUTE_APPLY 控制。
     {"name": "route-bait", "script": "scripts/a6api_quarantine.py",
      "args": ["bait-guard"], "interval_s": 1800, "timeout_s": 180},
+    # 网页/号池反代提示词注入纯旁路巡检（零主动请求、零非流式探针）：
+    # 只消费市场快照描述自述 + 真实流量 observations-a6api-*.jsonl prompt 膨胀，
+    # 连续 2 轮确认后平台级 disable（auto-prompt-inject:v1），--apply 由写侧总开关控制。
+    {"name": "route-prompt-inject", "script": "scripts/a6api_quarantine.py",
+     "args": ["prompt-inject-guard"],
+     "interval_s": 1800, "timeout_s": 120},
     # 价格/模型列表漂移巡检（2026-11-20 新增，规格 docs/model-refresh-spec.md R1）：
     # A 类站匿名拉取 + 证据归档（实测 2s），只出提案、不改 registry；登录态站
     # （Jiji/KeyVia/ByteCat/ChuanAPI）仍按 skill §2 浏览器手工，本阶段只报降级档。
@@ -279,10 +297,6 @@ STAGES: tuple[dict, ...] = (
     {"name": "station-models", "script": "scripts/station_models_sync.py",
      "args": [], "interval_s": 86400, "timeout_s": 180},
 )
-
-# Standalone builds only run stages whose entrypoint exists in this repository.
-# The dotai workspace additionally ships pricing/skill/station sync stages.
-STAGES = tuple(stage for stage in STAGES if (REPO_ROOT / stage["script"]).is_file())
 
 # exit code → 阶段状态；未列出的（≥2）一律 error。
 EXIT_STATUS = {0: "ok", 1: "findings"}
@@ -1180,6 +1194,8 @@ def _summary_of(stage: str, stdout: str) -> dict:
         # 池模式/成员证据（文本标记 + 机器可读 `pool_mode` 字段，见 pool_evidence）：
         # 写门、快速修复与读回都只读这一份，绝不从其它地方猜模式。
         return {"evidence": pool_evidence(text, ours=our_models_set()), "tail": tail}
+    if stage == "route-prompt-inject":
+        return _prompt_inject_summary(text, tail)
     payload = _json_doc(text)
     if not payload:
         return {"tail": tail}
@@ -1207,10 +1223,55 @@ def _summary_of(stage: str, stdout: str) -> dict:
     return {}
 
 
+_PROMPT_INJECT_BLOCKED_LINE_RE = re.compile(
+    r"^\s*\[已拉黑-本轮\]\s+(?P<model>\S+)\s+#(?P<cid>\d+)\s+prompt=(?P<tokens>\d+)\s*$"
+)
+_PROMPT_INJECT_SUMMARY_RE = re.compile(
+    r"prompt-inject-guard:\s+models=(?P<models>\d+)\s+probed=(?P<probed>\d+)\s+"
+    r"flagged=(?P<flagged>\d+)\s+pending=(?P<pending>\d+)\s+"
+    r"blocked=(?P<blocked>\d+)\s+mode=(?P<mode>\S+)"
+)
+
+
+def _prompt_inject_summary(text: str, tail: str) -> dict[str, Any]:
+    """解析 `prompt-inject-guard` stdout，抽出本轮新拉黑渠道与告警。"""
+    blocked_items: list[dict[str, Any]] = []
+    alerts: list[dict[str, Any]] = []
+    stats: dict[str, Any] = {}
+    for line in text.splitlines():
+        m_blk = _PROMPT_INJECT_BLOCKED_LINE_RE.match(line)
+        if m_blk:
+            model = m_blk.group("model")
+            cid = int(m_blk.group("cid"))
+            tokens = int(m_blk.group("tokens"))
+            blocked_items.append({
+                "model": model,
+                "channel_id": cid,
+                "prompt_tokens": tokens,
+            })
+            alerts.append({
+                "kind": "prompt_inject_blocked",
+                "key": f"{model}#{cid}",
+                "msg": f"已自动拉黑提示词注入渠道 {model} #{cid}（prompt={tokens} tokens）",
+            })
+            continue
+        m_sum = _PROMPT_INJECT_SUMMARY_RE.search(line)
+        if m_sum:
+            stats = {
+                "models": int(m_sum.group("models")),
+                "probed": int(m_sum.group("probed")),
+                "flagged": int(m_sum.group("flagged")),
+                "pending": int(m_sum.group("pending")),
+                "blocked": int(m_sum.group("blocked")),
+                "mode": m_sum.group("mode"),
+            }
+    return {"tail": tail, "blocked_items": blocked_items, "alerts": alerts, **stats}
+
+
 STAGE_AREA = {"billing-guard": "A6API-GUARD", "spend-watch": "A6API-SPEND",
               "peak-profile": "A6API-PEAK", "route-plan": "A6API-ROUTE",
               "route-members": "A6API-ROUTE", "route-latency": "A6API-ROUTE",
-              "route-bait": "A6API-ROUTE"}
+              "route-bait": "A6API-ROUTE", "route-prompt-inject": "A6API-ROUTE"}
 STATUS_KIND = {"findings": "FINDINGS", "disabled": "DISABLED", "degraded": "DEGRADED",
                "busy": "BUSY", "error": "ERROR"}
 
@@ -1248,7 +1309,7 @@ def run_stage(stage: dict, base: str | None, deadline: float | None = None) -> d
     argv = [sys.executable, str(REPO_ROOT / stage["script"]), *stage["args"]]
     if base and stage["name"] in ("billing-guard", "spend-watch", "peak-profile",
                                   "route-plan", "route-members", "route-latency",
-                                  "route-bait"):
+                                  "route-bait", "route-prompt-inject"):
         argv += ["--base", base]
     entry = _run_stage_once(stage, argv)
     # 瞬时故障复测（2026-11-19 用户裁定：连接错误不告警，靠自动重试兜底）：
@@ -1572,14 +1633,29 @@ def _notify_safe(text: str) -> str:
 
 
 def _notify_user(title: str, message: str) -> bool:
-    """macOS 系统通知（测试/无头/DOTAI_A6_NO_NOTIFY=1 下静默跳过；投递失败不崩溃巡检）。"""
+    """macOS 系统通知（测试/无头/DOTAI_A6_NO_NOTIFY=1 下静默跳过；投递失败不崩溃巡检）。
+
+    terminal-notifier 优先：点击可直达控制台；osascript 通知点击会打开脚本编辑器。
+    """
     if (
         sys.platform != "darwin"
         or os.environ.get("DOTAI_A6_NO_NOTIFY") == "1"
         or os.environ.get("PYTEST_CURRENT_TEST")
     ):
         return False
+    url = os.environ.get("A6API_CONSOLE_URL", "https://cf.a6api.net/")
+    tn = next(
+        (p for p in ("/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier") if os.path.exists(p)),
+        None,
+    )
     try:
+        if tn:
+            proc = subprocess.run(
+                [tn, "-title", title[:80], "-message", message[:200],
+                 "-open", url, "-group", "a6api-maintenance"],
+                check=False, capture_output=True, timeout=5,
+            )
+            return proc.returncode == 0
         proc = subprocess.run(
             [
                 "osascript",
@@ -1637,6 +1713,33 @@ def billing_alert_notifications(
             seen.pop(key, None)
     state[BILLING_ALERT_NOTIFY_KEY] = seen
     return out
+
+
+def prompt_inject_notifications(stages: Mapping[str, Mapping[str, Any]]) -> list[tuple[str, str]]:
+    """`route-prompt-inject` 本轮新建平台拉黑（并读回生效）时发一次系统通知；dry-run/0 拉黑静默。"""
+    entry = stages.get("route-prompt-inject")
+    if not isinstance(entry, Mapping):
+        return []
+    summary = entry.get("summary")
+    if not isinstance(summary, Mapping):
+        return []
+    mode = str(summary.get("mode") or "")
+    blocked_items = [
+        item for item in (summary.get("blocked_items") or []) if isinstance(item, Mapping)
+    ]
+    raw_blocked = summary.get("blocked")
+    blocked_count = int(raw_blocked) if isinstance(raw_blocked, int) and not isinstance(raw_blocked, bool) else 0
+    if blocked_items:
+        desc = ", ".join(
+            f"{it.get('model')} #{it.get('channel_id')}({it.get('prompt_tokens')})"
+            for it in blocked_items[:4]
+        )
+        if len(blocked_items) > 4:
+            desc += f" 等 {len(blocked_items)} 条"
+        return [("A6API 注入渠道已自动拉黑", desc)]
+    if mode == "apply" and blocked_count > 0:
+        return [("A6API 注入渠道已自动拉黑", f"本轮已自动禁用 {blocked_count} 个提示词注入渠道")]
+    return []
 
 
 def _is_net_error_entry(entry: Mapping[str, Any]) -> bool:
@@ -1948,6 +2051,8 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
     for title, msg in net_notifs:
         _notify_user(title, msg)
     for title, msg in billing_alert_notifications(state, alerts, now_ts):
+        _notify_user(title, msg)
+    for title, msg in prompt_inject_notifications(stages):
         _notify_user(title, msg)
 
     save_state(state)

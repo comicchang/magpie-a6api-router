@@ -46,7 +46,7 @@ def _apply_state_dir() -> Path:
     if magpie_state:
         return Path(magpie_state).expanduser() / "billing-guard"
     try:
-        from scripts.libs.billing_events import state_dir  # 惰性：避免模块加载期循环
+        from .billing_events import state_dir  # 惰性：避免模块加载期循环
         return Path(state_dir())
     except ImportError:
         return Path.home() / ".local" / "share" / "dotai" / "billing-guard"

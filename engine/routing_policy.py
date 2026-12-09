@@ -1,7 +1,8 @@
 """Layer 1 外部策略加载器（纯标准库，零私有代码硬编码）。
 
 将个人/环境相关的模型与渠道策略（短上下文档排除表 `short_context_channels`、
-缓存命中率地板 `cache_floors`、单模型配置覆盖 `model_config_overrides`）从算法核心
+上游注入提示词渠道排除表 `prompt_injected_channels`、缓存命中率地板 `cache_floors`、
+单模型配置覆盖 `model_config_overrides`）从算法核心
 抽离为可注入的 JSON 策略文件，为独立开源与多环境复用提供单一真源。
 
 解析优先级：
@@ -18,12 +19,24 @@ import os
 from pathlib import Path
 from typing import Any
 
+def _default_policy_path() -> Path:
+    from . import find_optional_repo_root
+
+    repo = find_optional_repo_root()
+    if repo is not None:
+        host_policy = repo / "profiles" / "magpie" / "a6api-router" / "routing-policy.json"
+        if host_policy.is_file():
+            return host_policy
+    return Path(__file__).resolve().parent.parent / "routing-policy.json"
+
+
 POLICY_ENV_VAR = "A6API_ROUTING_POLICY"
-DEFAULT_POLICY_PATH = Path(__file__).resolve().parent.parent / "routing-policy.json"
+DEFAULT_POLICY_PATH = _default_policy_path()
 
 MINIMAL_DEFAULT_POLICY: dict[str, Any] = {
     "schema_version": 1,
     "short_context_channels": {},
+    "prompt_injected_channels": {},
     "cache_floors": {
         "*": {
             "canonical_floor_bps": 3000,
@@ -67,6 +80,11 @@ def load_routing_policy(path: str | Path | None = None) -> dict[str, Any]:
         if not isinstance(raw_sc, dict):
             raise ValueError(f"short_context_channels 必须为对象（{target}）")
         out["short_context_channels"] = raw_sc
+    if "prompt_injected_channels" in data:
+        raw_pi = data["prompt_injected_channels"]
+        if not isinstance(raw_pi, dict):
+            raise ValueError(f"prompt_injected_channels 必须为对象（{target}）")
+        out["prompt_injected_channels"] = raw_pi
     if "cache_floors" in data:
         raw_cf = data["cache_floors"]
         if not isinstance(raw_cf, dict):
@@ -96,6 +114,26 @@ def load_short_context_channels(
             if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
                 raise ValueError(
                     f"short_context_channels[{model!r}] 含非法渠道 id: {cid!r}"
+                )
+            parsed.add(cid)
+        result[str(model)] = frozenset(parsed)
+    return result
+
+
+def load_prompt_injected_channels(
+    path: str | Path | None = None,
+) -> dict[str, frozenset[int]]:
+    """返回 `{model: frozenset(channel_ids)}` 上游注入提示词渠道排除表。"""
+    policy = load_routing_policy(path)
+    result: dict[str, frozenset[int]] = {}
+    for model, cids in (policy.get("prompt_injected_channels") or {}).items():
+        if not isinstance(cids, (list, tuple, set, frozenset)):
+            raise ValueError(f"prompt_injected_channels[{model!r}] 必须为渠道 id 列表")
+        parsed: set[int] = set()
+        for cid in cids:
+            if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
+                raise ValueError(
+                    f"prompt_injected_channels[{model!r}] 含非法渠道 id: {cid!r}"
                 )
             parsed.add(cid)
         result[str(model)] = frozenset(parsed)
@@ -139,6 +177,7 @@ __all__ = [
     "POLICY_ENV_VAR",
     "load_cache_floors",
     "load_model_config_overrides",
+    "load_prompt_injected_channels",
     "load_routing_policy",
     "load_short_context_channels",
     "resolve_policy_path",

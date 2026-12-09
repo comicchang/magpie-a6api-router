@@ -37,6 +37,17 @@ console-auth-required；网络/解析失败 → 对应面 error 字段，不中�
 
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import datetime
 import json
@@ -65,8 +76,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 # 快照写入复用 provider_status 的校验/原子写实现（单一份 0600 + 白名单校验，无第二套约定）。
-from scripts.libs import usage_snapshot as usage_snap  # noqa: E402
-from scripts.provider_status import (  # noqa: E402
+from .._host_bridge import get_usage_snapshot as _get_usage_snapshot  # noqa: E402
+
+usage_snap = _get_usage_snapshot()
+from .provider_status import (  # noqa: E402
     BALANCE_SNAPSHOT_NAME,
     CHARGE_SNAPSHOT_NAME,
     SNAPSHOT_SCHEMA_VERSION,
@@ -75,8 +88,8 @@ from scripts.provider_status import (  # noqa: E402
     write_snapshot_documents,
 )
 # 余额/充值行口径与扣费行同源（50 万 quota/$1）；钱包面 /api/user/self.quota 用它换算。
-from scripts.a6api_spend_watch import QUOTA_PER_USD_BALANCE  # noqa: E402
-from scripts.routing._plugin_engine import load_engine_module as _load_engine_module  # noqa: E402
+from .a6api_spend_watch import QUOTA_PER_USD_BALANCE  # noqa: E402
+from .. import load_engine_module as _load_engine_module  # noqa: E402
 
 _accounts_mod = _load_engine_module("a6api_accounts")
 _http_mod = _load_engine_module("a6api_http")
@@ -579,7 +592,7 @@ def _verdicts_snapshot() -> dict:
     与 `a6api_route_pin.member_targets` 同源；状态看板不另造第二套名单。
     """
     try:
-        from scripts.libs import billing_events as _be
+        from .. import billing_events as _be
         path = Path(_be.state_dir()) / "verdicts.json"
         if time.time() - path.stat().st_mtime > 1800:
             return {}

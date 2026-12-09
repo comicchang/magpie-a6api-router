@@ -39,6 +39,17 @@ key），调用方传 "" 即可；真实 key 只从 common.sh 注入的环境变
 
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import copy
 import datetime
@@ -63,14 +74,16 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.libs import usage_snapshot as usage_snap  # noqa: E402
-from scripts.libs.billing_events import (  # noqa: E402
+from .._host_bridge import get_usage_snapshot as _get_usage_snapshot  # noqa: E402
+
+usage_snap = _get_usage_snapshot()
+from ..billing_events import (  # noqa: E402
     BALANCE_SNAPSHOT_FILENAME as BALANCE_SNAPSHOT_NAME,
     CHARGE_SNAPSHOT_FILENAME as CHARGE_SNAPSHOT_NAME,
     state_dir as billing_state_dir,
 )
-from scripts.libs.cache_hit_rate import file_lock  # noqa: E402
-from scripts.libs.station_adapters import (  # noqa: E402
+from ..cache_hit_rate import file_lock  # noqa: E402
+from ..station_adapters import (  # noqa: E402
     STATIONS,
     UNSUPPORTED_PREFIX,
     USAGE_FACE_PROTOCOLS,

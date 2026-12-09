@@ -122,8 +122,20 @@ def notify_anomaly(channel_name: str, model: str, details: str, target_url: str 
     target_url 保留仅为兼容既有调用签名。"""
     title = "⚠ 活跃渠道指纹异常告警"
     msg = f"渠道 {channel_name} ({model}) 确诊指纹逻辑异常！答题推导失败：{details}"
-    script = f'display notification {json.dumps(msg)} with title {json.dumps(title)}'
+    tn = next(
+        (p for p in ("/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier") if os.path.exists(p)),
+        None,
+    )
     try:
+        if tn:
+            subprocess.Popen(
+                [tn, "-title", title, "-message", msg[:240], "-open", target_url, "-group", "a6api-fingerprint"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+        script = f'display notification {json.dumps(msg)} with title {json.dumps(title)}'
         subprocess.Popen(
             ["osascript", "-e", script],
             stdout=subprocess.DEVNULL,

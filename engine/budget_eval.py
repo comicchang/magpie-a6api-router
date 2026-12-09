@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 """budget_eval — 北京日路由预算的纯计算/解码/对账内核（Layer 1，零文件 IO / 零锁）。
 
-从 ``billing_budget.py`` 拆离的纯函数模块，负责：
-- 账本 schema 常量、北京日界与 micro-USD 金额/时间戳归一；
-- JSONL 行严格解码（``_decode`` / ``_normalize``）；
-- 结算更正折叠与同站身份分组（``_fold_settlements`` / ``_settlement_groups``）；
-- 站级日视图与请求级准入总额计算（``_state_from_rows`` / ``_admission_from_rows``）；
-- 拒绝范围映射与统一视图构造（``request_scope`` / ``_request_view`` / ``_reservation_view`` / ``_reject``）。
+- 账本 schema 常量、北京日界、micro-USD 金额与时间戳归一；JSONL 行严格解码（`_decode`）。
+- 结算折叠与同站身份分组（`_fold_settlements` / `_settlement_groups`）：身份不含金额与控制台序号。
+- 站级视图口径 `max(settled, 未结算预留)` 而非相加；未知金额拒绝放行，绝不当 0 或无限额。
 """
 
 from __future__ import annotations
@@ -44,11 +41,9 @@ REQUEST_FOOTPRINT_FIELDS = {
 }
 ACTION_FOOTPRINT_FIELDS = {KIND_RESERVATION: "action_id"}
 
-
 def request_footprint_fields() -> dict:
     """请求身份足迹的 kind→字段表（副本；调用方不得改写模块态）。"""
     return dict(REQUEST_FOOTPRINT_FIELDS)
-
 
 LEDGER_NAME = "route_budget.jsonl"
 LOCK_NAME = "route_budget.lock"
@@ -62,10 +57,6 @@ _MICRO = 6  # micro-USD：金额比较/回落口径
 _BEIJING = zoneinfo.ZoneInfo("Asia/Shanghai")
 _UTC = datetime.timezone.utc
 
-
-# ---------------------------------------------------------------- 时间与金额
-
-
 def _as_datetime(now: Any = None) -> datetime.datetime:
     """归一成带时区的 datetime（None=此刻；时间戳按 UTC；naive datetime 按 UTC）。"""
     if now is None:
@@ -76,22 +67,18 @@ def _as_datetime(now: Any = None) -> datetime.datetime:
         raise TypeError(f"now 必须是 None/时间戳/datetime，得到 {type(now).__name__}")
     return datetime.datetime.fromtimestamp(float(now), _UTC)
 
-
 def beijing_day(now: Any = None) -> str:
     """`now` 所属的北京日（Asia/Shanghai，无夏令时）→ `YYYY-MM-DD`。"""
     return _as_datetime(now).astimezone(_BEIJING).date().isoformat()
-
 
 def _iso(moment: datetime.datetime) -> str:
     """datetime → UTC ISO8601（秒级；跨时区稳定，可被 `_parse_ts` 反解）。"""
     return moment.astimezone(_UTC).isoformat(timespec="seconds")
 
-
 def _parse_ts(text: str) -> datetime.datetime:
     """ISO8601 → 带时区 datetime（naive 按 UTC）。非法即 ValueError。"""
     moment = datetime.datetime.fromisoformat(str(text).strip())
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=_UTC)
-
 
 def _normalize_day(day: Any) -> str:
     """`YYYY-MM-DD` 归一（非法即 ValueError，绝不静默替换成今天）。"""
@@ -100,7 +87,6 @@ def _normalize_day(day: Any) -> str:
     except ValueError:
         raise ValueError(f"day 必须是 YYYY-MM-DD：{day!r}") from None
 
-
 def _text(value: Any) -> str | None:
     """去空白字符串；空串/None → None。"""
     if value is None:
@@ -108,13 +94,11 @@ def _text(value: Any) -> str | None:
     text = str(value).strip()
     return text or None
 
-
 def _require_text(value: Any, field: str) -> str:
     text = _text(value)
     if text is None:
         raise ValueError(f"{field} 不能为空")
     return text
-
 
 def _usd(value: Any, field: str) -> float:
     """USD 金额校验并折到 micro-USD（bool/NaN/inf/负数/非数字一律 ValueError）。"""
@@ -127,7 +111,6 @@ def _usd(value: Any, field: str) -> float:
         raise ValueError(f"{field} 不能为负：{value!r}")
     return round(number, _MICRO)
 
-
 def _valid_usd(value: Any) -> float | None:
     """解码期的宽松取数：合法即金额，非法即 None（由调用方记 line_error）。"""
     try:
@@ -135,12 +118,10 @@ def _valid_usd(value: Any) -> float | None:
     except ValueError:
         return None
 
-
 def _digest(*parts: Any) -> str:
     """稳定记录 ID（sha1 即可：只求确定性/跨进程一致，不做安全承诺）。"""
     canonical = json.dumps(list(parts), ensure_ascii=False, sort_keys=True)
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
-
 
 def _record_day(record: dict) -> str:
     """记录的归属北京日：显式 `day` 优先（非法则回退），否则由 `ts` 派生。"""
@@ -152,15 +133,12 @@ def _record_day(record: dict) -> str:
             pass
     return beijing_day(_parse_ts(record["ts"]))
 
-
 _ORDINAL_CHARGE_ID = re.compile(r"\A[^:\s]+:charge:\d+\Z")
-
 
 def ordinal_charge_id(value: Any) -> bool:
     """`station:charge:<序号>` = 控制台分页序号派生的账单 id：位置会漂、会撞车。"""
     text = _text(value)
     return text is not None and _ORDINAL_CHARGE_ID.match(text) is not None
-
 
 def _stable_settlement_identity(record: dict) -> str | None:
     """结算记录的**稳定**身份（优先级：内容身份 > reservation_id > request_id）。"""
@@ -174,10 +152,6 @@ def _stable_settlement_identity(record: dict) -> str | None:
     if request is not None and not ordinal_charge_id(request):
         return request
     return None
-
-
-# ---------------------------------------------------------------- 行解码
-
 
 def _normalize(record: dict) -> dict:
     """身份字段去空白、金额折到 micro-USD（同一条目只有一种内部形态）。"""
@@ -209,7 +183,6 @@ def _normalize(record: dict) -> dict:
         if key in record:
             record[key] = _valid_usd(record[key])
     return record
-
 
 def _decode(raw: str) -> tuple[dict | None, str | None]:
     """一行 → (记录, None) 或 (None, 稳定 reason)；坏行由调用方计数外显。"""
@@ -317,10 +290,6 @@ def _decode(raw: str) -> tuple[dict | None, str | None]:
             return None, f"invalid_{key}"
     return _normalize(obj), None
 
-
-# ---------------------------------------------------------------- 预算视图
-
-
 def _fold_settlements(rows: list[dict]) -> dict:
     """结算行的**有效视图**：旧行的身份更正折叠到「末尾胜出」的标记行上。"""
     settlement_ids = {record["record_id"] for record in rows if record["kind"] == KIND_SETTLEMENT}
@@ -368,7 +337,6 @@ def _fold_settlements(rows: list[dict]) -> dict:
         "unsafe_identities": unsafe_identities,
     }
 
-
 def _settlement_groups(
     effective: list[dict], target: str
 ) -> tuple[dict[tuple[str, str, str], float], set[tuple[str, str]], set[tuple[str, str]]]:
@@ -401,7 +369,6 @@ def _settlement_groups(
             key = ("record", station, record["record_id"])
         group_amount[key] = max(group_amount.get(key, 0.0), amount)
     return group_amount, settled_reservation_ids, settled_request_ids
-
 
 def _state_from_rows(
     rows: list[dict],
@@ -480,7 +447,6 @@ def _state_from_rows(
         },
     }
 
-
 def _cancel_evidence(rows: list[dict]) -> tuple[set[str], int]:
     """取消记录 → (被**完整身份**证实未派发的预留 id 集, 身份对不上的行数)。"""
     reservations = {
@@ -505,7 +471,6 @@ def _cancel_evidence(rows: list[dict]) -> tuple[set[str], int]:
             invalid += 1
     return released, invalid
 
-
 def _exposure_released(rows: list[dict], rid: str, station: str, uuid: str) -> bool:
     """该预留的敞口是否已被**同站**结算命中（与 `_admission_from_rows` 同一判据）。"""
     for row in rows:
@@ -517,7 +482,6 @@ def _exposure_released(rows: list[dict], rid: str, station: str, uuid: str) -> b
         if request == uuid and not ordinal_charge_id(request):
             return True
     return False
-
 
 def _admission_from_rows(
     rows: list[dict],
@@ -620,7 +584,6 @@ def _admission_from_rows(
         },
     }
 
-
 _REQUEST_SCOPE = {
     "duplicate": "request",
     "reservation_unknown": "request",
@@ -639,11 +602,9 @@ _REQUEST_SCOPE = {
     "config_invalid": "global",
 }
 
-
 def request_scope(reason: Any) -> str | None:
     """拒绝原因 → 范围（`global`/`station`/`route`/`request`）；未知 → None（零猜测）。"""
     return _REQUEST_SCOPE.get(str(reason))
-
 
 def _request_view(
     ok: bool,
@@ -698,7 +659,6 @@ def _request_view(
         "detail": detail,
     }
 
-
 def _reservation_view(
     ok: bool,
     why: str,
@@ -727,7 +687,6 @@ def _reservation_view(
         "unbilled_usd": view["unbilled_usd"],
         "errors": [],
     }
-
 
 def _reject(
     why: str,

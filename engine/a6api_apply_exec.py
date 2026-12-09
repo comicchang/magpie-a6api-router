@@ -740,12 +740,12 @@ def run_apply_locked(rp: Any, args: Any, *, write_lock_held: bool = False) -> in
         token_name = (
             rp.resolve_token_name(args, auth)
             if hasattr(rp, "resolve_token_name")
-            else getattr(args, "token_name", "auto")
+            else getattr(args, "token_name", "dotai")
         )
         ctx = rp._account_context(auth) if hasattr(rp, "_account_context") else contextlib.nullcontext(auth)
     else:
         sess, uid = rp.require_credentials()
-        token_name = getattr(args, "token_name", "auto")
+        token_name = getattr(args, "token_name", "dotai")
         ctx = contextlib.nullcontext(None)
 
     with ctx:
@@ -853,6 +853,10 @@ def _run_apply_with_auth(
         if not is_lazy
         else _pool_ops.STATELESS_REPLACE_GAIN
     )
+    eff_max_add = (
+        1 if seed_empty
+        else (max(int(getattr(args, "max_add", 1) or 0), 2) if quick_fix else int(getattr(args, "max_add", 1) or 0))
+    )
     plan = rp.reconcile_plan(
         models, subs_by_model, targets_by_model=targets,
         calibrations_by_model=calibrations,
@@ -860,7 +864,7 @@ def _run_apply_with_auth(
         snapshot_ts_by_model=None if not is_lazy else snapshot_ts_by_model,
         quick_fix=quick_fix,
         lazy_pool=is_lazy,
-        max_add=1 if seed_empty else int(getattr(args, "max_add", 1) or 0),
+        max_add=eff_max_add,
         max_remove=0 if seed_empty else int(getattr(args, "max_remove", 1) or 0),
         replace_gain=replace_gain,
     )

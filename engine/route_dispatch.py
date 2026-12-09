@@ -25,7 +25,7 @@ def state_dir_of(state_dir: str | Path | None = None) -> Path | None:
     if state_dir is not None:
         return Path(state_dir).expanduser()
     try:
-        from scripts.libs import billing_events
+        from . import billing_events
 
         root = billing_events.state_dir()
     except Exception:  # noqa: BLE001 — 状态目录解析失败 = 没有证据（不猜）

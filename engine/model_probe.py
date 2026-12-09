@@ -17,7 +17,7 @@ import string
 from collections import Counter
 from typing import Any
 
-from scripts.libs.channel_ranker import number
+from .channel_ranker import number
 
 SYSTEM = "Follow the user's task. Do not use browsing or external tools. If unknown, say UNKNOWN."
 TOKEN_TEXT = "A🙂 e\u0301 é 中文測試\tfoo_bar 0123456789 <xml>&\\n</xml>"

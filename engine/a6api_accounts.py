@@ -28,12 +28,16 @@ from typing import Literal
 
 SCHEMA_VERSION = 1
 DEFAULT_ACCOUNT_ID = "default"
-DEFAULT_TOKEN_NAME = "auto"
+DEFAULT_TOKEN_NAME = "dotai"
 DEFAULT_COOLDOWN_S = 1800
+LOW_BALANCE_USD = 0.01
 STATE_FILENAME = "a6api-accounts-state.json"
 PLUGIN_AUTH_FILENAME = "plugin-auth.json"
 PLACEHOLDER_MODEL_TOKENS = frozenset(("dotai-managed-a6api",))
 COOLDOWN_STATUSES = frozenset(("exhausted", "auth_failed", "cooldown"))
+_HARD_COOLDOWN_REASONS = frozenset(
+    ("http_401_unauthorized", "http_401_auth", "http_402_balance", "http_403_balance")
+)
 
 _PREFIX_SANITIZE_RE = re.compile(r"[^A-Za-z0-9]+")
 _SLOT_SANITIZE_RE = re.compile(r"[^a-z0-9_-]+")
@@ -649,6 +653,39 @@ def is_in_cooldown(state: Mapping[str, object], account_id: str, now: float) -> 
     return False
 
 
+def _is_balance_depleted(state: Mapping[str, object], account_id: str) -> bool:
+    """判断账号是否已知欠费/余额耗尽（fact-first：有 last_balance_usd 时优先以 < $0.01 为准）。"""
+    accounts_map = state.get("accounts")
+    if not isinstance(accounts_map, Mapping):
+        return False
+    entry = accounts_map.get(normalize_account_id(account_id))
+    if not isinstance(entry, Mapping):
+        return False
+    bal = entry.get("last_balance_usd")
+    if isinstance(bal, (int, float)) and not isinstance(bal, bool):
+        return float(bal) < LOW_BALANCE_USD
+    status = entry.get("status")
+    reason = entry.get("reason")
+    if isinstance(status, str) and status not in ("", "healthy"):
+        if reason in ("http_402_balance", "http_403_balance"):
+            return True
+        if reason == "http_403_prededuct" and int(entry.get("fail_count") or 0) >= 2:
+            return True
+    return False
+
+
+def _is_hard_cooldown(state: Mapping[str, object], account_id: str) -> bool:
+    if _is_balance_depleted(state, account_id):
+        return True
+    accounts_map = state.get("accounts")
+    if not isinstance(accounts_map, Mapping):
+        return False
+    entry = accounts_map.get(normalize_account_id(account_id))
+    if not isinstance(entry, Mapping):
+        return False
+    return entry.get("reason") in _HARD_COOLDOWN_REASONS
+
+
 def _eligible_accounts(accounts: tuple[A6ApiAccount, ...]) -> list[A6ApiAccount]:
     """候选账号集：优先 enabled + has_model_token；均无 model_token 时回落 enabled + has_console_auth。"""
     model_ready = [a for a in accounts if a.enabled and a.has_model_token]
@@ -740,17 +777,23 @@ def _resolve_from_state(
             state_path=state_path,
         )
 
-    # 3. Sticky state["active_account"] if eligible and not in cooldown
+    # 3. Sticky state["active_account"] if eligible, not in cooldown, and not depleted when a funded candidate exists
     raw_state_active = state.get("active_account")
     state_active = (
         normalize_account_id(raw_state_active)
         if isinstance(raw_state_active, str)
         else ""
     )
+    has_healthy_non_depleted = any(
+        not is_in_cooldown(state, a.id, now_ts)
+        and not _is_balance_depleted(state, a.id)
+        for a in eligible
+    )
     if (
         state_active
         and state_active in eligible_by_id
         and not is_in_cooldown(state, state_active, now_ts)
+        and (not _is_balance_depleted(state, state_active) or not has_healthy_non_depleted)
     ):
         chosen = eligible_by_id[state_active]
         return ActiveAccountResolution(
@@ -762,7 +805,24 @@ def _resolve_from_state(
             state_path=state_path,
         )
 
-    # 4. First eligible account in A6API_ACCOUNTS order not in cooldown
+    # 4. First eligible account in A6API_ACCOUNTS order not in cooldown (prefer non-depleted first)
+    for cand in eligible:
+        if not is_in_cooldown(state, cand.id, now_ts) and not _is_balance_depleted(
+            state, cand.id
+        ):
+            reason = (
+                "failover_healthy"
+                if state_active and state_active != cand.id
+                else "priority_first"
+            )
+            return ActiveAccountResolution(
+                account=cand,
+                all_accounts=accounts,
+                reason=reason,
+                all_exhausted=False,
+                standby_accounts=_standby_ids(eligible, cand.id, state, now_ts),
+                state_path=state_path,
+            )
     for cand in eligible:
         if not is_in_cooldown(state, cand.id, now_ts):
             reason = (
@@ -779,8 +839,10 @@ def _resolve_from_state(
                 state_path=state_path,
             )
 
-    # 5. All eligible accounts are in cooldown -> fail-safe pick earliest cooldown_until
-    chosen = min(eligible, key=lambda a: _cooldown_until_of(state, a.id))
+    # 5. All eligible accounts are in cooldown -> fail-safe pick recoverable (non-depleted, non-hard-auth) earliest cooldown_until first
+    recoverable = [a for a in eligible if not _is_hard_cooldown(state, a.id)]
+    pool = recoverable if recoverable else eligible
+    chosen = min(pool, key=lambda a: _cooldown_until_of(state, a.id))
     return ActiveAccountResolution(
         account=chosen,
         all_accounts=accounts,

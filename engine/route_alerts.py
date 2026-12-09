@@ -36,7 +36,7 @@ REPO_ROOT_MARKER_ENV = "DOTAI_REPO_ROOT_MARKER"
 
 def state_dir(override: str | Path | None = None) -> Path:
     """与 billing-guard 状态目录同源（relay 的 findingsDir 就是它）。"""
-    from scripts.libs import billing_events
+    from . import billing_events
 
     return Path(billing_events.state_dir(override))
 
@@ -63,7 +63,7 @@ def repo_root_marker_path() -> Path:
     override = os.environ.get(REPO_ROOT_MARKER_ENV)
     if override and override.strip():
         return Path(override).expanduser()
-    from scripts.libs import billing_events
+    from . import billing_events
 
     return Path(billing_events.STATE_DIR).parent / REPO_ROOT_MARKER_NAME
 

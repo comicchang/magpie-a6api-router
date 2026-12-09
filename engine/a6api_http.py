@@ -30,7 +30,7 @@ from .billing_event_norm import (
 PRIMARY_BASE = "https://cf.a6api.net"
 BACKUP_BASE = "https://api.a6api.vip"
 DEFAULT_BASE = (os.environ.get("A6API_BASE_URL") or "").strip().rstrip("/") or PRIMARY_BASE
-DEFAULT_TOKEN_NAME = "auto"
+DEFAULT_TOKEN_NAME = "dotai"
 UA = "curl/8.7.1"
 
 

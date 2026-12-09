@@ -139,6 +139,17 @@ A6API_CONSOLE_UID；绝不打印/落盘。
 
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import contextlib
 import copy
@@ -174,16 +185,16 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.libs import a6api_scope, cache_hit_rate, latency_gate, pool_preview  # noqa: E402
-from scripts.libs.channel_ranker import (  # noqa: E402
+from .. import a6api_scope, cache_hit_rate, latency_gate, pool_preview  # noqa: E402
+from ..channel_ranker import (  # noqa: E402
     DEFAULT_CAPACITY as MEMBER_CAPACITY,
     DEFAULT_REPLACE_GAIN,
     SHORT_CONTEXT_CHANNELS, Workload, cache_rate, effective_cost, load_channels,
     number, overcharge_channels, prices, quantile, rank_candidates, rank_channels,
     select_pool, short_context_excluded,
 )
-from scripts.libs.yaml_compat import safe_load as yaml_load  # noqa: E402
-from scripts.routing._plugin_engine import load_engine_module as _load_engine_module  # noqa: E402
+from .._host_bridge import yaml_safe_load as yaml_load  # noqa: E402
+from .. import load_engine_module as _load_engine_module  # noqa: E402
 
 _http_mod = _load_engine_module("a6api_http")
 _accounts_mod = _load_engine_module("a6api_accounts")
@@ -674,7 +685,7 @@ LOG_HEALTH_DENY_TTL_S = 36 * 3600
 def _channel_deny_for(model: str) -> set[int]:
     """A6API 日志黑名单（scripts/a6api_log_health.py 产出）中该模型的渠道集合。"""
     try:
-        from scripts import a6api_log_health as _lh
+        from . import a6api_log_health as _lh
 
         # 巡检停摆时旧 deny 文件不能永久生效：超过 36h 视为无证据（重新巡检后再排除）。
         doc = _lh.load_health(max_age_s=LOG_HEALTH_DENY_TTL_S)
@@ -1049,7 +1060,7 @@ def derive_pool_gates(rows: list[dict], model: str, *,
 
 def _peak():
     """峰谷画像模块引用（CLI 开关已移除，恒不以画像判定；保留供测试 fixture）。"""
-    from scripts import a6api_peak_price as peak_price
+    from . import a6api_peak_price as peak_price
     return peak_price
 
 
@@ -1238,7 +1249,7 @@ def _verdicts_snapshot() -> dict:
     """billing-guard verdicts（只读）；坏/缺文件 fail-open 为空证据，不阻断池写。"""
     base = BILLING_GUARD_DIR
     try:
-        from scripts.libs import billing_events as _be
+        from .. import billing_events as _be
         base = Path(_be.state_dir())
     except (ImportError, ValueError, OSError):
         pass
@@ -1452,10 +1463,20 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
         current = _member_ids(sub)
         defects = _member_defects(sub)
         sched = _schedulable_member_ids(sub)
+        dead_members = _pool_ops_mod._dead_member_ids(sub)
+        cooling_members = _pool_ops_mod._cooling_member_ids(sub)
+        cooling_set = set(cooling_members)
+        healthy_sched_members = (
+            [c for c in sched if c not in cooling_set]
+            if sched is not None else None
+        )
         entry["members"] = {
             "current": list(current or []),
             "removed": _historical_member_ids(sub),
             "schedulable": list(sched or []),
+            "healthy_schedulable": list(healthy_sched_members or []),
+            "dead": list(dead_members),
+            "cooling": list(cooling_members),
             "defects": list(defects),
         }
         # 空池口径对齐 doctor（2026-11-29）：auto 模式的有效池是平台命中集
@@ -1491,8 +1512,12 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
                                "declared": False}
         else:
             # 保序：spec["members"] 是 select_pool 的综合分升序，adds 必须按它取。
-            target_ids = list(dict.fromkeys(
-                int(c) for c in (spec.get("members") or [])))
+            # 过滤实时订阅已标记为失效（下架/用户禁用）或平台熔断冷却的成员，防旧快照复选坏渠道。
+            excluded_live = set(dead_members) | cooling_set
+            target_ids = [
+                cid for cid in dict.fromkeys(int(c) for c in (spec.get("members") or []))
+                if cid not in excluded_live
+            ]
             scores = {int(k): v for k, v in (spec.get("scores") or {}).items()}
             raw_ratios = {int(k): v for k, v in (spec.get("raw_ratios") or {}).items()}
             hijackers = {int(c) for c in (spec.get("hijackers") or [])}
@@ -1649,7 +1674,8 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
             anchor_score * 1.15
             if (anchor_score is not None and anchor_score > 0) else None
         )
-        ops = plan_member_ops(current or [], target_ids, schedulable=sched,
+        sched_for_ops = healthy_sched_members if cooling_set else sched
+        ops = plan_member_ops(current or [], target_ids, schedulable=sched_for_ops,
                               removable=removable, protected=protected,
                               hijackers=hijackers,
                               hard_unhealthy=hard_unhealthy,
@@ -1666,7 +1692,8 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
                               lazy_pool=lazy_pool,
                               winner_ok=winner_ok,
                               core_threshold=core_threshold,
-                              allow_add=allow_add)
+                              allow_add=allow_add,
+                              dead_members=set(dead_members) if dead_members else None)
         for cid in ops["adds"]:
             entry["actions"].append({"op": "add_member", "sub_id": sub.get("id"),
                                      "channel_id": cid})
@@ -2294,21 +2321,6 @@ def writes_needed(entry: dict) -> bool:
                for a in (entry.get("actions") or ()))
 
 
-def pool_matched_count(sub: dict) -> "int | None":
-    """平台自报的智能路由池有效渠道数（`auto_pool_preview.matched_count`）。
-
-    这是**平台侧**筛选结果，不是快照推算：只有它能证明写下去的门槛没有把池筛空。
-    字段缺失/非整数 → None（旧平台/异常响应，调用方不据此做写面决策）。
-    """
-    preview = sub.get("auto_pool_preview")
-    if not isinstance(preview, dict):
-        return None
-    value = preview.get("matched_count")
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value
-
-
 DEMAND_WINDOW_DEFAULT = 30 * 60
 # apply 的模型级并发：各模型的读前校验/写/读回互不依赖；外层 `_WriteLock`
 # 仍覆盖整轮 apply（进程级 flock），用于挡住守卫/其它 CLI，不把跨模型写并行化到
@@ -2354,7 +2366,7 @@ _preview_gate_plan = _apply_exec_mod.preview_gate_plan
 def recent_demand_models(window_s: int = DEMAND_WINDOW_DEFAULT,
                          token_id: int | None = None) -> "set[str] | None":
     def _fetch(log_type: int, max_pages: int, *, window_hours: int):
-        from scripts import a6api_log_health as log_health
+        from . import a6api_log_health as log_health
         return log_health.fetch_logs(log_type, max_pages, window_hours=window_hours)
 
     return _apply_exec_mod.recent_demand_models(
@@ -2364,7 +2376,7 @@ def recent_demand_models(window_s: int = DEMAND_WINDOW_DEFAULT,
 
 def _billing_adapter():
     """惰性导入 billing_adapter。"""
-    from scripts.libs import billing_adapter as module
+    from .. import billing_adapter as module
     return module
 
 
@@ -2497,7 +2509,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     退出码：0 全健康或仅 UNKNOWN；1 存在空池/降级（findings 语义）；2 参数/凭据错误。
     `--fix` 只对**空池**模型调用 apply（可用性兜底；降级由选池/成员调整处理）。
     """
-    from scripts.libs.magpie_projection import DISABLED_MODEL_IDS as _disabled
+    from .._host_bridge import get_magpie_projection
+
+    _mp_mod = get_magpie_projection()
+    _disabled = getattr(_mp_mod, "DISABLED_MODEL_IDS", frozenset()) if _mp_mod is not None else frozenset()
 
     auth = resolve_account_auth(getattr(args, "account", None))
     sess, uid = auth.session, auth.uid
@@ -2546,13 +2561,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 continue
             schedulable = [m.channel_id for m in pool_preview.manual_members(sub)
                            if m.route_effective]
-            if not members:
+            cooling = set(_pool_ops_mod._cooling_member_ids(sub))
+            healthy_sched = [cid for cid in schedulable if cid not in cooling]
+            if not members or str(sub.get("health_status") or "").lower() == "all_down" or not healthy_sched:
                 anomalies.append(model)
-                print(f"[POOL-EMPTY] {model} 手动成员 0 条{diag}")
-            elif len(schedulable) < pool_preview.MEMBER_MIN:
+                cool_note = f"（冷却中 {sorted(cooling)}）" if cooling else ""
+                print(f"[POOL-EMPTY] {model} 无健康可调度成员{cool_note}{diag}")
+            elif len(healthy_sched) < pool_preview.MEMBER_MIN:
                 degraded.append(model)
+                cool_note = f"（冷却中 {sorted(cooling)}）" if cooling else ""
                 print(f"[DEGRADED] {model} 成员 {len(members)} 条 {members}，"
-                      f"可调度 {len(schedulable)} 条 <{pool_preview.MEMBER_MIN}{diag}")
+                      f"健康可调度 {len(healthy_sched)} 条 <{pool_preview.MEMBER_MIN}{cool_note}{diag}")
             else:
                 print(f"[ok] {model} 成员 {len(members)} 条，可调度 {len(schedulable)} 条{diag}")
         for c in _circuit_open_entries():

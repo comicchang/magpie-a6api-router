@@ -22,6 +22,17 @@ CLI：
 """
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
+
 import argparse
 import json
 import os
@@ -45,7 +56,7 @@ REPO_ROOT = _find_repo_root(__file__)
 if str(REPO_ROOT) not in sys.path:  # 允许 `python3 scripts/a6api_route_alert.py`
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.libs import route_alerts  # noqa: E402
+from .. import route_alerts  # noqa: E402
 
 STATUS_BALANCE = {401, 402, 403, 429}
 ATTRIBUTE_DELAY_S = 2.0
@@ -102,8 +113,8 @@ def _attribution(alert: "dict[str, Any]", *, wait_s: float) -> "dict[str, Any]":
         # 本地关联 UUID 不能查平台日志；缺上游 request_id 只能记未归因（不是 pending）。
         return {"state": "skipped", "reason": "no_upstream_request_id"}
     try:
-        from scripts import a6api_route_pin as rp
-        from scripts.a6api_quarantine import resolve_channels
+        from . import a6api_route_pin as rp
+        from .a6api_quarantine import resolve_channels
         DEFAULT_BASE = rp.DEFAULT_BASE
     except Exception as exc:  # noqa: BLE001 — 依赖不可用也是「未归因」，不中断调查
         return {"state": "error", "reason": f"import: {type(exc).__name__}"}
@@ -153,7 +164,7 @@ def _balance(alert: "dict[str, Any]", *, enabled: bool) -> "dict[str, Any]":
     if station == "a6api":
         # A6API 的钱包余额在控制台（`/api/user/self.quota`），不是 sk- key 的用量面。
         try:
-            from scripts.a6api_spend_watch import (DEFAULT_BASE, AuthRequired,
+            from .a6api_spend_watch import (DEFAULT_BASE, AuthRequired,
                                                    fetch_balance, require_credentials)
         except Exception as exc:  # noqa: BLE001
             return {"state": "error", "reason": f"import: {type(exc).__name__}"}
@@ -168,7 +179,7 @@ def _balance(alert: "dict[str, Any]", *, enabled: bool) -> "dict[str, Any]":
                 "rows": [{"key_env": "console", "ok": True, "error": None,
                           "balance_usd": balance_usd}]}
     try:
-        from scripts.libs.station_adapters import STATIONS, fetch_billing
+        from ..station_adapters import STATIONS, fetch_billing
     except Exception as exc:  # noqa: BLE001
         return {"state": "error", "reason": f"import: {type(exc).__name__}"}
     if station not in STATIONS:
