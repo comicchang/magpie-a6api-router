@@ -2035,10 +2035,10 @@ def make_switch_fn(repo_root=None, env=None, run_setup=True, dry_run=False, *,
                 _atomic_write(path, rendered[path]["new"])
                 steps.append("模板已改：{0}（备份 {1}）".format(rel, backups[-1][1].name))
             if run_setup:
-                cmd = [py, "scripts/setup.py", plan["env"], "--quick"]
+                cmd = [py, "scripts/setup.py", plan["env"]]
                 proc = subprocess.run(cmd, cwd=str(root), env={**os.environ, **child_env},
                                       capture_output=True, text=True, timeout=timeout)
-                steps.append("setup: scripts/setup.py {0} --quick rc={1}".format(
+                steps.append("setup: scripts/setup.py {0} rc={1}".format(
                     plan["env"], proc.returncode))
                 if proc.returncode != 0:
                     tail = ((proc.stderr or "") or (proc.stdout or "")).strip()[-400:]
@@ -2068,10 +2068,10 @@ def make_switch_fn(repo_root=None, env=None, run_setup=True, dry_run=False, *,
                 # 恢复再失败必须外显（调用方据此保留精确电路 + error，不全局停机）。
                 try:
                     proc2 = subprocess.run(
-                        [py, "scripts/setup.py", plan["env"], "--quick"],
+                        [py, "scripts/setup.py", plan["env"]],
                         cwd=str(root), env={**os.environ, **child_env},
                         capture_output=True, text=True, timeout=timeout)
-                    steps.append("恢复 setup: scripts/setup.py {0} --quick rc={1}".format(
+                    steps.append("恢复 setup: scripts/setup.py {0} rc={1}".format(
                         plan["env"], proc2.returncode))
                     if proc2.returncode != 0:
                         restore_failed = "恢复 setup 失败 rc={0}".format(proc2.returncode)
