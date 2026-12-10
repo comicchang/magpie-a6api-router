@@ -548,9 +548,8 @@ def _subscriptions(base: str, sess: str | None, token: str | None, uid: str | No
                    token_id: int) -> list[dict]:
     data = _get_json(
         f"{base}/api/subscriptions?p=1&page_size=100&token_id={token_id}",
-        token=None if sess else token,
+        token=token or sess,
         uid=uid,
-        cookie=sess,
     )
     items = (data.get("data") or {}).get("items")
     if not isinstance(items, list):

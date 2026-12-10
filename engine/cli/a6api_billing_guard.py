@@ -107,7 +107,11 @@ RATIO_EVIDENCE_FIELDS = ("ratio", "realtime_ratio_usd", "realtime_ratio_unavaila
 PRICE_META_FIELDS = ("charge_type", "pricing_currency", "pricing_unit", "tier", "multiplier")
 
 A6API_STATION = "a6api"
-RELAY_PLUGIN_MARKER = "relay-plugin/provider.mjs"  # 生成插件 index.mjs 的 guard 证据
+RELAY_PLUGIN_MARKER = "relay-plugin/provider.mjs"  # 兼容旧路径（relay-plugin/provider.mjs）
+RELAY_PLUGIN_MARKERS = (
+    RELAY_PLUGIN_MARKER,
+    "relay/provider.mjs",  # relay-hub 拆分后的新路径（relay-hub/relay/provider.mjs）
+)
 # breaker 是唯一**本地**写面动作（只改 circuits.json）：offline 也允许发布
 BREAKER_KIND = "breaker"
 # 账单源的行内站身份键（导入时消费，不落盘成账单字段）
@@ -2665,7 +2669,7 @@ def load_plugins(plugins_path: Path) -> tuple[set[str], dict, set[str]]:
             index_text = (plugin_dir / "index.mjs").read_text(encoding="utf-8")
         except OSError:
             continue
-        if RELAY_PLUGIN_MARKER in index_text:
+        if any(marker in index_text for marker in RELAY_PLUGIN_MARKERS):
             guarded.add(plugin_dir.name)
     return guarded, names, disabled
 

@@ -117,8 +117,17 @@ export function protectionRow(bp) {
   const reasons = circuits.map((c) => `${c?.reason ?? "unknown"}${c?.model ? `:${c.model}` : ""}`).join(", ");
   const cov = s.guard_coverage || {};
   const topCov = d.guard_coverage || {};
-  const gap = Array.isArray(topCov.unguarded) && topCov.unguarded.length ? topCov.unguarded
+  const rawGap = Array.isArray(topCov.unguarded) && topCov.unguarded.length ? topCov.unguarded
     : (Array.isArray(cov.unguarded) ? cov.unguarded : []);
+  const gap = rawGap.map((u) => {
+    if (u && typeof u === "object") {
+      const c = typeof u.carrier === "string" ? u.carrier.trim() : "";
+      const m = typeof u.model === "string" ? u.model.trim() : "";
+      return c && m ? `${c}/${m}` : (m || c || "unknown");
+    }
+    return String(u);
+  });
+  const gapText = gap.length > 6 ? `${gap.slice(0, 6).join(", ")} …等 ${gap.length} 项` : gap.join(", ");
   const covered = `${cov.protected ?? topCov.protected ?? 0}/${cov.total ?? topCov.total ?? 0}`;
   const flags = [
     s.armed === true ? "布防" : "未布防",
@@ -135,7 +144,7 @@ export function protectionRow(bp) {
     ["耗尽", s.runway_h == null ? "—" : `${Number(s.runway_h).toFixed(1)}h`],
     ["缓存", s.cache_state ? `${s.cache_state}${s.cache_ratio == null ? "" : ` / ${Number(s.cache_ratio).toFixed(1)}%`}` : "—"],
     ["电路", circuits.length ? `${circuits.length} 开（${reasons}）` : "0"],
-    ["覆盖", `${covered}${gap.length ? ` · 未覆盖 ${gap.join(", ")}` : ""}`],
+    ["覆盖", `${covered}${gap.length ? ` · 未覆盖 ${gapText}` : ""}`],
     ["请求", s.observed_requests ?? "—"],
     ["最后事件", s.last_event_at ?? "—"],
   ];
@@ -433,7 +442,11 @@ function renderRouting(d) {
     ? new Set([...el.querySelectorAll("details.route[open]")].map((node) => node.dataset.model))
     : new Set();
   if (!entries.length) {
-    el.innerHTML = `<div class="empty">没有订阅池数据（检查控制台凭据与 /api/subscriptions）</div>`;
+    const tokErrs = Array.isArray(routing.tokenErrors) ? routing.tokenErrors.filter((e) => e && e.error) : [];
+    const detail = tokErrs.length
+      ? `：${tokErrs.map((e) => `token#${e.tokenId ?? "?"} ${e.error}`).join("；")}`
+      : "（检查控制台凭据与 /api/subscriptions）";
+    el.innerHTML = `<div class="empty">没有订阅池数据${esc(detail)}</div>`;
     return;
   }
   const rank = { deviated: 3, acceptable: 2, unknown: 1, optimal: 0 };

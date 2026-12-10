@@ -294,12 +294,27 @@ export function readSlowCircuits(dir, now = Date.now()) {
   return out;
 }
 
+function formatUnguardedEntry(u) {
+  if (u && typeof u === "object") {
+    const carrier = typeof u.carrier === "string" ? u.carrier.trim() : "";
+    const model = typeof u.model === "string" ? u.model.trim() : "";
+    if (carrier && model) return `${carrier}/${model}`.slice(0, 120);
+    if (model || carrier) return (model || carrier).slice(0, 120);
+    try {
+      return JSON.stringify(u).slice(0, 120);
+    } catch {
+      return "unknown";
+    }
+  }
+  return String(u).slice(0, 120);
+}
+
 function normalizeCoverage(cov) {
   if (!cov || typeof cov !== "object") return null;
   return {
     protected: numOrNull(cov.protected) ?? 0,
     total: numOrNull(cov.total) ?? 0,
-    unguarded: Array.isArray(cov.unguarded) ? cov.unguarded.map((u) => String(u).slice(0, 120)) : [],
+    unguarded: Array.isArray(cov.unguarded) ? cov.unguarded.map(formatUnguardedEntry) : [],
   };
 }
 

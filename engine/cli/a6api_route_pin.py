@@ -1690,6 +1690,18 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
             if (bleeding and allow_add and int(max_add) > 0)
             else max_add
         )
+        # 证据确凿的坏/高价/劫持成员堆积时加速出清（最高 min(3, 可删预算)），避免 max_remove=1
+        # 把多条高价滞留渠道拖成 3–4 小时蜗牛出清（同时严守 min_keep 池底与普通删 1/轮语义）。
+        evidence_bad_now = {
+            c for c in (current or [])
+            if c not in target_set and c in (evict_bad | hard_unhealthy | hijackers)
+        }
+        sched_budget = max(0, len(sched or []) - eff_min_keep)
+        eff_max_remove = (
+            max(int(max_remove), min(3, len(evidence_bad_now), sched_budget))
+            if (allow_remove and int(max_remove) > 0 and len(evidence_bad_now) >= 2 and sched_budget >= 2)
+            else (max_remove if allow_remove else 0)
+        )
         ops = plan_member_ops(current or [], target_ids, schedulable=sched,
                               healthy_schedulable=active_healthy,
                               removable=removable, protected=protected,
@@ -1702,7 +1714,7 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
                               removed_at=_pool_ops_mod._member_removed_at(sub),
                               snapshot_ts=eff_snap_ts,
                               min_keep=eff_min_keep, max_add=eff_max_add,
-                              max_remove=max_remove if allow_remove else 0,
+                              max_remove=eff_max_remove,
                               policy_remove=policy_remove,
                               replace_gain=replace_gain,
                               lazy_pool=lazy_pool,
@@ -2269,10 +2281,10 @@ def cmd_plan(args: argparse.Namespace) -> int:
         quick_fix = bool(getattr(args, "force_recovery", False))
         max_add = int(getattr(args, "max_add", 1) or 0)
         max_remove = int(getattr(args, "max_remove", 1) or 0)
-        stale_gates, evidence_note = gates_evidence_stale(rows)
         stale_by_model = model_evidence_notes(rows, models)
-        if stale_gates:
-            print(f"  ⚠ 报价证据不足（{evidence_note}）：证据缺失/过期的模型暂停常规"
+        if stale_by_model:
+            stale_summary = ", ".join(f"{m}:{note}" for m, note in sorted(stale_by_model.items()))
+            print(f"  ⚠ 报价证据不足（{stale_summary}）：证据缺失/过期的模型暂停常规"
                   f"成员写；不伪造观测时间，也不把「未知」当成「不合格」去删成员",
                   file=sys.stderr)
         calibrations = {m: calibrate_strict_gate(rows, m) for m in models}

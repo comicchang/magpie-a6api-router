@@ -835,11 +835,11 @@ def _run_apply_with_auth(
         slow_denied_by_model=rp.slow_denied_by_model(
             models, evidence=perf_evidence),
     )
-    stale_gates, evidence_note = rp.gates_evidence_stale(rows)
     stale_by_model = rp.model_evidence_notes(rows, models)
-    if stale_gates:
+    if stale_by_model:
+        stale_summary = ", ".join(f"{m}:{note}" for m, note in sorted(stale_by_model.items()))
         print(
-            f"  ⚠ 报价证据不足（{evidence_note}）：证据缺失/过期的模型**暂停常规"
+            f"  ⚠ 报价证据不足（{stale_summary}）：证据缺失/过期的模型**暂停常规"
             f"成员写**（不伪造观测时间、不把未知当不合格）；config 收敛照常",
             file=sys.stderr,
         )

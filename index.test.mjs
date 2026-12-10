@@ -1283,6 +1283,43 @@ describe("防护行覆盖口径（站级只有 protected/total，缺口取顶层
     expect(html).not.toContain("未覆盖");
     expect(html).toContain("—");
   });
+
+  it("对象形态的 unguarded 项格式化为 carrier/model（绝不出现 [object Object]）且超 6 项折叠", () => {
+    const objs = Array.from({ length: 8 }, (_, i) => ({ carrier: "a6api", model: `m-${i}` }));
+    const html = protectionRow(base({ protected: 0, total: 8 }, { protected: 0, total: 8, unguarded: objs }));
+    expect(html).not.toContain("[object Object]");
+    expect(html).toContain("a6api/m-0");
+    expect(html).toContain("…等 8 项");
+  });
+
+  it("readA6apiProtection 对 stations.json 中对象形态 unguarded 正确归一化为 carrier/model", () => {
+    const dir = mkdtempSync(join(tmpdir(), "a6api-bp-obj-"));
+    try {
+      writeFileSync(
+        join(dir, "stations.json"),
+        JSON.stringify({
+          schema_version: 1,
+          generated_at: new Date().toISOString(),
+          armed: false,
+          degraded: true,
+          guard_coverage: {
+            protected: 0,
+            total: 2,
+            unguarded: [
+              { carrier: "a6api", model: "glm-5.4" },
+              { carrier: "mify", model: "deepseek/deepseek-v4-flash" },
+            ],
+          },
+          stations: { a6api: { station_id: "a6api", name: "a6api", status: "degraded", guard_coverage: { protected: 0, total: 1 } } },
+        }),
+      );
+      const res = readA6apiProtection({ stateDir: dir });
+      expect(res.data.guard_coverage.unguarded).toEqual(["a6api/glm-5.4", "mify/deepseek/deepseek-v4-flash"]);
+      expect(JSON.stringify(res)).not.toContain("[object Object]");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---- live 健康检查数据源（2026-11-15 收尾）：last-success.<job>.json 带完整完成包 ----

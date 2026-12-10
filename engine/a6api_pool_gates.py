@@ -60,7 +60,10 @@ POOL_PROLONGED_COOLING_S = 600
 POOL_FUSE_MAX = 1
 POOL_FUSE_MIN_RECENT_SR_BPS = 9800
 POOL_FUSE_MIN_SR24_BPS = 9900
-POOL_FUSE_MAX_SPREAD = 4.0
+# A6API 存在会话/前缀缓存亲和粘滞：一旦低价主渠抖动切到高价保险丝，后续数百请求会持续锁死在
+# 高价渠道烧账单（2026-12-10 glm-5.4 事故）。因此保险丝层必须与主池紧对齐，绝不放进 2×–4× 高价渠。
+POOL_FUSE_MAX_SPREAD = 1.65
+POOL_FUSE_MAX_RAW_SPREAD = 1.35
 POOL_COST_TIE_TOL = 0.01
 MIN_SUCCESS_RATE = 9000
 SUGGEST_TOPK = 4
@@ -956,7 +959,11 @@ _is_cache_collapsed = _pool_ops._is_cache_collapsed
 PRICE_ASC_HIJACK_ADMIT_TOL = _pool_ops.PRICE_ASC_HIJACK_ADMIT_TOL
 PRICE_ASC_HIJACK_EVICT_TOL = _pool_ops.PRICE_ASC_HIJACK_EVICT_TOL
 PRICE_ASC_HIJACK_TOL = PRICE_ASC_HIJACK_ADMIT_TOL
-POOL_EVICT_SPREAD = 2.20
+# 驱逐价差线：与 select_pool 的 DEFAULT_MAX_SPREAD=1.60 保留 +0.15 迟滞防多机抖动，
+# 同时新增裸挂牌价差驱逐（>1.35× 裸价且 >1.25× 综合分），避免高价渠道在 lazy 死区永久滞留。
+POOL_EVICT_SPREAD = 1.75
+POOL_EVICT_RAW_SPREAD = 1.35
+POOL_EVICT_RAW_SCORE_FLOOR = 1.25
 CACHE_SHRINK_MIN_SAMPLES = 30
 CACHE_SHRINK_PRIOR_N = 12.0
 
@@ -1071,6 +1078,40 @@ def member_target(
     # 双层池（保险丝层）：为高可靠企业兜底渠道保留 1 个位置（sr_rec≥98% ∧ sr24≥99% ∧ 高并发 ∧ ≤4×锚点分）。
     # 在 price_asc 下平时零常态花费，主力低价池集体被打爆冷却时无缝接管，同时保护手工加的稳渠不被 2.2× 误踢。
     target_members: list[int] = list(selection.target)
+    # 裸价价差准入对称防线：与驱逐侧 `POOL_EVICT_RAW_SPREAD` 同源——
+    # 只要保留后仍满足 `target_min`，就不把「裸价 >1.35× 且综合分 >1.25×」的偏贵渠道纳入目标池。
+    if len(target_members) > int(target_min):
+        _p_elig = [c for c in pool_ranked if c.eligible]
+        _p_score_map = {c.channel_id: float(c.score) for c in _p_elig if _num(c.score) is not None}
+        _p_a_idx = _cr._normal_anchor_index(_p_elig) if _p_elig else 0
+        _p_anchor_score = (
+            float(_p_elig[_p_a_idx].score)
+            if _p_elig and _num(_p_elig[_p_a_idx].score) is not None else None
+        )
+        _p_raws = [
+            _raw_listing_ratio(row_by_cid.get(cid))
+            for cid in target_members
+            if math.isfinite(_raw_listing_ratio(row_by_cid.get(cid)))
+        ]
+        _p_anchor_raw = min(_p_raws) if _p_raws else math.inf
+        if (
+            _p_anchor_score is not None and _p_anchor_score > 0
+            and math.isfinite(_p_anchor_raw) and _p_anchor_raw > 0
+        ):
+            trimmed: list[int] = []
+            for cid in target_members:
+                c_raw = _raw_listing_ratio(row_by_cid.get(cid))
+                c_sc = _p_score_map.get(cid)
+                is_raw_over = (
+                    math.isfinite(c_raw)
+                    and c_raw > _p_anchor_raw * POOL_EVICT_RAW_SPREAD
+                    and c_sc is not None
+                    and c_sc > _p_anchor_score * POOL_EVICT_RAW_SCORE_FLOOR
+                )
+                if not is_raw_over:
+                    trimmed.append(cid)
+            if len(trimmed) >= int(target_min):
+                target_members = trimmed
     pos_calls_all = sorted(
         float(r["calls_24h"]) for r in shrunk_rows
         if isinstance(r, dict)
@@ -1115,10 +1156,12 @@ def member_target(
         if safe_eligible_ranked else math.inf
     )
     primary_anchor_score = None
+    primary_anchor_raw = math.inf
     if safe_eligible_ranked:
         _a_idx = _cr._normal_anchor_index(safe_eligible_ranked)
         if _num(safe_eligible_ranked[_a_idx].score) is not None:
             primary_anchor_score = float(safe_eligible_ranked[_a_idx].score)
+        primary_anchor_raw = _raw_listing_ratio(row_by_cid.get(safe_eligible_ranked[_a_idx].channel_id))
     fuse_members: set[int] = set()
     primary_has_fuse = any(_is_fuse_grade(row_by_cid.get(cid) or {}) for cid in target_members)
     if (
@@ -1140,6 +1183,10 @@ def member_target(
             and (
                 not math.isfinite(primary_best_raw)
                 or _raw_listing_ratio(row_by_cid.get(c.channel_id)) >= primary_best_raw - 1e-12
+            )
+            and (
+                not math.isfinite(primary_anchor_raw)
+                or _raw_listing_ratio(row_by_cid.get(c.channel_id)) <= primary_anchor_raw * POOL_FUSE_MAX_RAW_SPREAD
             )
             and _is_fuse_grade(row_by_cid.get(c.channel_id) or {})
         ]
@@ -1171,9 +1218,19 @@ def member_target(
     best_cand = eligible_ranked[0] if eligible_ranked else None
     best_raw_val = _raw_listing_ratio(row_by_cid.get(best_cand.channel_id)) if best_cand else math.inf
     anchor_score = None
+    anchor_raw = math.inf
     if eligible_ranked:
         a_idx = _cr._normal_anchor_index(eligible_ranked)
         anchor_score = float(eligible_ranked[a_idx].score) if _num(eligible_ranked[a_idx].score) is not None else None
+        anchor_raw = _raw_listing_ratio(row_by_cid.get(eligible_ranked[a_idx].channel_id))
+    # 若目标池里包含裸价更低的优质成员（如健康低价渠道），以锚点与目标池最低裸价中较小者作为裸价基准。
+    target_raws = [
+        _raw_listing_ratio(row_by_cid.get(cid))
+        for cid in target_members
+        if math.isfinite(_raw_listing_ratio(row_by_cid.get(cid)))
+    ]
+    if target_raws:
+        anchor_raw = min([anchor_raw] + target_raws) if math.isfinite(anchor_raw) else min(target_raws)
     raw_ratios: dict[int, float] = {}
     for cand in all_ranked:
         cid = cand.channel_id
@@ -1226,22 +1283,22 @@ def member_target(
         )
         if is_evict_hijacker:
             evict_hijackers.add(cid)
-        # 保险丝级稳定高并发备胎（sr_rec≥98% ∧ sr24≥99% ∧ ≤4×锚点分 ∧ 非冷却 ∧ 非劫持）豁免 2.20× 价差驱逐，
-        # 防止手工或自动加入的企业兜底渠道被当作“偏贵劣化”踢出池子。
-        is_protected_fuse = (
-            not is_hard_bad
-            and not is_evict_hijacker
-            and _is_fuse_grade(row)
-            and anchor_score is not None and anchor_score > 0
-            and _num(cand.score) is not None
-            and float(cand.score) <= anchor_score * POOL_FUSE_MAX_SPREAD
-        )
-        if (
+        is_score_overpriced = (
             anchor_score is not None and anchor_score > 0
-            and cid not in target_members
-            and not is_protected_fuse
             and _num(cand.score) is not None
             and float(cand.score) > anchor_score * POOL_EVICT_SPREAD
+        )
+        is_raw_overpriced = (
+            anchor_score is not None and anchor_score > 0
+            and math.isfinite(anchor_raw) and anchor_raw > 0
+            and math.isfinite(cand_raw)
+            and cand_raw > anchor_raw * POOL_EVICT_RAW_SPREAD
+            and _num(cand.score) is not None
+            and float(cand.score) > anchor_score * POOL_EVICT_RAW_SCORE_FLOOR
+        )
+        if (
+            cid not in target_members
+            and (is_score_overpriced or is_raw_overpriced)
         ):
             evict_bad.add(cid)
     return {

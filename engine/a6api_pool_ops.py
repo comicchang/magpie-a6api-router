@@ -717,6 +717,11 @@ def plan_member_ops(current, target, *,
                   and worst_kept is not None
                   and score > worst_kept * (1.0 + gain)):
                 reason = "capacity_shrink"
+            elif (worst_kept is not None
+                  and score > worst_kept * (1.0 + gain)
+                  and len(target_set & sched) >= keep):
+                # 目标优带成员已在池且满足池底时，不再让池外更差成员卡在 no_better_candidate 永久滞留。
+                reason = "outperformed_by_pool"
             else:
                 holds.append({"channel_id": cid,
                               "reason": ("replace_gain_not_met" if unused
@@ -995,8 +1000,8 @@ EVIDENCE_HARD_REASONS = frozenset({"hard_unhealthy", "price_asc_hijacker"})
 ADD_FAILURE_EVICT_REASONS = frozenset({"hard_unhealthy"})
 POOL_EVICT_CACHE_HIT_BPS = 3000
 POOL_CACHE_EVICT_MIN_SAMPLES = 20
-PRICE_ASC_HIJACK_ADMIT_TOL = 1.08
-PRICE_ASC_HIJACK_EVICT_TOL = 1.30
+PRICE_ASC_HIJACK_ADMIT_TOL = 1.22
+PRICE_ASC_HIJACK_EVICT_TOL = 1.35
 
 
 def _cache_evict_floor_bps(model: str | None) -> int:

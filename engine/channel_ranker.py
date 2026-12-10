@@ -816,7 +816,7 @@ DEFAULT_NEAR_RATIO = 1.05    # 近分扩展带容差（供显式传 capacity 时
 DEFAULT_CLIFF_RATIO = 1.50   # 相邻代差：后一名 ≥ 前一名 ×150% 在此截断
 DEFAULT_MAX_SPREAD = 1.60    # 相对常态基线的累计倍率上限（防平滑阶梯拉进 5× 垃圾）
 DEFAULT_PROMO_GAP = 10.0     # 极端促销价断层（如 1 micro）：保留红利同时锚定常态档
-DEFAULT_BACKUP_MAX_RATIO = 4.0  # 头名孤立低价时的常态备援档上限（≤4× 纳入防单点，5× 垃圾仍拒）
+DEFAULT_BACKUP_MAX_RATIO = 2.0  # 头名孤立低价时的常态备援档上限（≤2× 纳入防单点；A6API 有缓存亲和粘滞，严禁放进 3–4× 高价渠）
 DEFAULT_MAX_PER_SUPPLIER = 2 # 全池软供应商上限（仅当存在 ≥2 个不同供应商时生效）
 DEFAULT_REPLACE_GAIN = 0.10  # 替换容差：新候选须优于待替换成员 10%
 
