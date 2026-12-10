@@ -959,11 +959,14 @@ _is_cache_collapsed = _pool_ops._is_cache_collapsed
 PRICE_ASC_HIJACK_ADMIT_TOL = _pool_ops.PRICE_ASC_HIJACK_ADMIT_TOL
 PRICE_ASC_HIJACK_EVICT_TOL = _pool_ops.PRICE_ASC_HIJACK_EVICT_TOL
 PRICE_ASC_HIJACK_TOL = PRICE_ASC_HIJACK_ADMIT_TOL
-# 驱逐价差线：与 select_pool 的 DEFAULT_MAX_SPREAD=1.60 保留 +0.15 迟滞防多机抖动，
-# 同时新增裸挂牌价差驱逐（>1.35× 裸价且 >1.25× 综合分），避免高价渠道在 lazy 死区永久滞留。
+# 驱逐与准入价差线（双轴显式迟滞防多机乒乓）：
+# - 综合分轴：准入 select_pool 1.60× → 驱逐 POOL_EVICT_SPREAD 1.75×（+0.15 迟滞）
+# - 裸价轴：准入裁剪 1.35×(且分>1.25×) → 驱逐 1.45×(且分>1.30×)（+0.10 裸价/+0.05 分迟滞）
 POOL_EVICT_SPREAD = 1.75
-POOL_EVICT_RAW_SPREAD = 1.35
-POOL_EVICT_RAW_SCORE_FLOOR = 1.25
+POOL_ADMIT_RAW_SPREAD = 1.35
+POOL_ADMIT_RAW_SCORE_FLOOR = 1.25
+POOL_EVICT_RAW_SPREAD = 1.45
+POOL_EVICT_RAW_SCORE_FLOOR = 1.30
 CACHE_SHRINK_MIN_SAMPLES = 30
 CACHE_SHRINK_PRIOR_N = 12.0
 
@@ -1022,14 +1025,17 @@ def member_target(
     evict_hijack_tol: float | None = None,
     recent_multipliers: Mapping[int, float] | None = None,
     soft_deny: set[int] | None = None,
+    cost_bleed: set[int] | None = None,
+    in_pool_sched: set[int] | None = None,
 ) -> dict:
     """单模型市场行 → 本轮目标成员集合（统一评分唯一真源：rank_candidates + select_pool）。
 
-    无中心多机稳态防线（2026-11-24 打磨）：
-    1. 长期兜底底线 `target_min=3`；
+    无中心多机稳态防线：
+    1. 长期兜底底线 `target_min=2`；
     2. 薄样本（`sample_count < 30`）经验贝叶斯缓存命中收缩；
-    3. `price_asc` 防劫持双阈值迟滞（准入 `1.12×` / 驱逐 `1.25×`），消除多机边界乒乓；
-    4. 准入（`sr24 ≥ 90%`）与硬不健康驱逐（`sr24 < 80%` 或硬失效）分离，所有可比价行保留真实分。
+    3. `price_asc` 防劫持双阈值迟滞（准入 `1.18×` / 驱逐 `1.26×`），消除多机边界乒乓；
+    4. 准入（`sr24 ≥ 90%`）与硬不健康驱逐（`sr24 < 80%` 或硬失效）分离，所有可比价行保留真实分；
+    5. 裸价锚与综合分锚同源（常态锚点，跳过促销前缀），准入/驱逐双轴迟滞 + 动态成本渗血驱逐。
     """
     admit_tol = PRICE_ASC_HIJACK_ADMIT_TOL if hijack_tol is None else float(hijack_tol)
     evict_tol = PRICE_ASC_HIJACK_EVICT_TOL if evict_hijack_tol is None else max(admit_tol, float(evict_hijack_tol))
@@ -1073,13 +1079,99 @@ def member_target(
                 pool_ranked = safe_elig + [c for c in ranked if not c.eligible]
             else:
                 admit_hijackers.clear()
+    bleed_set = {int(c) for c in (cost_bleed or ())}
+    active_bleed: set[int] = set()
+    if bleed_set:
+        pool_elig_now = [c for c in pool_ranked if c.eligible]
+        # 统一真源二次复核（根治坏同行/低缓存劫持渠/促销离群借刀误杀健康主渠）：
+        # 仅当「已经过 measured_hit/deny/last_failure/pathological_ttft/admit_hijackers 全部门槛」的
+        # 同池合格常态同行中，确实存在同时满足裸价更低(>1.12×)、综合分更优且有效成本更低的替代者时，
+        # 才确认该渠道为 active_bleed。
+        elig_by_cid = {c.channel_id: c for c in pool_elig_now}
+        promo_gap = float(getattr(_cr, "DEFAULT_PROMO_GAP", 3.0))
+        pre_anchor_score = None
+        pre_anchor_raw = math.inf
+        if pool_elig_now:
+            _pa_idx = _cr._normal_anchor_index(pool_elig_now)
+            if _num(pool_elig_now[_pa_idx].score) is not None:
+                pre_anchor_score = float(pool_elig_now[_pa_idx].score)
+            pre_anchor_raw = _raw_listing_ratio(row_by_cid.get(pool_elig_now[_pa_idx].channel_id))
+        sched_filter = {int(c) for c in in_pool_sched} if in_pool_sched is not None else None
+        raw_spread_gate = float(_pool_ops.COST_BLEED_RAW_SPREAD)
+        verified_bleed: set[int] = set()
+        for cid in bleed_set:
+            cand_obj = elig_by_cid.get(cid)
+            if cand_obj is None:
+                continue
+            cand_raw = _raw_listing_ratio(row_by_cid.get(cid))
+            if not (math.isfinite(cand_raw) and cand_raw > 0 and _num(cand_obj.score) is not None):
+                continue
+            cand_score = float(cand_obj.score)
+            cand_eff = cand_obj.eff_cost
+            has_better_healthy_peer = False
+            for peer in pool_elig_now:
+                if peer.channel_id == cid:
+                    continue
+                if sched_filter is not None and peer.channel_id not in sched_filter:
+                    continue
+                peer_raw = _raw_listing_ratio(row_by_cid.get(peer.channel_id))
+                if not (math.isfinite(peer_raw) and peer_raw > 0 and _num(peer.score) is not None):
+                    continue
+                peer_score = float(peer.score)
+                if math.isfinite(pre_anchor_raw) and pre_anchor_raw > 0 and peer_raw < pre_anchor_raw / promo_gap - 1e-12:
+                    continue
+                if pre_anchor_score is not None and pre_anchor_score > 0 and peer_score < pre_anchor_score / promo_gap - 1e-12:
+                    continue
+                if (
+                    cand_raw > peer_raw * raw_spread_gate
+                    and cand_score > peer_score
+                    and (cand_eff is None or peer.eff_cost is None or cand_eff > peer.eff_cost)
+                ):
+                    has_better_healthy_peer = True
+                    break
+            if has_better_healthy_peer:
+                verified_bleed.add(cid)
+        if verified_bleed:
+            # 质量带宽兜底（防逐出 1.16× 备援后强拉 5×–9.9× 垃圾填池底）+ 逐条贪心驱逐（多条渗血共存时优先逐最贵，保留最便宜凑底）：
+            def _is_in_admit_band(c: Any) -> bool:
+                sc_ok = (
+                    pre_anchor_score is None
+                    or pre_anchor_score <= 0
+                    or (_num(c.score) is not None and float(c.score) <= pre_anchor_score * _cr.DEFAULT_MAX_SPREAD)
+                )
+                c_raw = _raw_listing_ratio(row_by_cid.get(c.channel_id))
+                raw_ok = (
+                    not math.isfinite(pre_anchor_raw)
+                    or pre_anchor_raw <= 0
+                    or (math.isfinite(c_raw) and c_raw <= pre_anchor_raw * POOL_ADMIT_RAW_SPREAD)
+                )
+                return sc_ok and raw_ok
+
+            in_band_ids = {c.channel_id for c in pool_elig_now if _is_in_admit_band(c)}
+            worst_first = sorted(
+                verified_bleed,
+                key=lambda cid: (
+                    float(elig_by_cid[cid].score) if _num(elig_by_cid[cid].score) is not None else -1.0,
+                    _raw_listing_ratio(row_by_cid.get(cid)),
+                    cid,
+                ),
+                reverse=True,
+            )
+            evict_selected: set[int] = set()
+            for cid in worst_first:
+                remaining_in_band = in_band_ids - evict_selected - {cid}
+                if len(remaining_in_band) >= int(target_min):
+                    evict_selected.add(cid)
+            if evict_selected:
+                active_bleed = evict_selected
+                non_bleed_elig = [c for c in pool_elig_now if c.channel_id not in active_bleed]
+                pool_ranked = non_bleed_elig + [c for c in pool_ranked if not c.eligible]
     selection = select_pool(pool_ranked, target_min=int(target_min),
                             target_max=_cr.POOL_SOFT_MAX, capacity=_cr.POOL_SOFT_MAX)
-    # 双层池（保险丝层）：为高可靠企业兜底渠道保留 1 个位置（sr_rec≥98% ∧ sr24≥99% ∧ 高并发 ∧ ≤4×锚点分）。
-    # 在 price_asc 下平时零常态花费，主力低价池集体被打爆冷却时无缝接管，同时保护手工加的稳渠不被 2.2× 误踢。
+    # 紧收保险丝层：高可靠企业兜底渠道仅在可控价差内（≤1.65×分 ∧ ≤1.35×裸价）保留 1 个位置。
     target_members: list[int] = list(selection.target)
-    # 裸价价差准入对称防线：与驱逐侧 `POOL_EVICT_RAW_SPREAD` 同源——
-    # 只要保留后仍满足 `target_min`，就不把「裸价 >1.35× 且综合分 >1.25×」的偏贵渠道纳入目标池。
+    # 裸价价差准入裁剪（与常态锚点同源，跳过极端促销前缀，避免促销渠污染裸价基准）：
+    # 超过 target_min 时按序裁剪「裸价 >1.35× 且综合分 >1.25×」的偏贵渠道，不足 target_min 时确定性补足前排。
     if len(target_members) > int(target_min):
         _p_elig = [c for c in pool_ranked if c.eligible]
         _p_score_map = {c.channel_id: float(c.score) for c in _p_elig if _num(c.score) is not None}
@@ -1088,30 +1180,32 @@ def member_target(
             float(_p_elig[_p_a_idx].score)
             if _p_elig and _num(_p_elig[_p_a_idx].score) is not None else None
         )
-        _p_raws = [
-            _raw_listing_ratio(row_by_cid.get(cid))
-            for cid in target_members
-            if math.isfinite(_raw_listing_ratio(row_by_cid.get(cid)))
-        ]
-        _p_anchor_raw = min(_p_raws) if _p_raws else math.inf
+        _p_anchor_raw = (
+            _raw_listing_ratio(row_by_cid.get(_p_elig[_p_a_idx].channel_id))
+            if _p_elig else math.inf
+        )
         if (
             _p_anchor_score is not None and _p_anchor_score > 0
             and math.isfinite(_p_anchor_raw) and _p_anchor_raw > 0
         ):
             trimmed: list[int] = []
+            overflow: list[int] = []
             for cid in target_members:
                 c_raw = _raw_listing_ratio(row_by_cid.get(cid))
                 c_sc = _p_score_map.get(cid)
                 is_raw_over = (
                     math.isfinite(c_raw)
-                    and c_raw > _p_anchor_raw * POOL_EVICT_RAW_SPREAD
+                    and c_raw > _p_anchor_raw * POOL_ADMIT_RAW_SPREAD
                     and c_sc is not None
-                    and c_sc > _p_anchor_score * POOL_EVICT_RAW_SCORE_FLOOR
+                    and c_sc > _p_anchor_score * POOL_ADMIT_RAW_SCORE_FLOOR
                 )
-                if not is_raw_over:
+                if is_raw_over:
+                    overflow.append(cid)
+                else:
                     trimmed.append(cid)
-            if len(trimmed) >= int(target_min):
-                target_members = trimmed
+            if len(trimmed) < int(target_min):
+                trimmed.extend(overflow[: int(target_min) - len(trimmed)])
+            target_members = trimmed
     pos_calls_all = sorted(
         float(r["calls_24h"]) for r in shrunk_rows
         if isinstance(r, dict)
@@ -1178,6 +1272,7 @@ def member_target(
             c for c in safe_eligible_ranked
             if c.channel_id not in target_set_now
             and c.channel_id not in admit_hijackers
+            and c.channel_id not in active_bleed
             and _num(c.score) is not None
             and float(c.score) <= primary_anchor_score * POOL_FUSE_MAX_SPREAD
             and (
@@ -1215,22 +1310,15 @@ def member_target(
     hard_unhealthy: set[int] = set()
     evict_hijackers: set[int] = set()
     evict_bad: set[int] = set()
-    best_cand = eligible_ranked[0] if eligible_ranked else None
+    evict_ref = safe_eligible_ranked if safe_eligible_ranked else eligible_ranked
+    best_cand = evict_ref[0] if evict_ref else None
     best_raw_val = _raw_listing_ratio(row_by_cid.get(best_cand.channel_id)) if best_cand else math.inf
     anchor_score = None
     anchor_raw = math.inf
-    if eligible_ranked:
-        a_idx = _cr._normal_anchor_index(eligible_ranked)
-        anchor_score = float(eligible_ranked[a_idx].score) if _num(eligible_ranked[a_idx].score) is not None else None
-        anchor_raw = _raw_listing_ratio(row_by_cid.get(eligible_ranked[a_idx].channel_id))
-    # 若目标池里包含裸价更低的优质成员（如健康低价渠道），以锚点与目标池最低裸价中较小者作为裸价基准。
-    target_raws = [
-        _raw_listing_ratio(row_by_cid.get(cid))
-        for cid in target_members
-        if math.isfinite(_raw_listing_ratio(row_by_cid.get(cid)))
-    ]
-    if target_raws:
-        anchor_raw = min([anchor_raw] + target_raws) if math.isfinite(anchor_raw) else min(target_raws)
+    if evict_ref:
+        a_idx = _cr._normal_anchor_index(evict_ref)
+        anchor_score = float(evict_ref[a_idx].score) if _num(evict_ref[a_idx].score) is not None else None
+        anchor_raw = _raw_listing_ratio(row_by_cid.get(evict_ref[a_idx].channel_id))
     raw_ratios: dict[int, float] = {}
     for cand in all_ranked:
         cid = cand.channel_id
@@ -1298,7 +1386,7 @@ def member_target(
         )
         if (
             cid not in target_members
-            and (is_score_overpriced or is_raw_overpriced)
+            and (is_score_overpriced or is_raw_overpriced or cid in active_bleed)
         ):
             evict_bad.add(cid)
     return {
@@ -1332,6 +1420,8 @@ def member_targets(
     deny_fn: Callable[[str], set[int]] | None = None,
     recent_multipliers_by_model: Mapping[str, Mapping[int, float]] | None = None,
     soft_denied_by_model: Mapping[str, set[int]] | None = None,
+    cost_bleed_by_model: Mapping[str, set[int]] | None = None,
+    in_pool_sched_by_model: Mapping[str, set[int]] | None = None,
 ) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for model in models:
@@ -1341,6 +1431,8 @@ def member_targets(
                 peak_ctx=peak_ctx, deny_fn=deny_fn,
                 recent_multipliers=(recent_multipliers_by_model or {}).get(model),
                 soft_deny=(soft_denied_by_model or {}).get(model),
+                cost_bleed=(cost_bleed_by_model or {}).get(model),
+                in_pool_sched=(in_pool_sched_by_model or {}).get(model),
             )
         except (ValueError, TypeError, LookupError) as exc:
             out[model] = {

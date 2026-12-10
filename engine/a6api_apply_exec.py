@@ -827,13 +827,37 @@ def _run_apply_with_auth(
         live_rows, models, denylist=None, measured_hit=hits
     )
     perf_evidence = rp.recent_perf_evidence()
+    overcharge_denied = rp.overcharge_denied_by_model(models)
+    slow_denied = rp.slow_denied_by_model(models, evidence=perf_evidence)
+    excluded_bleed_peers = {
+        m: (
+            set(_pool_ops.channel_deny_channels(m))
+            | set(overcharge_denied.get(m) or ())
+            | set(slow_denied.get(m) or ())
+        )
+        for m in models
+    }
+    in_pool_sched_by_model: dict[str, set[int]] = {}
+    for m, m_subs in subs_by_model.items():
+        if not m_subs:
+            continue
+        sub0 = pool_preview.canonical_subscription(m_subs) or m_subs[0]
+        in_pool_sched_by_model[m] = (
+            set(_pool_ops._schedulable_member_ids(sub0) or ())
+            - set(_pool_ops._cooling_member_ids(sub0))
+        )
+    cost_bleed = _pool_ops.detect_cost_bleed_channels(
+        _pool_ops.load_a6api_charge_rows(), live_rows, subs_by_model,
+        excluded_peers_by_model=excluded_bleed_peers,
+    )
     targets = rp.member_targets(
         live_rows, models, denylist=None, measured_hit=hits,
         recent_multipliers_by_model=rp.recent_multipliers_by_model(
             models, evidence=perf_evidence),
-        overcharge_denied_by_model=rp.overcharge_denied_by_model(models),
-        slow_denied_by_model=rp.slow_denied_by_model(
-            models, evidence=perf_evidence),
+        overcharge_denied_by_model=overcharge_denied,
+        slow_denied_by_model=slow_denied,
+        cost_bleed_by_model=cost_bleed,
+        in_pool_sched_by_model=in_pool_sched_by_model,
     )
     stale_by_model = rp.model_evidence_notes(rows, models)
     if stale_by_model:

@@ -32,6 +32,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -112,6 +113,71 @@ RELAY_PLUGIN_MARKERS = (
     RELAY_PLUGIN_MARKER,
     "relay/provider.mjs",  # relay-hub 拆分后的新路径（relay-hub/relay/provider.mjs）
 )
+_JS_LEX_RE = re.compile(
+    r"(?P<comment>/\*[\s\S]*?\*/|//[^\n]*)"
+    r"|(?P<regex_bol>\A\s*/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n])+/[gimsuy]*)"
+    r"|(?P<regex_kw>\b(?:return|throw|case|typeof|void|delete|in|of|yield|await)\s+/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n])+/[gimsuy]*)"
+    r"|(?P<regex>(?<=[=(:,;!?\[{&|\n])\s*/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n])+/[gimsuy]*)"
+    r"|(?P<str>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+    r"|(?P<tpl>`(?:\\.|[^`\\])*`)"
+    r"|(?P<id>[A-Za-z_$][\w$]*)"
+    r"|(?P<sym>[;:.,={}()*\[\]])"
+)
+
+
+def _imports_relay_provider(index_text: str) -> bool:
+    """基于 JS 词法扫描严格判定 index.mjs 是否通过真实 ESM import 接入 relay provider。
+
+    字符串字面量、模板字符串与正则字面量作为原子 token 处理，绝不把注释、正则内引号、
+    裸字符串或字符串内 `; import ... from "..."` 误判为真实 import；支持单行、多行、命名空间及副作用 import。
+    """
+    tokens: list[tuple[str, str]] = []
+    for m in _JS_LEX_RE.finditer(index_text):
+        kind = m.lastgroup
+        if kind in ("comment", "regex", "regex_bol", "regex_kw"):
+            continue
+        if kind == "str":
+            tokens.append(("STR", m.group(0)[1:-1].strip()))
+        elif kind == "tpl":
+            tokens.append(("TPL", ""))
+        elif kind == "id":
+            tokens.append(("ID", m.group(0)))
+        elif kind == "sym":
+            tokens.append(("SYM", m.group(0)))
+
+    n = len(tokens)
+    i = 0
+    while i < n:
+        kind, val = tokens[i]
+        # 仅识别语句级 import（排除属性访问 `obj.import` 与动态调用 `import(...)`）
+        prev_sym = tokens[i - 1] if i > 0 else (None, None)
+        if kind == "ID" and val == "import" and prev_sym != ("SYM", "."):
+            j = i + 1
+            if j < n and tokens[j] in (("SYM", "("), ("SYM", ":"), ("SYM", "="), ("SYM", ".")):
+                i = j + 1
+                continue
+            # 副作用导入：import "spec"
+            if j < n and tokens[j][0] == "STR":
+                spec = tokens[j][1]
+                if any(spec == mk or spec.endswith("/" + mk) for mk in RELAY_PLUGIN_MARKERS):
+                    return True
+                i = j + 1
+                continue
+            # 常规导入：import ... from "spec"（支持多行花括号与 `* as x`）
+            while j < n and tokens[j] != ("SYM", ";"):
+                if tokens[j] == ("ID", "from") and j + 1 < n and tokens[j + 1][0] == "STR":
+                    spec = tokens[j + 1][1]
+                    if any(spec == mk or spec.endswith("/" + mk) for mk in RELAY_PLUGIN_MARKERS):
+                        return True
+                    j += 2
+                    break
+                if tokens[j] == ("ID", "import"):
+                    break
+                j += 1
+            i = j
+            continue
+        i += 1
+    return False
 # breaker 是唯一**本地**写面动作（只改 circuits.json）：offline 也允许发布
 BREAKER_KIND = "breaker"
 # 账单源的行内站身份键（导入时消费，不落盘成账单字段）
@@ -2589,15 +2655,21 @@ def env_base(env: str) -> str:
 
 
 def current_env(env: str | None = None, *, env_fn=None) -> tuple[str, str]:
-    """(上次 setup 的记录值, base)。记录缺失 → RuntimeError（不换 setup 模式、不猜 env）。"""
+    """(上次 setup 的记录值, base)。记录缺失或返回空值 → RuntimeError（fail-closed，不把 None 转成 'None'）。"""
     if env is not None:
-        return str(env), env_base(env)
+        val = str(env).strip()
+        if not val:
+            raise RuntimeError("env 参数为空，无法确定投影环境")
+        return val, env_base(val)
     fn = env_fn
     if fn is None:
         from .._host_bridge import last_setup_env
 
         fn = last_setup_env
-    name = str(fn())
+    raw = fn()
+    if raw is None or not str(raw).strip():
+        raise RuntimeError("无 setup env 记录（aigateway/dotai setup-env.json 均缺失或无效）")
+    name = str(raw).strip()
     return name, env_base(name)
 
 
@@ -2669,7 +2741,7 @@ def load_plugins(plugins_path: Path) -> tuple[set[str], dict, set[str]]:
             index_text = (plugin_dir / "index.mjs").read_text(encoding="utf-8")
         except OSError:
             continue
-        if any(marker in index_text for marker in RELAY_PLUGIN_MARKERS):
+        if _imports_relay_provider(index_text):
             guarded.add(plugin_dir.name)
     return guarded, names, disabled
 
@@ -4755,10 +4827,28 @@ def import_skipped_keys(snapshot: dict) -> list[str]:
     return sorted(out)
 
 
+def _unguarded_belongs_to_station(item: object, station_ids: set[str]) -> bool:
+    """判断一条 coverage.unguarded 项是否归属于指定站集合（缺站前缀的通用项保守归属全站）。"""
+    if isinstance(item, dict):
+        carrier = str(item.get("carrier") or item.get("station_id") or "").strip().lower()
+        if not carrier:
+            return True
+        canon = (canonical_station_id(carrier) or "").lower()
+        return carrier in station_ids or (bool(canon) and canon in station_ids)
+    if isinstance(item, str):
+        if "/" not in item:
+            return True
+        prefix = item.split("/", 1)[0].strip().lower()
+        canon = (canonical_station_id(prefix) or "").lower()
+        return prefix in station_ids or (bool(canon) and canon in station_ids)
+    return True
+
+
 def build_stations(*, events: list[dict], station_costs: dict, balance_snapshot: dict,
                    circuits: dict, cache_snapshot: dict, coverage_detail: dict,
                    coverage: dict, armed: bool, degraded: bool, now: float,
-                   generated_at: str, station_providers: dict | None = None) -> dict:
+                   generated_at: str, station_providers: dict | None = None,
+                   runner_degraded: bool | None = None) -> dict:
     """§6.2 卡片数据源：站级聚合（settled 只来自 charge_event、estimated 只来自路由估算）。
 
     两个金额口径**永不相加**：无 charge_event 的站 settled_usd=null，绝不用估算顶替实付。
@@ -4862,8 +4952,19 @@ def build_stations(*, events: list[dict], station_costs: dict, balance_snapshot:
         cov = (station_cov.get(station_id)
                or (station_cov.get(console_alias) if console_alias else None)
                or {"protected": 0, "total": 0})
+        my_ids = {station_id.lower()} | ({console_alias.lower()} if console_alias else set())
+        unguarded_items = coverage.get("unguarded") or []
+        station_has_unguarded = any(
+            _unguarded_belongs_to_station(u, my_ids) for u in unguarded_items
+        )
+        global_degraded = (
+            bool(runner_degraded)
+            if runner_degraded is not None
+            else (bool(degraded) and not bool(unguarded_items))
+        )
         station_degraded = bool(
-            degraded or coverage.get("unguarded")
+            global_degraded
+            or station_has_unguarded
             or (int(cov.get("total") or 0) > int(cov.get("protected") or 0))
         )
         raw_providers = (providers_by_station.get(station_id)
@@ -5452,7 +5553,7 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
     # armed = 每个「仍会发请求」的按量 carrier 都被 relay guard 覆盖（§7.3）；
     # 停用站（off 插件）不属于保护面，故不影响 armed。
     ctx["armed"] = coverage_error is None and not coverage["unguarded"]
-    ctx["degraded"] = coverage_error is not None or bool(coverage["unguarded"])
+    ctx["degraded"] = coverage_error is not None
     if coverage_error is not None:
         alerts.append({
             "kind": "alert", "key": "guard_coverage_unavailable", "severity": "P0",
@@ -6472,12 +6573,16 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
         # 生产不传 --cache-snapshot：由本轮 cache_evidence + 实测命中推导站级缓存面，
         # 否则卡片 cache 列永远“—”（计划 §2.4/§6.2 要求展示自身实测）。
         cache_data = cache_snapshot_from_evidence(cache_evidence, verdicts)
+    runner_degraded = bool(ctx["degraded"])
+    if coverage["unguarded"]:
+        ctx["degraded"] = True
     stations_doc = build_stations(
         events=station_events,
         station_costs=station_costs, balance_snapshot=balance_stations, circuits=circuits,
         cache_snapshot=cache_data, coverage_detail=coverage_detail, coverage=coverage,
         armed=ctx["armed"], degraded=ctx["degraded"], now=now, generated_at=_iso(now),
         station_providers=station_providers,
+        runner_degraded=runner_degraded,
     )
     try:
         save_atomic(stations_path, dump_json(stations_doc), mode=0o600)

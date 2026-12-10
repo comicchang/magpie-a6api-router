@@ -1144,27 +1144,24 @@ def _pick_near_group(band: Sequence[RankedCandidate], room: int,
 
 def _normal_anchor_index(ordered: Sequence[RankedCandidate], *,
                          promo_gap: float = DEFAULT_PROMO_GAP) -> int:
-    """定位常态市场档锚点下标：跳过前排极端促销低价（比后方常态档便宜 ≥promo_gap 倍）。
+    """定位常态市场档锚点下标：仅跳过前排「孤立单条」极端促销低价（比后续密集常态群便宜 ≥promo_gap 倍）。
 
-    保留极端低价渠道作“薅羊毛红利”进入池子，但把质量带宽与代差锚定在常态市场档，
-    避免单条 1-micro 促销渠道把整个模型孤立成 1 条脆弱单点。
+    严格防倒挂约束（杜绝 12×–20× 尾部贵渠倒挂为常态锚）：
+    1. 若前排已有 ≥2 条紧凑渠道（`ordered[1] < ordered[0] * promo_gap`），低价档本身已非单点，绝不跳过；
+    2. 仅当全市场至少 4 条且 `ordered[0]` 为孤立单条促销（`ordered[1] >= ordered[0] * promo_gap`），
+       同时后方至少 3 条（`ordered[1..3]`）构成紧凑常态群（均 `< ordered[1] * 2.0`）时，才跳过 `ordered[0]`。
     """
     n = len(ordered)
-    if n <= 1:
+    if n < 4 or ordered[0].score <= 0:
         return 0
-    # 若紧随其后的若干条中存在明显常态档（与更后方平滑衔接），跳过 <1/promo_gap 的极低前缀
-    idx = 0
-    while idx + 1 < n and ordered[idx].score > 0:
-        nxt = ordered[idx + 1].score
-        # 检查是否发生 ≥promo_gap 跳变，或当前条比后续常态参考（第 idx+2 条）便宜 ≥promo_gap 倍
-        if nxt >= ordered[idx].score * promo_gap:
-            idx += 1
-            continue
-        if idx + 2 < n and ordered[idx + 2].score >= ordered[idx].score * promo_gap:
-            idx += 1
-            continue
-        break
-    return idx
+    nxt = ordered[1].score
+    if (
+        nxt >= ordered[0].score * promo_gap
+        and ordered[2].score < nxt * 2.0
+        and ordered[3].score < nxt * 2.0
+    ):
+        return 1
+    return 0
 
 
 def _apply_supplier_diversity(band: Sequence[RankedCandidate], *,
@@ -1211,8 +1208,8 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
       3. 从锚点起沿分数序纳入候选：
          · 超过 `target_min`（默认 1）后，遇到相邻代差（`≥ cliff_ratio`）或累计倍率
            超带（`> anchor × max_spread`）即截断——只有 1–2 条能用就只留 1–2 条，绝不硬凑垃圾；
-         · 若头名比次名便宜 1.5×–`backup_max_ratio`（默认 4×，仍拒 5× 垃圾）导致孤立成 1 条
-           单点，保留头名作 `price_asc` 主路由，同时把次名及其常态同档纳入作零常态成本的备援；
+         · 若头名比次名便宜 1.5×–`backup_max_ratio`（默认 2×，仍拒高价垃圾）导致孤立成 1 条
+           单点，保留头名作 `price_asc` 主路由，同时把次名及其常态同档纳入作备援；
          · 只要都在质量带宽内，默认不设硬上限（`capacity=None`），大量同价好渠道全部纳入；
       4. 全池软供应商分散：存在 ≥2 个不同供应商时单供应商最多保留 `max_per_supplier` 条；
          若调用方显式指定有限 `capacity`，超出部分按 `_pick_near_group` 多样性择优。
@@ -1276,9 +1273,8 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
         quality.append(cand)
         prev_score = cand.score
 
-    # 头名孤立防单点（price_asc 零常态成本备援）：
-    # 头名比次名便宜 1.5×–backup_max_ratio（默认 4×）时，次名及其常态同档并非 5× 垃圾，
-    # 在 price_asc 下仅在头名故障/429 时接管；将其作为常态备援档纳入，消除单成员单点故障。
+    # 头名孤立防单点（受控价差备援）：
+    # 头名比次名便宜 1.5×–backup_max_ratio（默认 2×）时纳入次名防单点，拒绝 3–4× 高价粘滞风险。
     if len(quality) == 1 and total >= 2:
         head_score = quality[0].score
         second = ordered[1]

@@ -801,12 +801,13 @@ def pool_evidence(text: str, *, ours: "frozenset[str] | None" = None) -> dict:
             model = _model_after(line, marker)
             if model and not _governable(model, ours_set):
                 continue
-            evidence["modes"]["manual"] += 1
+            mode = "auto" if "auto 池" in line else "manual"
+            evidence["modes"][mode] += 1
             evidence["observed"] += 1
             if model:
                 bucket = ("empty_models" if marker == "[POOL-EMPTY]" else "degraded_models")
                 evidence[bucket].append(model)
-                model_modes[model] = "manual"
+                model_modes[model] = mode
             continue
         if "[ok]" in line:
             model = _model_after(line, "[ok]")

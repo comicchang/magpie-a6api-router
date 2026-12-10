@@ -1314,8 +1314,43 @@ describe("防护行覆盖口径（站级只有 protected/total，缺口取顶层
         }),
       );
       const res = readA6apiProtection({ stateDir: dir });
-      expect(res.data.guard_coverage.unguarded).toEqual(["a6api/glm-5.4", "mify/deepseek/deepseek-v4-flash"]);
+      expect(res.data.guard_coverage.unguarded).toEqual(["a6api/glm-5.4"]);
       expect(JSON.stringify(res)).not.toContain("[object Object]");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("readA6apiProtection 站级过滤隔离他站 unguarded，不把 mify 缺口污染到 a6api 卡片", () => {
+    const dir = mkdtempSync(join(tmpdir(), "a6api-bp-iso-"));
+    try {
+      writeFileSync(
+        join(dir, "stations.json"),
+        JSON.stringify({
+          schema_version: 1,
+          generated_at: new Date().toISOString(),
+          armed: true,
+          degraded: true,
+          guard_coverage: {
+            protected: 10,
+            total: 11,
+            unguarded: [{ carrier: "mify", model: "glm-5.3" }],
+          },
+          stations: [
+            {
+              station_id: "a6api",
+              name: "a6api",
+              status: "healthy",
+              armed: true,
+              degraded: false,
+              guard_coverage: { protected: 10, total: 10 },
+            },
+          ],
+        }),
+      );
+      const res = readA6apiProtection({ stateDir: dir });
+      expect(res.data.guard_coverage).toEqual({ protected: 10, total: 10, unguarded: [] });
+      expect(res.data.degraded).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1525,5 +1560,98 @@ describe("防静默失败：formatPythonError 与 degraded 阶段详情日志", 
     await tick();
     expect(logs.at(-1)).toContain("降级完成");
     expect(logs.at(-1)).toContain("spend-watch");
+  });
+});
+
+describe("billing-protection 站级视图隔离（R2-P1-4）", () => {
+  it("他站 unguarded 致全局 degraded=true 时，a6api 站级 out.degraded=false 且 stations[0].status=healthy", async () => {
+    const { readBillingProtection } = await import("./vendor/magpie-shared/billing-protection.mjs");
+    const tmp = mkdtempSync(join(tmpdir(), "bp-station-iso-"));
+    try {
+      const nowIso = new Date().toISOString();
+      writeFileSync(
+        join(tmp, "stations.json"),
+        JSON.stringify({
+          generated_at: nowIso,
+          armed: true,
+          degraded: true,
+          guard_coverage: {
+            protected: 10,
+            total: 11,
+            unguarded: [{ carrier: "openrouter", model: "meta/free" }],
+          },
+          stations: [
+            {
+              station_id: "a6api",
+              name: "A6API",
+              armed: true,
+              degraded: false,
+              last_event_at: nowIso,
+              observed_requests: 50,
+              guard_coverage: { protected: 10, total: 10, unguarded: [] },
+            },
+          ],
+        }),
+        "utf8"
+      );
+      const view = readBillingProtection({ stateDir: tmp, stationFilter: "a6api" });
+      expect(view.degraded).toBe(false);
+      expect(view.guard_coverage.unguarded).toEqual([]);
+      expect(view.guard_coverage.protected).toBe(10);
+      expect(view.stations.length).toBe(1);
+      expect(view.stations[0].status).toBe("healthy");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("裸他站名 mify（无 /model）不污染 a6api，且大小写不敏感匹配 A6API/glm-5.4（R4-P2-2）", async () => {
+    const { readBillingProtection } = await import("./vendor/magpie-shared/billing-protection.mjs");
+    const tmp = mkdtempSync(join(tmpdir(), "bp-station-case-"));
+    try {
+      const nowIso = new Date().toISOString();
+      writeFileSync(
+        join(tmp, "stations.json"),
+        JSON.stringify({
+          generated_at: nowIso,
+          armed: false,
+          degraded: true,
+          guard_coverage: {
+            protected: 10,
+            total: 12,
+            unguarded: [
+              { carrier: "mify", model: "" },
+              { carrier: "A6API", model: "glm-5.4" },
+            ],
+          },
+          stations: [
+            {
+              station_id: "a6api",
+              name: "A6API",
+              armed: true,
+              degraded: false,
+              last_event_at: nowIso,
+              observed_requests: 50,
+              guard_coverage: { protected: 10, total: 11, unguarded: [] },
+            },
+            {
+              station_id: "mify",
+              name: "Mify",
+              armed: false,
+              degraded: true,
+              last_event_at: nowIso,
+              observed_requests: 10,
+              guard_coverage: { protected: 0, total: 1, unguarded: [] },
+            },
+          ],
+        }),
+        "utf8"
+      );
+      const view = readBillingProtection({ stateDir: tmp, stationFilter: "a6api" });
+      expect(view.guard_coverage.unguarded).toEqual(["A6API/glm-5.4"]);
+      expect(view.degraded).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

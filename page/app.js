@@ -441,8 +441,11 @@ function renderRouting(d) {
   const openModels = typeof el.querySelectorAll === "function"
     ? new Set([...el.querySelectorAll("details.route[open]")].map((node) => node.dataset.model))
     : new Set();
+  const tokErrs = Array.isArray(routing.tokenErrors) ? routing.tokenErrors.filter((e) => e && e.error) : [];
+  const tokErrBanner = tokErrs.length
+    ? `<div class="banner warn">部分 token 订阅拉取失败：${esc(tokErrs.map((e) => `token#${e.tokenId ?? "?"} ${e.error}`).join("；"))}</div>`
+    : "";
   if (!entries.length) {
-    const tokErrs = Array.isArray(routing.tokenErrors) ? routing.tokenErrors.filter((e) => e && e.error) : [];
     const detail = tokErrs.length
       ? `：${tokErrs.map((e) => `token#${e.tokenId ?? "?"} ${e.error}`).join("；")}`
       : "（检查控制台凭据与 /api/subscriptions）";
@@ -491,7 +494,7 @@ function renderRouting(d) {
       </div>
     </details>`;
   }).join("");
-  el.innerHTML = `<div class="route-head"><span>模型</span><span>健康/池</span><span>池内最优</span><span>全市场最优</span><span>偏差 = 池内 / 市场</span><span>替换收益</span><span>状态 / 原因 / 优化</span></div>${rows}`;
+  el.innerHTML = `${tokErrBanner}<div class="route-head"><span>模型</span><span>健康/池</span><span>池内最优</span><span>全市场最优</span><span>偏差 = 池内 / 市场</span><span>替换收益</span><span>状态 / 原因 / 优化</span></div>${rows}`;
   if (typeof el.querySelectorAll === "function") {
     for (const node of el.querySelectorAll("details.route")) {
       if (openModels.has(node.dataset.model)) node.open = true;

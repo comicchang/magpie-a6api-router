@@ -544,9 +544,10 @@ def plan_member_ops(current, target, *,
     - 池宽无硬上限（`capacity=None`）：大量优质同价好渠道可单调并集加入，不因“满池”互相踢人；
     - Lazy Add（`lazy_pool=True`）：当现池已健康且 `price_asc` 首选已接近最优（`winner_ok`），
       仅懒惰补入核心优带（`score <= core_threshold`）成员，边际渠道不频繁写入；
-    - Lazy Evict（`lazy_pool=True`）：只驱逐明确故障/劫持/显著劣化（`hard_unhealthy` /
-      `price_asc_hijacker` / `evict_bad > 2.20×`），宽死区 `[1.60×, 2.20×]` 内的在池成员
-      零写入保留（`lazy_deadband_keep`），消除多机边界打架；
+    - Lazy Evict（`lazy_pool=True`）：驱逐明确故障/劫持/显著劣化（`hard_unhealthy` /
+      `price_asc_hijacker` / `evict_bad` 含 >1.75× 综合分、>1.45× 裸价且 >1.30× 分、或动态成本渗血），
+      以及在目标优带已全部在池（`target_set <= sched`）且超 `worst_kept × (1 + max(gain, 18%))`
+      时的池外滞留成员（`outperformed_by_pool`），其余边际成员零写入保留（`lazy_deadband_keep`）；
     - `policy_remove=False`（auto 池）：策略删（评分替换/容量收缩）关闭，证据硬删
       （hijacker/hard_unhealthy/degraded_spread/forced）仍然生效——2026-11-27 会诊决议 A2；
     - 纯因果新鲜度：本机快照早于平台 `created_at`/`removed_at` 时不用旧快照推翻新写，零冷却记仇。
@@ -667,7 +668,7 @@ def plan_member_ops(current, target, *,
         # 证据硬剔（缓存坍缩/线路 deny/成功率崩/价格劫持）优先于「满足严格门」的反向
         # 保护：严格门只看配置面，不看实测缓存与线路健康；2026-12-01 实证 5565 以
         # 0% 缓存满足严重门被永久保护、每轮 add 失败又跳过删除，坏线路永不退池。
-        if cid in protected_set and cid not in (hard_bad_set | hijacker_set | soft_bad_set):
+        if cid in protected_set and cid not in (hard_bad_set | hijacker_set | soft_bad_set | evict_bad_set):
             holds.append({"channel_id": cid, "reason": "strict_gate_protected"})
             continue
         if live_removes >= int(max_remove):
@@ -700,8 +701,24 @@ def plan_member_ops(current, target, *,
                 continue
             reason = "soft_evidence"
         elif lazy_pool:
-            holds.append({"channel_id": cid, "reason": "lazy_deadband_keep"})
-            continue
+            # 生产守护模式（lazy_pool=True）下：当目标优带成员已全部在池且满足池底时，
+            # 对明显劣于目标最差成员（超过 max(gain, STATELESS_REPLACE_GAIN=18%) 滞回带）的
+            # 池外滞留成员仍允许出清，避免 manual 池高价成员永久滞留死区；
+            # 目标尚未完全在池或差幅在滞回带内则保持 lazy_deadband_keep 防多机乒乓。
+            lazy_margin = max(gain, STATELESS_REPLACE_GAIN)
+            if (
+                policy_remove
+                and score is not None
+                and worst_kept is not None
+                and bool(target_set)
+                and target_set <= sched
+                and len(target_set) >= keep
+                and score > worst_kept * (1.0 + lazy_margin)
+            ):
+                reason = "outperformed_by_pool"
+            else:
+                holds.append({"channel_id": cid, "reason": "lazy_deadband_keep"})
+                continue
         elif not forced and not policy_remove:
             # 策略删（评分替换/容量收缩类）关：auto 池只允许证据硬删
             # （hijacker/hard_unhealthy/degraded_spread/forced），防止把需求优化
@@ -995,13 +1012,251 @@ def channel_local_failure_signals(
 
 
 #: 证据硬剔理由（plan/apply 共用）：满足严格门也不能阻止这些删除。
-EVIDENCE_HARD_REASONS = frozenset({"hard_unhealthy", "price_asc_hijacker"})
-#: 新增失败轮仍允许执行的硬剔子集（劫持/替换类删除保持跳过，刻意保守）。
-ADD_FAILURE_EVICT_REASONS = frozenset({"hard_unhealthy"})
+EVIDENCE_HARD_REASONS = frozenset({"hard_unhealthy", "price_asc_hijacker", "degraded_spread"})
+#: 新增失败轮仍允许执行的硬剔子集（硬坏与低价劫持即使无关 add 失败也必须清理，前提仍守住 min_keep）。
+ADD_FAILURE_EVICT_REASONS = frozenset({"hard_unhealthy", "price_asc_hijacker"})
 POOL_EVICT_CACHE_HIT_BPS = 3000
 POOL_CACHE_EVICT_MIN_SAMPLES = 20
-PRICE_ASC_HIJACK_ADMIT_TOL = 1.22
-PRICE_ASC_HIJACK_EVICT_TOL = 1.35
+PRICE_ASC_HIJACK_ADMIT_TOL = 1.18
+PRICE_ASC_HIJACK_EVICT_TOL = 1.26
+
+COST_BLEED_WINDOW_S = 6 * 3600
+COST_BLEED_MIN_CALLS = 20
+COST_BLEED_MIN_SHARE = 0.60
+COST_BLEED_RAW_SPREAD = 1.12
+
+
+def load_a6api_charge_rows(state_dir: Path | None = None) -> list[dict]:
+    """只读加载本地 billing-guard/charge_snapshot.json 的 a6api 扣费明细行（零远端请求）。"""
+    from . import billing_events as _be
+    base = _be.state_dir(state_dir)
+    path = Path(base) / "charge_snapshot.json"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    stations = doc.get("stations") if isinstance(doc, dict) else None
+    a6 = stations.get("a6api") if isinstance(stations, dict) else None
+    rows = a6.get("rows") if isinstance(a6, dict) else None
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+_BLEED_BAD_FAILURE_CODES = frozenset({
+    "all_upstreams_failed",
+    "upstream_unavailable_retry",
+    "upstream_unavailable",
+    "upstream_error",
+    "upstream_invalid_response",
+    "do_request_failed",
+    "empty_response",
+    "empty_stream_response",
+})
+
+
+def _is_healthy_bleed_peer(row: dict) -> bool:
+    """判断市场行是否具备作为成本渗血低价对照基线的健康资质（排除残血/无缓存/禁用/冷却/未恢复故障渠道）。"""
+    if row.get("user_channel_disabled") is True or row.get("supplier_channel_disabled") is True:
+        return False
+    avail = row.get("listing_availability")
+    if avail is False or avail == 0:
+        return False
+    if _cr._is_row_cooling(row) or _cr.is_tail_outage(row) or _is_cache_collapsed(row):
+        return False
+    sr24 = _num(row.get("success_rate_24h"))
+    if sr24 is not None and sr24 < 9000:
+        return False
+    sr_rec = _num(row.get("recent_success_rate"))
+    samples = _num(row.get("sample_count"))
+    if sr_rec is not None and (samples is None or samples >= 20) and sr_rec < 8500:
+        return False
+    failure = str(row.get("last_failure_code") or "").strip()
+    if failure in _BLEED_BAD_FAILURE_CODES:
+        fail_at = _num(row.get("last_failure_at"))
+        ok_at = _num(row.get("last_success_at"))
+        if fail_at is None or ok_at is None or fail_at <= 0 or ok_at <= 0 or fail_at >= ok_at:
+            return False
+    return True
+
+
+def _row_eff_cost_estimate(row: dict) -> float | None:
+    """仅作成本渗血预筛的有效成本估算（防止低裸价低缓存劫持渠借刀误杀高缓存最优主渠）。"""
+    try:
+        p, _pflags = _cr.prices(row)
+        h = _cr.cache_rate(row, [])
+        if p is None or h is None:
+            return None
+        eff = _cr.effective_cost(p, h, _cr.Workload())
+        return float(eff) if (eff is not None and math.isfinite(float(eff)) and float(eff) > 0) else None
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def _normal_raw_anchor(values: Iterable[float], *, promo_gap: float = 3.0) -> float | None:
+    """常态挂牌裸价锚点：与 channel_ranker._normal_anchor_index 同口径，仅跳过前排孤立单条极端促销，绝不把尾部 12×–20× 贵渠当锚点。"""
+    ordered = sorted(v for v in values if math.isfinite(v) and v > 0)
+    n = len(ordered)
+    if n == 0:
+        return None
+    if n < 4:
+        return ordered[0]
+    nxt = ordered[1]
+    if (
+        nxt >= ordered[0] * promo_gap
+        and ordered[2] < nxt * 2.0
+        and ordered[3] < nxt * 2.0
+    ):
+        return nxt
+    return ordered[0]
+
+
+def _is_consume_charge_type(row_type: object) -> bool:
+    """判断扣费明细行 type 是否为消费记录（None 兼容旧格式；2 / 2.0 / '2' 视为消费）。"""
+    if row_type is None:
+        return True
+    if isinstance(row_type, bool):
+        return False
+    if isinstance(row_type, (int, float)):
+        return math.isfinite(float(row_type)) and float(row_type) == 2.0
+    text = str(row_type).strip()
+    if text == "2":
+        return True
+    try:
+        return float(text) == 2.0
+    except ValueError:
+        return False
+
+
+def detect_cost_bleed_channels(
+    charge_rows: Iterable[dict],
+    live_rows: Iterable[dict],
+    subs_by_model: dict[str, list[dict]],
+    *,
+    now: float | None = None,
+    window_s: float = COST_BLEED_WINDOW_S,
+    min_calls: int = COST_BLEED_MIN_CALLS,
+    min_share: float = COST_BLEED_MIN_SHARE,
+    raw_spread: float = COST_BLEED_RAW_SPREAD,
+    excluded_peers_by_model: Mapping[str, set[int]] | None = None,
+) -> dict[str, set[int]]:
+    """动态成本渗血检测（纯函数）：识别被 A6API 粘滞亲和锁死烧钱的偏贵池成员。
+
+    触发条件（全满足才触发，防误伤与乒乓）：
+    1. 在滚动 `window_s`（默认 6h）内，该成员承载该模型 ≥`min_calls` 次消费调用（type==2）且占 ≥`min_share`（60%）总费用；
+    2. 同一订阅池内存在至少 1 个**未冷却、健康（非无缓存/低成功率/未恢复故障/禁用/本地拒绝）且非极端促销离群**的更便宜同行；
+    3. 该成员挂牌裸价 > 该健康常态同行裸价 × `raw_spread`（1.12×），且若两者皆可算有效成本，其有效成本亦高于该同行。
+    """
+    now_ts = time.time() if now is None else float(now)
+    promo_gap = float(getattr(_cr, "DEFAULT_PROMO_GAP", 3.0))
+    raw_by_mc: dict[tuple[str, int], float] = {}
+    eff_by_mc: dict[tuple[str, int], float] = {}
+    healthy_market_raws: dict[str, list[float]] = {}
+    healthy_by_mc: dict[tuple[str, int], bool] = {}
+    for row in live_rows:
+        if not isinstance(row, dict):
+            continue
+        m = str(row.get("model_name") or "").strip()
+        try:
+            cid = int(row.get("channel_id"))
+        except (TypeError, ValueError):
+            continue
+        if not m or cid <= 0:
+            continue
+        ratio = None
+        for key in ("realtime_ratio_usd", "ratio"):
+            val = _num(row.get(key))
+            if val is not None and val > 0:
+                ratio = val
+                break
+        if ratio is None:
+            micros = _num(row.get("input_price_micros"))
+            if micros is not None and micros > 0:
+                ratio = micros / 1_000_000.0
+        if ratio is not None and ratio > 0:
+            raw_by_mc[(m, cid)] = ratio
+            eff_val = _row_eff_cost_estimate(row)
+            if eff_val is not None:
+                eff_by_mc[(m, cid)] = eff_val
+            is_ok = _is_healthy_bleed_peer(row)
+            healthy_by_mc[(m, cid)] = is_ok
+            if is_ok:
+                healthy_market_raws.setdefault(m, []).append(ratio)
+
+    spend_by_model: dict[str, dict[int, tuple[int, float]]] = {}
+    for row in charge_rows:
+        if not isinstance(row, dict):
+            continue
+        if not _is_consume_charge_type(row.get("type")):
+            continue
+        m = str(row.get("model_name") or "").strip()
+        if not m:
+            continue
+        ts = _epoch_of(row.get("created_at"))
+        if ts is not None and ts > 1e12:
+            ts = ts / 1000.0
+        if ts is None or (now_ts - ts) > float(window_s):
+            continue
+        try:
+            cid = int(row.get("channel") or row.get("channel_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        q = _num(row.get("quota"))
+        if cid <= 0 or q is None or q <= 0:
+            continue
+        slot = spend_by_model.setdefault(m, {})
+        prev_n, prev_q = slot.get(cid, (0, 0.0))
+        slot[cid] = (prev_n + 1, prev_q + q)
+
+    bleed: dict[str, set[int]] = {}
+    for model, subs in (subs_by_model or {}).items():
+        if not subs:
+            continue
+        sub = pool_preview.canonical_subscription(subs) or subs[0]
+        sched = set(_schedulable_member_ids(sub) or ())
+        cooling = set(_cooling_member_ids(sub))
+        excluded = set((excluded_peers_by_model or {}).get(model) or ())
+        healthy_sched = sched - cooling - excluded
+        if not healthy_sched:
+            continue
+        # 仅把健康且非极端促销离群的池内同行纳入基线池，防止残血 0% 缓存或 0.05× 促销离群误杀正常主渠
+        market_anchor = _normal_raw_anchor(healthy_market_raws.get(model) or (), promo_gap=promo_gap)
+        promo_floor = (market_anchor / promo_gap) if (market_anchor is not None and market_anchor > 0) else 0.0
+        peer_raws = {
+            cid: raw_by_mc[(model, cid)]
+            for cid in healthy_sched
+            if (model, cid) in raw_by_mc
+            and healthy_by_mc.get((model, cid), False)
+            and raw_by_mc[(model, cid)] >= promo_floor - 1e-12
+        }
+        if not peer_raws:
+            continue
+        per_cid = spend_by_model.get(model) or {}
+        total_q = sum(q for _, q in per_cid.values())
+        if total_q <= 0:
+            continue
+        # 遍历 6h 窗口内实际发生大额消费的渠道（含刚被驱逐出池的渗血渠），避免驱逐后下一轮失忆复活导致 add/remove 乒乓
+        flagged: set[int] = set()
+        for cid, (calls, q) in per_cid.items():
+            if calls < int(min_calls) or (q / total_q) < float(min_share):
+                continue
+            ratio = raw_by_mc.get((model, cid))
+            if ratio is None or ratio <= 0:
+                continue
+            cand_eff = eff_by_mc.get((model, cid))
+            has_cheaper_peer = any(
+                pid != cid
+                and ratio > pr * float(raw_spread)
+                and (
+                    cand_eff is None
+                    or (model, pid) not in eff_by_mc
+                    or cand_eff > eff_by_mc[(model, pid)]
+                )
+                for pid, pr in peer_raws.items()
+            )
+            if has_cheaper_peer:
+                flagged.add(cid)
+        if flagged:
+            bleed[model] = flagged
+    return bleed
 
 
 def _cache_evict_floor_bps(model: str | None) -> int:

@@ -545,16 +545,36 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
 # ---- 订阅池 / 当前路由面：把“市场最优”与“我们实际池子”放在同一把尺子上 ----
 
 def _subscriptions(base: str, sess: str | None, token: str | None, uid: str | None,
-                   token_id: int) -> list[dict]:
-    data = _get_json(
-        f"{base}/api/subscriptions?p=1&page_size=100&token_id={token_id}",
-        token=token or sess,
-        uid=uid,
-    )
-    items = (data.get("data") or {}).get("items")
-    if not isinstance(items, list):
-        raise ValueError("subscriptions 响应 items 非 list")
-    return [item for item in items if isinstance(item, dict)]
+                   token_id: int, *, page_size: int = 100, max_pages: int = 10) -> list[dict]:
+    collected: list[dict] = []
+    seen_ids: set[int | str] = set()
+    for page in range(1, max(1, int(max_pages)) + 1):
+        data = _get_json(
+            f"{base}/api/subscriptions?p={page}&page_size={page_size}&token_id={token_id}",
+            token=token or sess,
+            uid=uid,
+        )
+        items = (data.get("data") or {}).get("items")
+        if not isinstance(items, list):
+            raise ValueError("subscriptions 响应 items 非 list")
+        page_dicts = [item for item in items if isinstance(item, dict)]
+        added_in_page = 0
+        for item in page_dicts:
+            sid = item.get("id")
+            dedup_key: int | str | None = None
+            if isinstance(sid, int) and not isinstance(sid, bool):
+                dedup_key = sid
+            elif isinstance(sid, str) and sid.strip():
+                dedup_key = sid.strip()
+            if dedup_key is not None:
+                if dedup_key in seen_ids:
+                    continue
+                seen_ids.add(dedup_key)
+            collected.append(item)
+            added_in_page += 1
+        if len(page_dicts) < int(page_size) or added_in_page == 0:
+            break
+    return collected
 
 
 def _num(value: object) -> float | None:

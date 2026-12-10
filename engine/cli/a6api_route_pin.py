@@ -1286,9 +1286,12 @@ def member_targets(rows: list[dict], models: list[str], *,
                    recent_multipliers_by_model: dict[str, dict[int, float]] | None = None,
                    overcharge_denied_by_model: dict[str, set[int]] | None = None,
                    slow_denied_by_model: dict[str, set[int]] | None = None,
+                   cost_bleed_by_model: dict[str, set[int]] | None = None,
+                   in_pool_sched_by_model: dict[str, set[int]] | None = None,
                    ) -> dict[str, dict]:
     overcharge_map = overcharge_denied_by_model or {}
     slow_map = slow_denied_by_model or {}
+    bleed_map = cost_bleed_by_model or {}
     def _slow_for(model: str) -> set[int]:
         return set(slow_map.get(model) or ())
 
@@ -1305,9 +1308,10 @@ def member_targets(rows: list[dict], models: list[str], *,
         and bool(rows)
         and bool(models)
         and os.environ.get("DOTAI_A6_SCORE_CACHE_DISABLE") != "1"
-        # 近窗微调让同一快照可能产生不同目标集：带微调时禁用共享缓存，
+        # 近窗微调或动态成本渗血驱逐让同一快照可能产生不同目标集：带微调/渗血时禁用共享缓存，
         # 否则缓存指纹（不含本地账本）会回放旧目标。
         and not recent_multipliers_by_model
+        and not any(bleed_map.get(m) for m in models)
         # 拒绝集合非空时缓存目标可能仍含被拒渠道（_strip 全拒会保留 1 条），
         # 且缓存条目不携带 hard_unhealthy 证据 → 直接绕过缓存重算。
         and not any(deny_fn(m) for m in models)
@@ -1332,6 +1336,8 @@ def member_targets(rows: list[dict], models: list[str], *,
         peak_ctx=peak_ctx, deny_fn=deny_fn,
         recent_multipliers_by_model=recent_multipliers_by_model,
         soft_denied_by_model={m: soft_for(m) for m in models},
+        cost_bleed_by_model=bleed_map,
+        in_pool_sched_by_model=in_pool_sched_by_model,
     )
     if cache_enabled and fingerprint and result:
         try:
@@ -2152,7 +2158,9 @@ def plan_report(models: list[str], subs_by_model: dict[str, list[dict]],
                 stale_by_model: dict[str, str] | None = None,
                 snapshot_ts_by_model: dict[str, float] | None = None,
                 quick_fix: bool = False,
-                max_add: int = 1, max_remove: int = 1
+                lazy_pool: bool = False,
+                max_add: int = 1, max_remove: int = 1,
+                replace_gain: float = DEFAULT_REPLACE_GAIN,
                 ) -> dict:
     """plan 的完整结果（打印面与机器可读面同一份数据，绝不各算一套）。
 
@@ -2160,8 +2168,8 @@ def plan_report(models: list[str], subs_by_model: dict[str, list[dict]],
      "reconcile": reconcile_plan(...)}——reconcile 段是逐模型动作清单（键见
     `reconcile_plan`），scope/findings 是本轮巡检范围与自检结果。targets_by_model
     缺省时 reconcile 按「当前成员」收敛（只比 config，不删成员）。`stale_by_model`
-    / `quick_fix` / `max_add` / `max_remove` 与 apply **同一份**语义（plan 展示的
-    差集就是 apply 会执行的那份，不另算一套）。
+    / `quick_fix` / `lazy_pool` / `max_add` / `max_remove` / `replace_gain` 与 apply
+    **同一份**语义（plan 展示的差集就是 apply 会执行的那份，不另算一套）。
     """
     return {"scope": scope_report(models, subs_by_model),
             "findings": scope_findings(models, subs_by_model),
@@ -2174,8 +2182,10 @@ def plan_report(models: list[str], subs_by_model: dict[str, list[dict]],
                                         stale_by_model=stale_by_model,
                                         snapshot_ts_by_model=snapshot_ts_by_model,
                                         quick_fix=bool(quick_fix),
+                                        lazy_pool=bool(lazy_pool),
                                         max_add=max_add,
-                                        max_remove=max_remove)}
+                                        max_remove=max_remove,
+                                        replace_gain=replace_gain)}
 
 
 def evaluate_pool_inputs(rows: list[dict], models: list[str], *,
@@ -2269,18 +2279,49 @@ def cmd_plan(args: argparse.Namespace) -> int:
         suggested, display_gates = evaluate_pool_inputs(
             live_rows, models, denylist=None, measured_hit=hits)
         perf_evidence = recent_perf_evidence()
+        overcharge_denied = overcharge_denied_by_model(models)
+        slow_denied = slow_denied_by_model(models, evidence=perf_evidence)
+        excluded_bleed_peers = {
+            m: (
+                set(_pool_ops_mod.channel_deny_channels(m))
+                | set(overcharge_denied.get(m) or ())
+                | set(slow_denied.get(m) or ())
+            )
+            for m in models
+        }
+        in_pool_sched_by_model: dict[str, set[int]] = {}
+        for m, m_subs in subs_by_model.items():
+            if not m_subs:
+                continue
+            sub0 = pool_preview.canonical_subscription(m_subs) or m_subs[0]
+            in_pool_sched_by_model[m] = (
+                set(_pool_ops_mod._schedulable_member_ids(sub0) or ())
+                - set(_pool_ops_mod._cooling_member_ids(sub0))
+            )
+        cost_bleed = _pool_ops_mod.detect_cost_bleed_channels(
+            _pool_ops_mod.load_a6api_charge_rows(), live_rows, subs_by_model,
+            excluded_peers_by_model=excluded_bleed_peers,
+        )
         targets = member_targets(
             live_rows, models, denylist=None, measured_hit=hits,
             recent_multipliers_by_model=recent_multipliers_by_model(
                 models, evidence=perf_evidence),
-            overcharge_denied_by_model=overcharge_denied_by_model(models),
-            slow_denied_by_model=slow_denied_by_model(
-                models, evidence=perf_evidence),
+            overcharge_denied_by_model=overcharge_denied,
+            slow_denied_by_model=slow_denied,
+            cost_bleed_by_model=cost_bleed,
+            in_pool_sched_by_model=in_pool_sched_by_model,
         )
         allow_create = bool(getattr(args, "allow_create", False))
         quick_fix = bool(getattr(args, "force_recovery", False))
+        demand_window = int(getattr(args, "demand_window", 0) or 0)
         max_add = int(getattr(args, "max_add", 1) or 0)
         max_remove = int(getattr(args, "max_remove", 1) or 0)
+        is_lazy = not (quick_fix or demand_window <= 0)
+        replace_gain = (
+            DEFAULT_REPLACE_GAIN
+            if not is_lazy
+            else _pool_ops_mod.STATELESS_REPLACE_GAIN
+        )
         stale_by_model = model_evidence_notes(rows, models)
         if stale_by_model:
             stale_summary = ", ".join(f"{m}:{note}" for m, note in sorted(stale_by_model.items()))
@@ -2291,9 +2332,11 @@ def cmd_plan(args: argparse.Namespace) -> int:
         report = plan_report(models, subs_by_model, targets_by_model=targets,
                              calibrations_by_model=calibrations,
                              stale_by_model=stale_by_model,
-                             snapshot_ts_by_model=snapshot_ts_by_model(rows),
+                             snapshot_ts_by_model=None if not is_lazy else snapshot_ts_by_model(rows),
                              quick_fix=quick_fix,
-                             max_add=max_add, max_remove=max_remove)
+                             lazy_pool=is_lazy,
+                             max_add=max_add, max_remove=max_remove,
+                             replace_gain=replace_gain)
         plan = report["reconcile"]
         for model in models:
             if model not in subs_by_model and not allow_create:

@@ -105,14 +105,18 @@ def get_setup_env() -> ModuleType | None:
 def last_setup_env() -> str | None:
     mod = get_setup_env()
     if mod is not None and hasattr(mod, "last_setup_env"):
-        return mod.last_setup_env()
-    state_file = Path.home() / ".local" / "share" / "dotai" / "setup-env.json"
-    try:
-        data = json.loads(state_file.read_text(encoding="utf-8"))
-        val = data.get("env") if isinstance(data, dict) else None
-        return str(val).strip() if val else None
-    except (OSError, ValueError):
-        return None
+        val = mod.last_setup_env()
+        return val.strip() if isinstance(val, str) and val.strip() else None
+    for rel in (("aigateway", "setup-env.json"), ("dotai", "setup-env.json")):
+        state_file = Path.home() / ".local" / "share" / rel[0] / rel[1]
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            val = data.get("env") if isinstance(data, dict) else None
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def env_is_offline(env: str) -> bool:

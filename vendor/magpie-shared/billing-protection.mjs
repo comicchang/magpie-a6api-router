@@ -560,6 +560,30 @@ export function readBillingProtection({
     stale: worst ? worst.stale === true : null,
     entries: degradation,
   };
+  let filteredUnguarded = out.guard_coverage.unguarded;
+  if (stationFilter) {
+    // 站级视图隔离：先按站前缀（大小写无关）过滤 unguarded，防止他站缺口既污染 out.degraded 又经 degradedAll 污染本站 status；
+    // 无 `/` 的裸站名若明确匹配其它已知站 id（如 "mify"），亦予以排除；其余未知通用项保守保留。
+    const filterLower = String(stationFilter).trim().toLowerCase();
+    const prefixLower = `${filterLower}/`;
+    const otherStationIds = new Set(
+      rawStations
+        .map((s) => (s && typeof s === "object" ? String(s.station_id ?? "").trim().toLowerCase() : ""))
+        .filter((sid) => sid && sid !== filterLower)
+    );
+    filteredUnguarded = (out.guard_coverage.unguarded || []).filter((item) => {
+      if (typeof item !== "string") return false;
+      const lower = item.trim().toLowerCase();
+      if (!lower) return false;
+      if (lower.includes("/")) return lower.startsWith(prefixLower);
+      if (lower === filterLower) return true;
+      return !otherStationIds.has(lower);
+    });
+  }
+  const stationDegradedAll = stationFilter
+    ? out.disabled.billing || filteredUnguarded.length > 0 || out.error != null || circuits.error != null
+    : doc?.degraded === true;
+
   out.stations = rawStations
     .filter((s) => s && typeof s === "object")
     .map((s) =>
@@ -569,7 +593,7 @@ export function readBillingProtection({
         releasePending: circuits.release_pending,
         nowMs,
         generatedAt: out.generated_at,
-        degradedAll: doc?.degraded === true,
+        degradedAll: stationDegradedAll,
         incidents,
         breakerLive: breaker?.fresh === true,
         cacheDegradation: degradation,
@@ -580,6 +604,16 @@ export function readBillingProtection({
   if (stationFilter) {
     out.circuits.entries = out.circuits.entries.filter((e) => e.station_id === stationFilter || e.scope === "global");
     out.global_circuits = out.global_circuits.filter((e) => !e.station_id || e.station_id === stationFilter);
+    const matched = out.stations[0] || null;
+    const baseCov = matched?.guard_coverage;
+    out.guard_coverage = {
+      protected: baseCov ? baseCov.protected : out.guard_coverage.protected,
+      total: baseCov ? baseCov.total : out.guard_coverage.total,
+      unguarded: filteredUnguarded,
+    };
+    out.degraded =
+      stationDegradedAll ||
+      (matched ? matched.degraded === true : doc?.degraded === true);
   }
   return out;
 }
