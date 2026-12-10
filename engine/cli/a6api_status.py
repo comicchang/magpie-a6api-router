@@ -387,7 +387,7 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
             decision = _pool_gates.member_target(
                 model,
                 candidates,
-                denylist=denylist,
+                denylist=None,
                 measured_hit=measured,
                 deny_fn=_pool_ops.channel_deny_channels,
                 recent_multipliers=_recent_perf.multipliers_for(recent, model),
@@ -413,6 +413,13 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
                     blocked.add(int(cid))
                 except (TypeError, ValueError):
                     continue
+            for cid in decision.get("hijackers") or []:
+                try:
+                    hcid = int(cid)
+                except (TypeError, ValueError):
+                    continue
+                blocked.add(hcid)
+                ineligible_reasons.setdefault(hcid, []).append("price_asc_hijacker")
             for row in decision.get("ineligible") or []:
                 if not isinstance(row, dict):
                     continue

@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable
 
 from . import a6api_http
+from . import a6api_pool_ops as _pool_ops
 from . import a6api_scope
 
 ApiError = a6api_http.ApiError
@@ -166,6 +167,40 @@ def _load_existing_snapshot_rows(dest: Path) -> list[dict]:
     return [row for row in parsed if isinstance(row, dict)]
 
 
+STALE_PREEMPT_HOURS = 20.0
+
+
+def _stale_or_missing_models(
+    existing_rows: list[dict],
+    tracked_models: list[str],
+    *,
+    now: float | None = None,
+    ttl_hours: float = STALE_PREEMPT_HOURS,
+) -> list[str]:
+    """找出本机快照中缺失或最老 observed_at 已超 `ttl_hours`（默认 20h，早于 24h 冻结线）的受管模型。"""
+    now_ts = time.time() if now is None else float(now)
+    cutoff = now_ts - float(ttl_hours) * 3600.0
+    min_ts_by_model: dict[str, float | None] = {}
+    for row in existing_rows:
+        m = row.get("model_name")
+        if not isinstance(m, str) or not m:
+            continue
+        obs = _pool_ops._epoch_of(row.get("observed_at"))
+        if m not in min_ts_by_model:
+            min_ts_by_model[m] = obs
+        elif obs is None or (min_ts_by_model[m] is not None and obs < min_ts_by_model[m]):
+            min_ts_by_model[m] = obs
+    out: list[str] = []
+    for m in tracked_models:
+        if m not in min_ts_by_model:
+            out.append(m)
+            continue
+        ts = min_ts_by_model[m]
+        if ts is None or ts < cutoff:
+            out.append(m)
+    return out
+
+
 def run_refresh_channels_command(args: Any, rp: Any) -> int:
     """`refresh-channels` 子命令执行器（支持全量刷新与 `--models`/`--active-only` 增量合并）。"""
     dest = Path(args.channels)
@@ -180,10 +215,19 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
         scoped = True
     elif active_only:
         scope_mod = getattr(rp, "a6api_scope", a6api_scope)
-        models, _inactive, _meta = scope_mod.active_models()
+        active, _inactive, _meta = scope_mod.active_models()
+        # 顺带补刷快照中已临近/超过 24h 过期线的受管冷模型（>20h），防止冷模型被 observed_at_stale 永久锁死不调池
+        tracked = list(rp.load_model_ids())
+        stale_topup = _stale_or_missing_models(_load_existing_snapshot_rows(dest), tracked)
+        seen_m: set[str] = set()
+        models = []
+        for m in list(active) + stale_topup:
+            if m and m not in seen_m:
+                seen_m.add(m)
+                models.append(m)
         scoped = True
         if not models:
-            print("refresh-channels: skip (no active models in last 6h)")
+            print("refresh-channels: skip (no active or stale models)")
             return 0
     else:
         models = rp.load_model_ids()
