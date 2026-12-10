@@ -284,18 +284,28 @@ class DotaiPriceSink:
         refresh_magpie = getattr(proj, "refresh_magpie_pool_prices", None)
         if callable(refresh_magpie):
             magpie_updated = bool(refresh_magpie())
-        omp_updated = bool(proj.refresh_omp_pool_prices())
+        refresh_omp = getattr(proj, "refresh_omp_pool_prices", None)
+        omp_updated = bool(refresh_omp()) if callable(refresh_omp) else False
         return magpie_updated or omp_updated
 
 
 def default_price_sink() -> PriceSink:
-    """解析默认 PriceSink：环境变量显式指定独立 JSON 路径时优先走独立实现。"""
+    """解析默认 PriceSink：环境变量显式指定独立 JSON 路径时优先走独立实现。
+
+    仅当宿主 `magpie_projection` 具备完整价链方法（而非插件自带的 26 行 standalone stub）时
+    才启用 `DotaiPriceSink`，否则安全回落到独立 `JsonFilePriceSink`，避免 apply 末尾抛 AttributeError。
+    """
     env_path = (os.environ.get(PRICE_SINK_PATH_ENV) or "").strip()
     if env_path:
         return JsonFilePriceSink(Path(env_path).expanduser())
     from ._host_bridge import get_magpie_projection
 
-    if get_magpie_projection() is not None:
+    proj = get_magpie_projection()
+    if (
+        proj is not None
+        and callable(getattr(proj, "record_pool_prices_from_view", None))
+        and callable(getattr(proj, "pool_auto_members", None))
+    ):
         return DotaiPriceSink()
     fallback = Path.home() / ".local" / "share" / "a6api-router" / "pool-prices.json"
     return JsonFilePriceSink(fallback)
