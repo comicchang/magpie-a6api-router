@@ -366,13 +366,20 @@ def apply_model(
 
         # ---- 2) add ----
         added: list[int] = []
+        failed_unavailable: set[int] = set()
         add_halted: str | None = None
         for action in [a for a in actions if a.get("op") == "add_member"]:
             primary_cid = int(action["channel_id"])
-            candidates = [primary_cid] + [
+            raw_candidates = [primary_cid] + [
                 int(c) for c in (action.get("fallback_channel_ids") or ())
-                if int(c) != primary_cid and int(c) not in current and int(c) not in added
+                if int(c) != primary_cid
             ]
+            candidates = list(dict.fromkeys(
+                c for c in raw_candidates
+                if c not in current and c not in added and c not in failed_unavailable
+            ))
+            if not candidates:
+                continue
             chosen_cid: int | None = None
             rb = None
             for idx, cid in enumerate(candidates):
@@ -399,12 +406,14 @@ def apply_model(
                         error=f"{type(exc).__name__}: {exc}", channel_id=cid,
                         status=getattr(exc, "status", None),
                     )
-                    if has_next and _is_channel_unavailable_error(exc):
-                        steps.append(
-                            f"候选成员 {cid} 上游不可用（channel_disabled_or_unavailable），"
-                            f"顺延尝试下一候选"
-                        )
-                        continue
+                    if _is_channel_unavailable_error(exc):
+                        failed_unavailable.add(cid)
+                        if has_next:
+                            steps.append(
+                                f"候选成员 {cid} 上游不可用（channel_disabled_or_unavailable），"
+                                f"顺延尝试下一候选"
+                            )
+                            continue
                     if _member_identity_unjudgeable(exc) or isinstance(exc, ba.ReadbackError):
                         return {
                             "ok": False, "writes": writes, "degraded": True,
@@ -417,12 +426,14 @@ def apply_model(
                     add_halted = f"添加成员 {cid} 失败: {type(exc).__name__}: {exc}"
                     break
                 if not rb.ok:
-                    if has_next and _is_channel_unavailable_error(rb.error):
-                        steps.append(
-                            f"候选成员 {cid} 上游不可用（channel_disabled_or_unavailable），"
-                            f"顺延尝试下一候选"
-                        )
-                        continue
+                    if _is_channel_unavailable_error(rb.error):
+                        failed_unavailable.add(cid)
+                        if has_next:
+                            steps.append(
+                                f"候选成员 {cid} 上游不可用（channel_disabled_or_unavailable），"
+                                f"顺延尝试下一候选"
+                            )
+                            continue
                     observed = rb.observed or {}
                     status = rp._failure_status(rb.error)
                     rp.record_write(
@@ -948,7 +959,7 @@ def _run_apply_with_auth(
                 entry["actions"] = [{
                     "op": "add_member", "sub_id": sub_id,
                     "channel_id": seed_candidates[0],
-                    "fallback_channel_ids": fallback_cids,
+                    "fallback_channel_ids": seed_candidates[1:7],
                 }]
                 entry["reconciled"] = False
                 decisions[model] = "seed_add_empty"
@@ -1005,6 +1016,19 @@ def _run_apply_with_auth(
             decisions[model] = "drift"
         else:
             decisions[model] = "converged"
+
+        # 为常规 add_member 动作挂载同目标带顺延候选：避免 #1 候选在快照后被上游下架
+        # （400 channel_disabled_or_unavailable）时整轮中止、永久卡死不补位后续健康目标成员。
+        if not seed_empty and target_ids and entry.get("actions"):
+            cur_ids = {int(c) for c in ((entry.get("members") or {}).get("current") or ())}
+            ordered_target = [int(c) for c in target_ids if int(c) not in cur_ids]
+            for act in entry["actions"]:
+                if act.get("op") != "add_member" or act.get("fallback_channel_ids"):
+                    continue
+                pcid = int(act["channel_id"])
+                fb = [c for c in ordered_target if c != pcid][:8]
+                if fb:
+                    act["fallback_channel_ids"] = fb
 
     if seed_empty and not getattr(args, "read_only", False):
         seed_work = [

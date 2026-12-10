@@ -31,13 +31,16 @@ MAGPIE_PROVIDERS_REL = ("profiles", "magpie", "providers.json")
 OMP_MODELS_REL = ("profiles", "omp", "models.yml")
 
 # dotai 扩展编排字段：落盘给 Magpie 运行时前必须剥离，不污染原生 schema。
-AUTHORING_KEYS = frozenset({"keyGroups", "modelMeta", "station", "providerAlias"})
+AUTHORING_KEYS = frozenset({"keyGroups", "modelMeta", "station", "providerAlias", "allowedModelPrefixes"})
 
 # Magpie 原生 provider 元信息字段：从模板原样透传到编译后的 providers.json 条目。
 MAGPIE_NATIVE_PASSTHROUGH_KEYS = (
     "icon",
     "preset",
     "baseAPI",
+    "decide",
+    "freeOnly",
+    "hiddenDrawers",
     "catalog",
     "website",
     "keysUrl",
@@ -87,6 +90,22 @@ def load_native_providers_doc(repo_root: Path) -> dict[str, Any]:
 def strip_authoring_keys(entry: Mapping[str, Any]) -> dict[str, Any]:
     """剥离 dotai 编排字段，返回纯 Magpie 原生 providers.json 条目。"""
     return {k: copy.deepcopy(v) for k, v in entry.items() if k not in AUTHORING_KEYS}
+
+
+def load_allowed_model_prefixes(repo_root: Path) -> dict[str, tuple[str, ...]]:
+    """从 `profiles/magpie/providers.json` 提取各 provider 的 `allowedModelPrefixes`（全小写规范化）。"""
+    doc = load_native_providers_doc(repo_root)
+    out: dict[str, tuple[str, ...]] = {}
+    for entry in doc.get("providers") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        pid = str(entry.get("id") or "").strip().lower()
+        raw = entry.get("allowedModelPrefixes")
+        if pid and isinstance(raw, list):
+            prefixes = tuple(str(p).strip().lower() for p in raw if isinstance(p, str) and p.strip())
+            if prefixes:
+                out[pid] = prefixes
+    return out
 
 
 def _infer_base_url(entry: Mapping[str, Any], api: str) -> str:
