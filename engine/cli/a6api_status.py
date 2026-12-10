@@ -328,16 +328,16 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
             if isinstance(r["hit24"], (int, float)) and isinstance(r["in"], (int, float)) \
                     and r["hit24"] >= 85 and r["in"] <= p25:
                 suspicious.append(r)
-    # 决策分必须与实盘同源：denylist / channel-health deny / 实测命中 / 近窗慢渠道
+    # 决策分必须与实盘同源：channel-health deny / 实测命中 / 近窗慢渠道 / 本地失败信号
     # 都进入 member_target；只拿裸 rank_candidates 会把 price-bait 当成“最优”。
     try:
-        denylist = _pool_gates.load_denylist()
-    except Exception:  # noqa: BLE001 — 证据缺失不阻断看板
-        denylist = {}
-    try:
-        measured = _measured_hits.load_measured_hits()
+        measured_raw = _measured_hits.load_measured_hits()
     except Exception:  # noqa: BLE001
-        measured = None
+        measured_raw = None
+    if isinstance(measured_raw, dict) and isinstance(measured_raw.get("hits"), dict):
+        measured = measured_raw.get("hits") or None
+    else:
+        measured = measured_raw
     try:
         recent = _recent_perf.load_recent_perf()
     except Exception:  # noqa: BLE001
@@ -381,7 +381,17 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
             slow_ids = set(_recent_perf.slow_channels_for(recent, model))
         except (TypeError, ValueError):
             slow_ids = set()
-        soft_deny = overcharge_ids | slow_ids
+        local_mults: dict[int, float] = {}
+        local_soft: set[int] = set()
+        try:
+            local_mults, local_soft = _pool_ops.channel_local_failure_signals(model)
+        except Exception:  # noqa: BLE001
+            local_mults, local_soft = {}, set()
+        soft_deny = overcharge_ids | slow_ids | local_soft
+        recent_mults = dict(_recent_perf.multipliers_for(recent, model))
+        for lcid, lmult in local_mults.items():
+            if lmult > recent_mults.get(lcid, 1.0):
+                recent_mults[lcid] = lmult
         decision: dict | None = None
         try:
             decision = _pool_gates.member_target(
@@ -390,7 +400,7 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
                 denylist=None,
                 measured_hit=measured,
                 deny_fn=_pool_ops.channel_deny_channels,
-                recent_multipliers=_recent_perf.multipliers_for(recent, model),
+                recent_multipliers=recent_mults,
                 soft_deny=soft_deny,
             )
         except Exception:  # noqa: BLE001 — 决策面不可用则退回展示面
@@ -470,6 +480,10 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
                 eligible = False
                 if "slow_soft_deny" not in reasons:
                     reasons.append("slow_soft_deny")
+            if cid in local_soft:
+                eligible = False
+                if "local_failure_soft_deny" not in reasons:
+                    reasons.append("local_failure_soft_deny")
             display.append({
                 **item,
                 "score": score,

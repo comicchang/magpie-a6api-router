@@ -176,6 +176,7 @@ def _stale_or_missing_models(
     *,
     now: float | None = None,
     ttl_hours: float = STALE_PREEMPT_HOURS,
+    include_missing: bool = True,
 ) -> list[str]:
     """找出本机快照中缺失或最老 observed_at 已超 `ttl_hours`（默认 20h，早于 24h 冻结线）的受管模型。"""
     now_ts = time.time() if now is None else float(now)
@@ -193,7 +194,8 @@ def _stale_or_missing_models(
     out: list[str] = []
     for m in tracked_models:
         if m not in min_ts_by_model:
-            out.append(m)
+            if include_missing:
+                out.append(m)
             continue
         ts = min_ts_by_model[m]
         if ts is None or ts < cutoff:
@@ -216,9 +218,14 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
     elif active_only:
         scope_mod = getattr(rp, "a6api_scope", a6api_scope)
         active, _inactive, _meta = scope_mod.active_models()
-        # 顺带补刷快照中已临近/超过 24h 过期线的受管冷模型（>20h），防止冷模型被 observed_at_stale 永久锁死不调池
+        # 顺带补刷快照中已临近/超过 24h 过期线的受管冷模型（>20h），防止冷模型被 observed_at_stale 永久锁死不调池；
+        # 当本机无活跃模型时仅补刷快照中已存在且超期的模型，保持「无活跃模型且快照新鲜时零请求跳过」契约。
         tracked = list(rp.load_model_ids())
-        stale_topup = _stale_or_missing_models(_load_existing_snapshot_rows(dest), tracked)
+        stale_topup = _stale_or_missing_models(
+            _load_existing_snapshot_rows(dest),
+            tracked,
+            include_missing=bool(active),
+        )
         seen_m: set[str] = set()
         models = []
         for m in list(active) + stale_topup:
@@ -227,7 +234,7 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
                 models.append(m)
         scoped = True
         if not models:
-            print("refresh-channels: skip (no active or stale models)")
+            print("refresh-channels: skip (no active models in last 6h)")
             return 0
     else:
         models = rp.load_model_ids()

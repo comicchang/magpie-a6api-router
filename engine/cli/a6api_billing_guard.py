@@ -5523,9 +5523,9 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
     # 覆盖不可证时整个为空 —— 换路目标不得在「不知道是否走 relay」的站上自动落地。
     relay_coverage: dict = {}
     coverage_error: str | None = None
-    # env 解析失败时绑定面按 --base 兜底（缺 base 模板=无绑定 → 动作降级 swap_unavailable）
+    # env 解析失败时不得把 A6API URL（`base`）当作 env 名传给 roles.yml 绑定解析
     env_name: str | None = None
-    base_env: str = base
+    base_env: str | None = None
     try:
         env_name, base_env = current_env(env, env_fn=env_fn)
         if routes_path or plugins_path:
@@ -5678,7 +5678,11 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
         })
     # §4.3 绑定真源：当前 env 可写 config 的真实绑定（只读投影）→ 动作 locator 唯一来源。
     # 读不到 = 无绑定：gate 只会发 swap_unavailable（绝不按「角色名 == 模型」猜绑定）。
-    binding_tbl, binding_error = load_binding_roles(root, env_name or base_env, fallback)
+    binding_env = env_name or base_env
+    if binding_env:
+        binding_tbl, binding_error = load_binding_roles(root, binding_env, fallback)
+    else:
+        binding_tbl, binding_error = {}, coverage_error or "无 setup env 记录，无法读取 roles.yml 绑定"
     local_reads += 1
     if binding_error is not None:
         ctx["degraded"] = True

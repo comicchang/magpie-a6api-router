@@ -34,6 +34,12 @@ def _measured_hit(measured, model, cid, claimed: float | None = None) -> float |
     if measured is None:
         return claimed
     if isinstance(measured, dict):
+        # 防御性解包 load_measured_hits()/measured_hit_evidence() 包装壳，避免调用方漏取 ["hits"] 导致实测命中静默失效。
+        if (
+            isinstance(measured.get("hits"), dict)
+            and any(k in measured for k in ("groups", "skipped", "min_events"))
+        ):
+            measured = measured["hits"]
         scoped = measured.get(model)
         if isinstance(scoped, dict):
             raw = scoped.get(cid)

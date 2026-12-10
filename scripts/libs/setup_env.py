@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+AIGW_RECORD_PATH = Path.home() / ".local" / "share" / "aigateway" / "setup-env.json"
 RECORD_DIR = Path.home() / ".local" / "share" / "dotai"
 RECORD_PATH = RECORD_DIR / "setup-env.json"
 
@@ -50,37 +51,43 @@ def record_setup_env(*, env: str, quick: bool, argv: list[str]) -> None:
         raise
 
 
-def load_setup_record() -> dict[str, Any]:
-    """读取完整记录 dict；缺失或损坏 JSON 时 raise RuntimeError。"""
-    try:
-        raw = RECORD_PATH.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise RuntimeError(
-            f"无 setup env 记录（{RECORD_PATH} 不存在）。"
-            f"期望值：上次 setup 所用 env；实际值：缺失。"
-            f"补救：先手动运行一次 setup 记录 env（{_REMEDY}），"
-            f"或由用户明确指示目标 env。"
-        ) from None
-    except OSError as exc:
-        raise RuntimeError(
-            f"读取 setup env 记录失败（{RECORD_PATH}）：{exc}。"
-            f"期望值：可读 JSON；实际值：读取错误。补救：{_REMEDY}"
-        ) from exc
+def _read_and_validate_record(target: Path) -> dict[str, Any]:
+    raw = target.read_text(encoding="utf-8")
     try:
         record = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise RuntimeError(
-            f"setup env 记录损坏（{RECORD_PATH} 不是合法 JSON：{exc}）。"
+            f"setup env 记录损坏（{target} 不是合法 JSON：{exc}）。"
             f"期望值：合法 JSON 记录；实际值：损坏内容。补救：删除该文件后"
             f"手动运行一次 setup 重建记录（{_REMEDY}）。"
         ) from exc
-    if not isinstance(record, dict) or not isinstance(record.get("env"), str) or not record["env"]:
+    if not isinstance(record, dict) or not isinstance(record.get("env"), str) or not record["env"].strip():
         raise RuntimeError(
-            f"setup env 记录损坏（{RECORD_PATH} 缺少非空 env 字段）。"
+            f"setup env 记录损坏（{target} 缺少非空 env 字段）。"
             f"期望值：{{\"env\": str, ...}}；实际值：{record!r}。"
             f"补救：删除该文件后手动运行一次 setup 重建记录（{_REMEDY}）。"
         )
     return record
+
+
+def load_setup_record() -> dict[str, Any]:
+    """读取完整记录 dict（优先 aigateway 专属记录，缺失或损坏时回退 dotai 记录）；全部不可用时 raise RuntimeError。"""
+    errors: list[str] = []
+    for target in (AIGW_RECORD_PATH, RECORD_PATH):
+        if not target.is_file():
+            continue
+        try:
+            return _read_and_validate_record(target)
+        except (OSError, RuntimeError) as exc:
+            errors.append(str(exc))
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    raise RuntimeError(
+        f"无 setup env 记录（{AIGW_RECORD_PATH} 与 {RECORD_PATH} 均不存在）。"
+        f"期望值：上次 setup 所用 env；实际值：缺失。"
+        f"补救：先手动运行一次 setup 记录 env（{_REMEDY}），"
+        f"或由用户明确指示目标 env。"
+    )
 
 
 def last_setup_env() -> str:
