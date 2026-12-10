@@ -214,6 +214,18 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
         models = _parse_models_csv(str(raw_models))
         if not models:
             raise ValueError("--models 不能为空")
+        if bool(getattr(args, "topup_stale", False)):
+            tracked = list(rp.load_model_ids())
+            stale_topup = _stale_or_missing_models(
+                _load_existing_snapshot_rows(dest),
+                tracked,
+                include_missing=True,
+            )
+            seen_m = set(models)
+            for m in stale_topup:
+                if m and m not in seen_m:
+                    seen_m.add(m)
+                    models.append(m)
         scoped = True
     elif active_only:
         scope_mod = getattr(rp, "a6api_scope", a6api_scope)

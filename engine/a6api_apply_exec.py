@@ -203,6 +203,7 @@ def apply_model(
                         break
                     if _is_channel_unavailable_error(exc):
                         dropped = window[0]
+                        _pool_ops.record_unavailable_channel(model, dropped)
                         attempted.add(dropped)
                         remaining = [c for c in cand_cids if c not in attempted]
                         if not remaining:
@@ -408,6 +409,7 @@ def apply_model(
                     )
                     if _is_channel_unavailable_error(exc):
                         failed_unavailable.add(cid)
+                        _pool_ops.record_unavailable_channel(model, cid)
                         if has_next:
                             steps.append(
                                 f"候选成员 {cid} 上游不可用（channel_disabled_or_unavailable），"
@@ -428,6 +430,7 @@ def apply_model(
                 if not rb.ok:
                     if _is_channel_unavailable_error(rb.error):
                         failed_unavailable.add(cid)
+                        _pool_ops.record_unavailable_channel(model, cid)
                         if has_next:
                             steps.append(
                                 f"候选成员 {cid} 上游不可用（channel_disabled_or_unavailable），"

@@ -1919,7 +1919,10 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
                 preskipped[name] = _skipped_no_active_models_entry(name)
                 continue
             if active_only_mode and active_models_list:
-                to_run_read.append(_with_models_arg(stage, active_models_list))
+                scoped_stage = _with_models_arg(stage, active_models_list)
+                if name == "a6api-channels" and "--topup-stale" not in (scoped_stage.get("args") or []):
+                    scoped_stage = {**scoped_stage, "args": [*scoped_stage["args"], "--topup-stale"]}
+                to_run_read.append(scoped_stage)
                 continue
         to_run_read.append(stage)
 

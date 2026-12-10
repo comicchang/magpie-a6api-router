@@ -2811,6 +2811,8 @@ def main(argv: list[str] | None = None) -> int:
                      help="逗号分隔的模型列表（增量抓取并合并到本机共享快照，不触发全量 min-rows 阈值）")
     rp_.add_argument("--active-only", action="store_true",
                      help="仅增量抓取最近 6 小时本机有流量的活跃 A6API 模型（无活跃模型时零请求跳过）")
+    rp_.add_argument("--topup-stale", action="store_true",
+                     help="与 --models 同用时顺带补刷快照中缺失或 >20h 临期的受管模型（防冷模型永久缺证据/过期）")
     rp_.add_argument("--min-rows", type=int, default=MIN_SNAPSHOT_ROWS,
                      help=f"行数阈值（默认 {MIN_SNAPSHOT_ROWS}；低于则拒绝覆盖）")
     rp_.add_argument("--pages-per-model", type=int, default=PAGES_PER_MODEL,

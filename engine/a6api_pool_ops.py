@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -868,6 +869,19 @@ __all__ = [
 # remove_member 自动剔除，下个 apply tick 生效。坏/缺文件 → 空集（fail-open，绝不阻
 # 断 apply）。
 CHANNEL_HEALTH_PATH = Path.home() / ".cache" / "dotai" / "a6api-router" / "channel-health.json"
+UNAVAILABLE_CHANNELS_PATH: Path | None = None
+UNAVAILABLE_CHANNEL_TTL_S = 6 * 3600
+
+
+def _unavailable_channels_path(path: Path | None = None) -> Path:
+    if path is not None:
+        return Path(path)
+    if UNAVAILABLE_CHANNELS_PATH is not None:
+        return Path(UNAVAILABLE_CHANNELS_PATH)
+    override_dir = (os.environ.get("DOTAI_ROUTE_WRITE_STATE_DIR") or "").strip()
+    if override_dir:
+        return Path(override_dir).expanduser() / "unavailable-channels.json"
+    return Path(CHANNEL_HEALTH_PATH).parent / "unavailable-channels.json"
 POOL_DENY_EVICT_MIN = 3  # events 明细兜底阈值：与写面 DENY_MIN_FAILURES 单一真源
 # （2026-11-27 会诊决议 A8：deny 列表恒进为主路径；events 分支是防手改/旧格式文件的
 # 纵深防御，阈值故意同写面——任何 count≥3 已被写面聚合进 deny 列表，此分支可证冗余）
@@ -904,6 +918,85 @@ def _load_channel_health_doc(
     return data
 
 
+def load_unavailable_channels(
+    model: str | None,
+    *,
+    path: Path | None = None,
+    now: float | None = None,
+) -> set[int]:
+    """读取尚未过期的上游 400 `channel_disabled_or_unavailable` 临时排除集合（6h TTL，自动过期）。"""
+    if not model:
+        return set()
+    target = _unavailable_channels_path(path)
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    by_model = data.get("models")
+    if not isinstance(by_model, dict):
+        return set()
+    entries = by_model.get(model)
+    if not isinstance(entries, dict):
+        return set()
+    now_ts = time.time() if now is None else float(now)
+    out: set[int] = set()
+    for raw_cid, raw_exp in entries.items():
+        try:
+            cid = int(raw_cid)
+            exp = float(raw_exp)
+        except (TypeError, ValueError):
+            continue
+        if cid > 0 and exp > now_ts:
+            out.add(cid)
+    return out
+
+
+def record_unavailable_channel(
+    model: str,
+    channel_id: int,
+    *,
+    ttl_s: float = UNAVAILABLE_CHANNEL_TTL_S,
+    path: Path | None = None,
+    now: float | None = None,
+) -> None:
+    """将上游明确返回 `channel_disabled_or_unavailable` 的渠道记入有界 TTL 侧车（自动剪枝过期项）。"""
+    if not model or not isinstance(channel_id, int) or isinstance(channel_id, bool) or channel_id <= 0:
+        return
+    target = _unavailable_channels_path(path)
+    now_ts = time.time() if now is None else float(now)
+    try:
+        existing = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        existing = {}
+    models_map = existing.get("models") if isinstance(existing, dict) else {}
+    if not isinstance(models_map, dict):
+        models_map = {}
+    cleaned: dict[str, dict[str, float]] = {}
+    for m_key, m_entries in models_map.items():
+        if not isinstance(m_key, str) or not isinstance(m_entries, dict):
+            continue
+        kept = {}
+        for k, v in m_entries.items():
+            try:
+                if int(k) > 0 and float(v) > now_ts:
+                    kept[str(int(k))] = float(v)
+            except (TypeError, ValueError):
+                continue
+        if kept:
+            cleaned[m_key] = kept
+    cleaned.setdefault(model, {})[str(int(channel_id))] = round(now_ts + float(ttl_s), 3)
+    payload = json.dumps({"schema_version": 1, "updated_at": round(now_ts, 3), "models": cleaned}, ensure_ascii=False, indent=2) + "\n"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+
 def channel_deny_channels(model: str | None,
                           path: Path | None = None,
                           *,
@@ -912,15 +1005,18 @@ def channel_deny_channels(model: str | None,
     """请求路径线路证据 → 不可选线路集合。
 
     口径：`deny.<model>` 列表恒排除；`events` 明细同模型累计 count ≥ POOL_DENY_EVICT_MIN
-    也排除。模型名按请求 wire 精确匹配（channel-health 的 key 就是请求 wire）。
+    也排除；默认读面同时并入未过期的上游 400 `channel_disabled_or_unavailable` 临时排除集合。
+    模型名按请求 wire 精确匹配（channel-health 的 key 就是请求 wire）。
     超龄文件（默认 > 24h）忽略，防止定时采集停止后陈旧故障永久锁死渠道。
     """
     if not model:
         return set()
+    bad: set[int] = set()
+    if path is None:
+        bad.update(load_unavailable_channels(model, now=now))
     data = _load_channel_health_doc(path, max_age_s=max_age_s, now=now)
     if data is None:
-        return set()
-    bad: set[int] = set()
+        return bad
     deny = data.get("deny") or {}
     if isinstance(deny, dict):
         for cid in deny.get(model) or []:
