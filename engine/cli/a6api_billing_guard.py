@@ -1930,14 +1930,6 @@ def load_aliases(fallback: dict) -> dict:
     return out if isinstance(out, dict) else {}
 
 
-def migrate_legacy_switches(verdicts: dict, journal_rows: list[dict]) -> dict | None:
-    """billing_guard.migrate_legacy_switches 接线壳（幂等；缺失 → None=调用方外显降级）。"""
-    fn = getattr(bg, "migrate_legacy_switches", None)
-    if fn is None:
-        return None
-    return fn(verdicts, list(journal_rows or []))
-
-
 def replay_identity_evidence(verdicts: dict, aliases: dict, *,
                              clean_frames: int = 2, now: int | None = None) -> dict | None:
     """billing_guard.replay_identity_evidence 接线壳（别名迁移回放；缺失 → None=不迁移）。
@@ -5612,31 +5604,13 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
     applied_ids = prune_applied(applied_ids, now)
     cursor = _num(rstate.get("events_applied_through"))
 
-    # ---- 台账迁移（旧 switch 提案不得冒充执行冷却；幂等）----
+    # ---- journal 读取（已执行台账/overlay 失败面共用）----
     from .. import billing_autopilot as autopilot
 
     try:
         journal_rows = autopilot.read_journal(journal)
     except (OSError, ValueError, TypeError):
         journal_rows = []
-    migration = migrate_legacy_switches(verdicts, journal_rows)
-    if migration is None:
-        ctx["degraded"] = True
-        alerts.append({
-            "kind": "alert", "key": "legacy_migration_unavailable", "severity": "P2",
-            "scope": "state", "reason": "legacy_migration_unavailable",
-            "model": None, "channel": None, "supplier": None,
-            "evidence_ref": "state:legacy_switches", "requires_human_confirm": False,
-            "msg": "billing_guard.migrate_legacy_switches 未就绪：旧 switch 台账未迁移（冷却语义待依赖）",
-        })
-    elif migration.get("migrated"):
-        alerts.append({
-            "kind": "alert", "key": "legacy_switches_migrated", "severity": "P3",
-            "scope": "state", "reason": "legacy_switches_migrated",
-            "model": None, "channel": None, "supplier": None,
-            "evidence_ref": "state:legacy_switches", "requires_human_confirm": False,
-            "msg": f"已把 {len(migration['migrated'])} 条无执行证据的旧 switch 移入 legacy_unexecuted",
-        })
 
     # ---- 价目/候选面（事件证据与换路目标共用；缺即 None/空，不补默认值）----
     models_doc = read_models_doc(models_yml)

@@ -1877,15 +1877,6 @@ def _swap_provider(context, station, model, fallback) -> str | None:
     return _provider_of(station, fallback, model, context)
 
 
-def _roles_for_model(fallback, model) -> list[str]:
-    """引用该模型的角色（task 优先，其余字典序；L2/L3 的 locator 由此而来）。"""
-    roles = []
-    for role, decl in sorted((fallback.get("roles") or {}).items()):
-        if isinstance(decl, dict) and _text(decl.get("model")) == model:
-            roles.append(str(role))
-    return sorted(roles, key=lambda r: (r != "task", r))
-
-
 def _models_on_station(fallback, station) -> list[str]:
     sid = _station(station)
     out = []
@@ -1893,18 +1884,6 @@ def _models_on_station(fallback, station) -> list[str]:
         if isinstance(decl, dict) and _station(decl.get("primary_station")) == sid:
             out.append(str(model))
     return out
-
-
-def _role_locators(role) -> list[dict]:
-    """单 role 的两个绑定面：modelRoles.<role>（kind=role）与
-    <role>.agentModelOverrides.<role>（kind=agent）；一个动作只带一个 locator。"""
-    role = str(role)
-    return [
-        {"path": "modelRoles.{0}".format(role), "kind": "role", "name": role,
-         "parent": None},
-        {"path": "{0}.agentModelOverrides.{1}".format(role, role), "kind": "agent",
-         "name": role, "parent": role},
-    ]
 
 
 def _production_shape(context) -> bool:
@@ -1921,7 +1900,7 @@ def _production_shape(context) -> bool:
 def _binding_gap(context) -> str | None:
     """生产形态缺 binding_roles → 缺口原因串（不产 switch target）；None=可解析。
 
-    无生产投影 = 旧路径（测试/诊断注入），保持按回退表角色派生绑定面的历史行为。
+    无生产投影且无 binding_roles = 无绑定面（调用点 bound=None → faces 空 → binding_unavailable）。
     """
     if isinstance(_pick(context, "binding_roles", default=None), dict):
         return None
@@ -1941,18 +1920,6 @@ def _binding_faces(context, model, *, allow_roles=None, prefer_roles=None):
              "provider": row.get("provider")}
             for row in _guard().binding_rows(
                 table, model, allow_roles=allow_roles, prefer_roles=prefer_roles)]
-
-
-def _legacy_faces(fallback, model, *, allow_roles=None):
-    """旧路径绑定面（按回退表 roles 里引用该模型的角色派生两个绑定面）。"""
-    allowed = {str(r) for r in allow_roles} if allow_roles is not None else None
-    out = []
-    for role in _roles_for_model(fallback, model):
-        if allowed is not None and str(role) not in allowed:
-            continue
-        for locator in _role_locators(role):
-            out.append({"role": str(role), "locator": locator, "provider": None})
-    return out
 
 
 def _select_faces(st, faces):
@@ -4675,7 +4642,7 @@ def _urgent_has_target(st, slot, *, now) -> dict:
         # 生产投影在场但绑定表缺席 = 绑定面不可证：绝不按角色名推断 locator
         return {"ok": False, "candidate": None, "why": "binding_unavailable", "gate": None}
     bound = _binding_faces(ctx, model, prefer_roles=pol["cross_model_roles"])
-    faces = bound if bound is not None else _legacy_faces(fallback, model)
+    faces = bound if bound is not None else []
     if bound is not None:
         faces, unproven = _source_bound_faces(fallback, station, faces)
         if not faces and unproven:
@@ -5096,20 +5063,18 @@ def _plan_model(st, diag) -> dict:
         decision["notes"].append("L1_no_change" if pool["pins"] else "L1_empty")
 
     # ---- L2：同模型 wire 等价异站（需 role locator）
-    # 绑定真源：注入 binding_roles 时只用该模型的**真实绑定**（同模型站内换位接受任意
-    # 绑定角色）；未注入才回退「引用该模型的角色 → 两个绑定面」的旧推断。
-    # 生产形态缺 binding_roles（binding_gap）= 绑定面不可证：faces 空 → L2/L3 都不产
-    # target（只留 L1 池/观察/精确电路），并已在外显 finding binding_unavailable。
+    # 绑定真源：只用注入 binding_roles 时该模型的**真实绑定**（同模型站内换位接受任意
+    # 绑定角色）；未注入 binding_roles（binding_gap 或非生产注入面）= 无绑定面：
+    # faces 空 → L2/L3 都不产 target（只留 L1 池/观察/精确电路），绑定不可证已在
+    # 外显 finding binding_unavailable。
     bound = None if binding_gap else _binding_faces(
         ctx, model, prefer_roles=pol["cross_model_roles"])
     strict_bindings = bound is not None
-    faces = bound if strict_bindings else ([] if binding_gap
-                                           else _legacy_faces(fallback, model))
+    faces = bound if strict_bindings else []
     # 源 provider 归属（§4.3）：同一模型多站各绑不同角色时，本路由的诊断只能改**源站
     # provider** 上的绑定面——否则 mify/glm 的诊断会改掉 A6API/glm 的绑定（反之亦然）。
     # 归属不可证（face 无 provider / 源站未声明 provider_ids）→ 不出动作（deferred），
-    # 绝不按「同模型」就近猜。旧路径（无绑定投影，face 无 provider）保持历史行为不动：
-    # 那条路径的整张绑定面本来就是推断面，不是这里要收窄的生产事实。
+    # 绝不按「同模型」就近猜。
     unproven: list = []
     if strict_bindings:
         faces, unproven = _source_bound_faces(fallback, station, faces)

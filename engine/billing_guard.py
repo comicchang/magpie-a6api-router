@@ -1827,87 +1827,6 @@ def record_switch_applied(verdicts, action, *, applied_at, evidence_cursor):
     _switches(verdicts)[_switch_key(act)] = rec
     return rec
 
-def _applied_journal_actions():
-    """journal 里代表「真实生效」的动作名（单一真源：`autopilot.SWITCH_APPLIED_ACTIONS`）。"""
-    try:
-        from . import billing_autopilot as _autopilot
-        names = getattr(_autopilot, "SWITCH_APPLIED_ACTIONS", None)
-    except Exception:  # noqa: BLE001 — 循环/缺依赖都退回本地同值集合
-        names = None
-    return tuple(names) if names else ("apply_switch", "route_overlay_applied")
-
-def _journal_matches(row, level, key, reason):
-    """journal 行是否证明该旧台账项真的执行过（applied 动作 ∧ ok=true ∧ 同目标/理由）。"""
-    if not isinstance(row, dict):
-        return False
-    if str(row.get("action") or "") not in _applied_journal_actions():
-        return False
-    if row.get("ok") is not True:
-        return False
-    row_level = str(row.get("level") or row.get("kind") or "")
-    if row_level and row_level != level:
-        return False
-    if key.startswith("model:"):
-        target_model = _text(row.get("model"))
-        if target_model is not None and target_model != key.split(":", 1)[1]:
-            return False
-    elif key.startswith("station:"):
-        target_station = _text(row.get("station_id")) or _text(row.get("supplier"))
-        if target_station is not None and target_station != key.split(":", 1)[1]:
-            return False
-    elif key.startswith("supplier:"):
-        target_supplier = _text(row.get("supplier_id")) or _text(row.get("supplier"))
-        if target_supplier is not None and target_supplier != key.split(":", 1)[1]:
-            return False
-    reasons = row.get("reasons")
-    if isinstance(reasons, (list, tuple)):
-        row_reasons = [str(r) for r in reasons]
-    else:
-        row_reasons = [_text(row.get("reason"))] if _text(row.get("reason")) else []
-    if reason and row_reasons and str(reason) not in row_reasons:
-        return False
-    return True
-
-def migrate_legacy_switches(verdicts, journal_rows):
-    """启动幂等迁移：旧 `switches`（提案即落账的假执行）按 journal 事实对齐。"""
-    sw = _switches(verdicts)
-    legacy = verdicts.setdefault("legacy_unexecuted", {})
-    marks = verdicts.setdefault("migrations", [])
-    if not isinstance(marks, list):
-        marks = []
-        verdicts["migrations"] = marks
-    rows = [r for r in (journal_rows or []) if isinstance(r, dict)]
-    verified, moved = [], []
-    for key in sorted(sw):
-        rec = sw[key]
-        if _is_applied(rec):
-            continue  # 已是执行台账
-        level = str(rec.get("level") or "")
-        reason = _text(rec.get("reason")) or ""
-        last = int(_to_num(rec.get("last_frame")) or 0)
-        match = next((r for r in rows if _journal_matches(r, level, key, reason)), None)
-        if match is not None:
-            frame = _stamp_frame(match.get("frame"), _policy())
-            sw[key] = {
-                "action_id": _text(match.get("action_id")) or "",
-                "level": level,
-                "applied_at": match.get("frame") if match.get("frame") is not None else last,
-                "applied_frame": int(last if frame is None else frame),
-                "evidence_cursor": _text(match.get("evidence_cursor")) or str(last),
-                "reason": reason,
-                "target": match.get("target"),
-            }
-            verified.append(key)
-        else:
-            legacy[key] = {"level": level, "last_frame": last, "reason": reason,
-                           "state": "unexecuted"}
-            del sw[key]
-            moved.append(key)
-        marker = "migration:{0}:{1}".format(key, last)
-        if marker not in marks:
-            marks.append(marker)
-    return {"verified": verified, "moved": moved, "migrated": moved,
-            "migrations": list(marks)}
 
 def _overlay_window_record(rec) -> bool:
     """台账项是否代表**热 overlay** 面（分钟级有效期，续租由执行器判存活）。"""
@@ -2954,7 +2873,7 @@ def from_json(text):
     wl = data.get("whitelist") or {}
     v["whitelist"]["channels"] = set(wl.get("channels") or [])
     v["whitelist"]["suppliers"] = set(wl.get("suppliers") or [])
-    # 已执行台账：两种形态都原样保留（旧形态由 migrate_legacy_switches 迁移）
+    # 已执行台账：两种形态都原样保留（旧形态行不再迁移，下游 _is_applied 不认）
     sw = data.get("switches") or {}
     v["switches"] = {str(k): dict(r) for k, r in sw.items() if isinstance(r, dict)}
     for rec in v["switches"].values():

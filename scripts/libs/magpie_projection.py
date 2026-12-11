@@ -7,14 +7,12 @@ market refresh, pool planning, and billing ledgers do not depend on it.
 Standalone defaults:
 - No models are disabled by an OMP catalog.
 - Provider uids fold to the operator segment (lowercase, first hyphen segment).
-- No temporary route overrides are active.
 """
 from __future__ import annotations
 
 import re
 
 SUBSCRIPTION_UPSTREAM_IDS: dict[str, str] = {"openai-codex": "codex"}
-TEMP_ROUTE_OVERRIDES: dict[str, str] = {}
 
 
 def _operator_uid(provider_key: str) -> str:
