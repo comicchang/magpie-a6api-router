@@ -623,13 +623,9 @@ def _gateway_model_key(provider: str, model: str) -> str:
     if mp_mod is None:
         raise SwitchError("缺少宿主 magpie_projection 模块")
     SUBSCRIPTION_UPSTREAM_IDS = mp_mod.SUBSCRIPTION_UPSTREAM_IDS
-    TEMP_ROUTE_OVERRIDES = mp_mod.TEMP_ROUTE_OVERRIDES
     uid = mp_mod._operator_uid
 
-    # TEMP 改道期（Mify-home → Mify-mimo）投影把该 provider 记录整体归到目标块，
-    # 成员键随之变成目标 uid；这里必须先套同一映射，否则冷换路读回会把
-    # mify/<bare> 误算成 mify-home/<bare> 并报成员不符。
-    provider = TEMP_ROUTE_OVERRIDES.get(str(provider), str(provider))
+    provider = str(provider)
     upstream = SUBSCRIPTION_UPSTREAM_IDS.get(provider) or uid(provider)
     return "{0}/{1}".format(upstream, str(model).rsplit("/", 1)[-1])
 

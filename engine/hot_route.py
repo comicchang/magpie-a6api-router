@@ -318,8 +318,6 @@ def normalize_entry(entry: dict) -> dict:
     return out
 
 
-# 兼容旧名（模块内/旧调用方曾用私有名）：唯一实现仍是 normalize_entry。
-_normalize_entry = normalize_entry
 
 
 # ---------------------------------------------------------------- 读面
@@ -491,7 +489,7 @@ def publish(entries, *, state_dir=None, now=None, revision_source=None) -> dict:
         if problems:
             errors.extend("entries[{0}]: {1}".format(idx, problem) for problem in problems)
             continue
-        clean.append(_normalize_entry(entry))
+        clean.append(normalize_entry(entry))
     if errors:
         result["errors"] = errors
         return result

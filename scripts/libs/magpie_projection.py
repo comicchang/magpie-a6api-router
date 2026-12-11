@@ -15,7 +15,6 @@ import re
 
 SUBSCRIPTION_UPSTREAM_IDS: dict[str, str] = {"openai-codex": "codex"}
 TEMP_ROUTE_OVERRIDES: dict[str, str] = {}
-DISABLED_MODEL_IDS: frozenset[str] = frozenset()
 
 
 def _operator_uid(provider_key: str) -> str:
