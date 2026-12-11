@@ -196,6 +196,9 @@ export function canonicalStationId(entry) {
  */
 export function collectStationKeys(entry, envOpts = {}) {
   const rawList = [];
+  if (typeof entry?.apiKey === "string" && entry.apiKey.trim()) {
+    rawList.push({ label: entry.name || entry.id || "primary", raw: entry.apiKey });
+  }
   if (typeof entry?.key === "string" && entry.key.trim()) {
     rawList.push({ label: entry.name || entry.id || "primary", raw: entry.key });
   }

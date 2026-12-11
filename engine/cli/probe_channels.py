@@ -125,15 +125,25 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("endpoint redirected; configure its final URL explicitly")
 
 
+def _resolve_secret(env_name: str) -> str:
+    val = (os.environ.get(env_name) or "").strip()
+    return "" if (not val or val.startswith("__")) else val
+
+
 def send_http(endpoint: dict, body: dict, timeout: float) -> dict:
     headers = {"Content-Type": "application/json"}
-    key = os.environ[endpoint["api_key_env"]]
+    key = _resolve_secret(endpoint["api_key_env"])
+    if not key:
+        raise KeyError(endpoint["api_key_env"])
     if endpoint["protocol"] == "anthropic":
         headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
     else:
         headers["Authorization"] = "Bearer "+key
     for header, env_name in endpoint.get("extra_headers_env", {}).items():
-        headers[header] = os.environ[env_name]
+        hv = _resolve_secret(env_name)
+        if not hv:
+            raise KeyError(env_name)
+        headers[header] = hv
     req = urllib.request.Request(endpoint["url"], json.dumps(body, ensure_ascii=False).encode("utf-8"), headers)
     # No automatic retries: retries would contaminate cache warm-up evidence.
     with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as response:
@@ -252,8 +262,8 @@ def main(argv: list[str] | None = None) -> int:
             if "REPLACE" in e["url"] or "REPLACE" in e["model"]:
                 raise ValueError("replace template endpoints/model IDs before running")
             for env_name in [e["api_key_env"], *e.get("extra_headers_env", {}).values()]:
-                if not os.environ.get(env_name):
-                    raise ValueError(f"missing environment variable {env_name}")
+                if not _resolve_secret(env_name):
+                    raise ValueError(f"missing credential for {env_name}")
         errors = collect(config, probes, nonce, args.repetitions, args.output, args.timeout)
         print(f"UNVERIFIED {data['request_count']} requests, {errors} errors: {args.output}")
         return 1 if errors else 0

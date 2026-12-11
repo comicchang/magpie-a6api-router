@@ -25,6 +25,7 @@ import os
 import re
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 # 统一 UA：非 urllib 默认（Cloudflare 1010 拦 Python-urllib；SKILL §2 通用准则）。
@@ -426,6 +427,55 @@ def _read_usage_face(spec: StationSpec, key: str, fx: Fetcher, snap: BillingSnap
     }
 
 
+def _clean_secret(val: object) -> str:
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if not s or s.startswith("__") or (s.startswith("${") and s.endswith("}")):
+        return ""
+    return s
+
+
+def _probe_billing_key(
+    station_id: str,
+    spec: StationSpec,
+    label: str,
+    key: str,
+    fx: Fetcher,
+) -> BillingSnapshot:
+    snap = BillingSnapshot(station_id, label, True, fetched_at=_now(), protocol=spec.billing_protocol)
+    if spec.billing_protocol in USAGE_FACE_PROTOCOLS:
+        _read_usage_face(spec, key, fx, snap)
+        return snap
+    for ep, field_name in (
+        ("/v1/dashboard/billing/usage", "total_usage"),
+        ("/v1/dashboard/billing/subscription", "hard_limit_usd"),
+    ):
+        try:
+            status, body = fx(
+                spec.api_base + ep, {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+            )
+            data = json.loads(body)
+            if status != 200 or not isinstance(data, dict) or "error" in data:
+                snap.ok = False
+                snap.error = f"{ep} -> {status}"
+                continue
+            setattr(snap, field_name, data.get(field_name if field_name != "total_usage" else "total_usage"))
+            snap.raw[ep] = data
+        except Exception as e:  # noqa: BLE001 — 读数失败降级为 error 字段，不吞
+            snap.ok = False
+            snap.error = f"{ep} -> {type(e).__name__}"
+    # 站内面值 → real USD（显示/告警口径统一；1e8 站方占位哨兵保持原值不换算，
+    # 与 provider_status.HARD_LIMIT_PLACEHOLDER 过滤配套）：humanwill 计量 ×10
+    #（1 RMB=10 token，K=0.1）曾被当 USD 直显（2026-11-01 修正）。
+    if snap.total_usage is not None:
+        snap.total_usage = station_face_to_usd(station_id, float(snap.total_usage))
+    if snap.hard_limit_usd is not None and float(snap.hard_limit_usd) < 1e8:
+        snap.hard_limit_usd = station_face_to_usd(station_id, float(snap.hard_limit_usd))
+        snap.hard_limit_known = True
+    return snap
+
+
 def fetch_billing(
     station_id: str,
     api_key: str,
@@ -438,61 +488,30 @@ def fetch_billing(
     - `unsupported`：站方无该数据面 → 每 key env 一行显式能力缺失（不发任何请求、不读环境变量），
       未知保持未知，绝不伪造 0 读数。
 
-    只读 GET；api_key 仅进请求头（本实现按 key_envs 读环境变量），绝不进返回值/异常文本。
+    只读 GET；凭据仅取自调用方（Magpie 插件 `options.env`）注入的进程环境变量，绝不读 `common.sh` 或 Magpie 配置文件。
     """
     spec = STATIONS[station_id]
     fx = fetcher or default_fetcher
+    if spec.billing_protocol == BILLING_UNSUPPORTED:
+        return [
+            BillingSnapshot(
+                station_id,
+                env,
+                False,
+                error=f"{UNSUPPORTED_PREFIX}: {spec.billing_note or '站方无余额/用量数据面（UNLOCATED）'}",
+                fetched_at=_now(),
+                protocol=BILLING_UNSUPPORTED,
+            )
+            for env in spec.key_envs
+        ]
+
     out: list[BillingSnapshot] = []
     for env in spec.key_envs:
-        if spec.billing_protocol == BILLING_UNSUPPORTED:
-            # 结构不可查：先于 key 判定，避免把「站方没这个面」误报成「key 没配」（可修的假象）。
-            out.append(
-                BillingSnapshot(
-                    station_id,
-                    env,
-                    False,
-                    error=f"{UNSUPPORTED_PREFIX}: {spec.billing_note or '站方无余额/用量数据面（UNLOCATED）'}",
-                    fetched_at=_now(),
-                    protocol=BILLING_UNSUPPORTED,
-                )
-            )
-            continue
-        key = os.environ.get(env, "")
+        key = _clean_secret(os.environ.get(env, ""))
         if not key:
             out.append(BillingSnapshot(station_id, env, False, error="NO_KEY", protocol=spec.billing_protocol))
             continue
-        snap = BillingSnapshot(station_id, env, True, fetched_at=_now(), protocol=spec.billing_protocol)
-        if spec.billing_protocol in USAGE_FACE_PROTOCOLS:
-            _read_usage_face(spec, key, fx, snap)
-            out.append(snap)
-            continue
-        for ep, field_name in (
-            ("/v1/dashboard/billing/usage", "total_usage"),
-            ("/v1/dashboard/billing/subscription", "hard_limit_usd"),
-        ):
-            try:
-                status, body = fx(
-                    spec.api_base + ep, {"Authorization": f"Bearer {key}", "Accept": "application/json"}
-                )
-                data = json.loads(body)
-                if status != 200 or not isinstance(data, dict) or "error" in data:
-                    snap.ok = False
-                    snap.error = f"{ep} -> {status}"
-                    continue
-                setattr(snap, field_name, data.get(field_name if field_name != "total_usage" else "total_usage"))
-                snap.raw[ep] = data
-            except Exception as e:  # noqa: BLE001 — 读数失败降级为 error 字段，不吞
-                snap.ok = False
-                snap.error = f"{ep} -> {type(e).__name__}"
-        # 站内面值 → real USD（显示/告警口径统一；1e8 站方占位哨兵保持原值不换算，
-        # 与 provider_status.HARD_LIMIT_PLACEHOLDER 过滤配套）：humanwill 计量 ×10
-        #（1 RMB=10 token，K=0.1）曾被当 USD 直显（2026-11-01 修正）。
-        if snap.total_usage is not None:
-            snap.total_usage = station_face_to_usd(station_id, float(snap.total_usage))
-        if snap.hard_limit_usd is not None and float(snap.hard_limit_usd) < 1e8:
-            snap.hard_limit_usd = station_face_to_usd(station_id, float(snap.hard_limit_usd))
-            snap.hard_limit_known = True
-        out.append(snap)
+        out.append(_probe_billing_key(station_id, spec, env, key, fx))
     return out
 
 

@@ -110,10 +110,9 @@ def _resolve_env(
     args: argparse.Namespace,
     env: Mapping[str, str] | None,
 ) -> dict[str, str]:
-    if args.no_common_sh:
+    if args.no_common_sh or not args.common_sh:
         return _ACCOUNTS.merged_account_env(env, common_sh_path=None)
-    common_sh = Path(args.common_sh) if args.common_sh else DEFAULT_COMMON_SH
-    return _ACCOUNTS.merged_account_env(env, common_sh_path=common_sh)
+    return _ACCOUNTS.merged_account_env(env, common_sh_path=Path(args.common_sh))
 
 
 def _status_payload(

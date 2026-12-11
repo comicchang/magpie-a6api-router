@@ -22,6 +22,7 @@ import {
   bindHostShutdown,
   createCsrfToken,
   defaultCacheBaseDir,
+  extractPluginEnv,
   findWorkspaceRoot,
   injectCsrfMeta,
   isLoopbackHost,
@@ -102,10 +103,18 @@ function killActiveChildren() {
   activeChildren.clear()
 }
 
-function runPython(repo, script, args, timeoutMs = 60_000) {
+/** 合并进程 env 与 Magpie 通过插件 options 传入的凭据（options.env / options.a6api）。 */
+export function buildChildEnv(options = {}, baseEnv = process.env) {
+  const extra = extractPluginEnv(options)
+  return Object.keys(extra).length ? { ...baseEnv, ...extra } : { ...baseEnv }
+}
+
+function runPython(repo, script, args, timeoutMs = 60_000, options = {}) {
   return new Promise((resolve) => {
     // 使用 bash -c（非 login shell，避免 ~/.bash_profile 输出破坏 JSON stdout），并登记活跃子进程以便宿主退出时清理。
-    const child = execFile("bash", ["-c", pyCmd(repo, script, args)], { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const cmd = pyCmd(repo, script, args, { envFile: options?.envFile })
+    const env = buildChildEnv(options)
+    const child = execFile("bash", ["-c", cmd], { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env }, (err, stdout, stderr) => {
       activeChildren.delete(child)
       if (!err) return resolve({ ok: true, stdout, stderr, code: 0 })
       // exit 1 且有 stdout = 脚本「有发现」信号（billing guard: findings → exit 1），
@@ -118,8 +127,8 @@ function runPython(repo, script, args, timeoutMs = 60_000) {
   })
 }
 
-function runCli(repo, args, timeoutMs = 60_000) {
-  return runPython(repo, "a6api_status.py", args, timeoutMs).then((r) => {
+function runCli(repo, args, timeoutMs = 60_000, options = {}) {
+  return runPython(repo, "a6api_status.py", args, timeoutMs, options).then((r) => {
     if (r.error) return { error: r.error }
     try {
       return JSON.parse(r.stdout || "{}")
@@ -535,7 +544,7 @@ export function startScheduler(options = {}, deps = {}) {
   if (options?.scheduleOff || process.env.DOTAI_A6_JOBS === "0") return []
   const { run, log = console, timers = { setTimeout, setInterval }, jitter = 30_000 } = deps
   const repo = deps.repo ?? findRepo()
-  const runner = run ?? ((job) => (repo ? runPython(repo, job.script, job.args, job.timeoutMs) : Promise.resolve({ error: "dotai repo not found（设 DOTAI_REPO）" })))
+  const runner = run ?? ((job) => (repo ? runPython(repo, job.script, job.args, job.timeoutMs, options) : Promise.resolve({ error: "dotai repo not found（设 DOTAI_REPO）" })))
   const record = deps.record ?? appendCompletion
   const out = []
   let spread = 0
@@ -704,7 +713,7 @@ function serve(port, options) {
           const path = statusSnapshotPath(options)
           const repo = findRepo()
           const cli = repo
-            ? await runCli(repo, ["--json", "--write-snapshot"])
+            ? await runCli(repo, ["--json", "--write-snapshot"], 60_000, options)
             : { error: "dotai repo not found（设 DOTAI_REPO）" }
           if (typeof cli?.error === "string" && cli.error !== "") {
             res.writeHead(502, { "content-type": "application/json", "cache-control": "no-store" })
@@ -781,7 +790,7 @@ function serve(port, options) {
           const accountArgs = accountId ? ["--account", accountId] : []
           const result = await runPython(repo, "a6api_route_pin.py",
             ["apply", ...scopeArgs, ...accountArgs, "--demand-window", "0", "--max-add", "8", "--max-remove", "8"],
-            300_000)
+            300_000, options)
           const exitCode = Number(result.code ?? 0)
           const applyError = result.error
             || (exitCode !== 0 ? `apply 失败（exit ${exitCode}）` : null)
@@ -800,7 +809,7 @@ function serve(port, options) {
           else if (!applyError) nextState.last_at = doneS
           writeOptimizeState(statePath, nextState)
           // 即使 apply 只写入了一部分，也要重建快照，不能把旧池当成优化结果。
-          const cli = await runCli(repo, ["--json", "--write-snapshot", ...accountArgs], 120_000)
+          const cli = await runCli(repo, ["--json", "--write-snapshot", ...accountArgs], 120_000, options)
           if (typeof cli?.error === "string" && cli.error !== "") {
             const prefix = applyError ? `${applyError}；` : ""
             sendApiBody(res, url, {

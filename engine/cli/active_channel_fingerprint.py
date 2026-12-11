@@ -65,12 +65,14 @@ def load_active_channels(repo_root: Path) -> list[dict]:
     providers = doc.get("providers") or {}
     active = []
 
-    # 1. 扫描 A6API 配置中的重点渠道
+    # 1. 扫描 A6API 配置中的重点渠道（凭据仅取自宿主注入的环境变量 / a6api_accounts env）
     a6_prov = providers.get("A6API") or {}
     base_url = a6_prov.get("baseUrl") or "https://cf.a6api.net/v1"
-    key_val = os.environ.get("A6API_API_KEY") or a6_prov.get("apiKey", "")
-    if "${A6API_API_KEY}" in str(key_val):
-        key_val = os.environ.get("A6API_API_KEY", "")
+    key_val = os.environ.get("A6API_API_KEY") or ""
+    if not key_val:
+        raw_key = str(a6_prov.get("apiKey") or "").strip()
+        if raw_key and "${" not in raw_key and not raw_key.startswith("__"):
+            key_val = raw_key
 
     for m in a6_prov.get("models") or []:
         mid = m.get("id", "")

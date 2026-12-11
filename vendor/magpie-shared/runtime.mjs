@@ -8,7 +8,7 @@
  *   - 解释器：`MAGPIE_PYTHON` > `DOTAI_PYTHON` > `command -v python3`
  *   - 状态目录：`MAGPIE_STATE_DIR` > `~/.local/share/dotai`
  *   - 缓存目录：`MAGPIE_CACHE_DIR` > `~/.cache/dotai`
- *   - 凭据文件：`options.envFile` > `MAGPIE_ENV_FILE` > `<repoRoot>/profiles/common/common.sh`
+ *   - 凭据来源：由 Magpie 宿主通过插件 `options.env` / `auth` 钩子主动传入，或进程环境变量 / 显式 `options.envFile` / `MAGPIE_ENV_FILE`（绝不隐式读取 `profiles/common/common.sh` 或 `~/.config/magpie/`）
  *   - 工作区根：`options.repoRoot` > `MAGPIE_WORKSPACE` > `DOTAI_REPO` > 向上探测 marker
  */
 
@@ -52,19 +52,49 @@ export function findWorkspaceRoot(
   return "";
 }
 
-/** 解析可选凭据 env 文件路径（不强制要求文件存在）。 */
-export function resolveEnvFile({ envFile = "", repoRoot = "", env = process.env } = {}) {
+function cleanSecretValue(val, sentinel = DEFAULT_FILL_SENTINEL) {
+  if (typeof val !== "string") return "";
+  const s = val.trim();
+  if (!s || s === sentinel || s.startsWith("__") || (s.startsWith("${") && s.endsWith("}"))) return "";
+  return s;
+}
+
+/**
+ * 从 Magpie 传入的插件 `options` 中提取环境变量表（`options.env` + 可选结构化 `options.a6api`）。
+ * 插件不自行读取 `common.sh` 或 `~/.config/magpie/`，所有凭据均由宿主通过 `options` 主动传入。
+ */
+export function extractPluginEnv(options = {}, { sentinel = DEFAULT_FILL_SENTINEL } = {}) {
+  const out = {};
+  const rawEnv = options && typeof options === "object" && options.env && typeof options.env === "object" ? options.env : null;
+  if (rawEnv && !Array.isArray(rawEnv)) {
+    for (const [k, v] of Object.entries(rawEnv)) {
+      const key = String(k || "").trim();
+      const val = cleanSecretValue(typeof v === "number" ? String(v) : v, sentinel);
+      if (key && val) out[key] = val;
+    }
+  }
+  const a6 = options && typeof options === "object" && options.a6api && typeof options.a6api === "object" ? options.a6api : null;
+  if (a6 && !Array.isArray(a6)) {
+    const apiKey = cleanSecretValue(a6.apiKey ?? a6.modelToken ?? a6.key, sentinel);
+    const consoleKey = cleanSecretValue(a6.consoleKey ?? a6.consoleApiKey, sentinel);
+    const consoleUid = cleanSecretValue(a6.consoleUid !== undefined ? String(a6.consoleUid) : (a6.uid !== undefined ? String(a6.uid) : ""), sentinel);
+    if (apiKey && !out.A6API_API_KEY) out.A6API_API_KEY = apiKey;
+    if (consoleKey && !out.A6API_CONSOLE_API_KEY) out.A6API_CONSOLE_API_KEY = consoleKey;
+    if (consoleUid && !out.A6API_CONSOLE_UID) out.A6API_CONSOLE_UID = consoleUid;
+  }
+  return out;
+}
+
+/** 解析显式凭据 env 文件路径（仅当显式传入 `envFile` 或设置 `MAGPIE_ENV_FILE` 时返回，绝不隐式读取仓库 `common.sh`）。 */
+export function resolveEnvFile({ envFile = "", env = process.env } = {}) {
   if (typeof envFile === "string" && envFile.trim()) return envFile.trim();
   const fromEnv = typeof env?.MAGPIE_ENV_FILE === "string" ? env.MAGPIE_ENV_FILE.trim() : "";
   if (fromEnv) return fromEnv;
-  if (typeof repoRoot === "string" && repoRoot.trim()) {
-    return join(repoRoot.trim(), "profiles", "common", "common.sh");
-  }
   return "";
 }
 
 /**
- * 读取敏感变量：优先进程环境变量，缺省回退可选 envFile（支持 `KEY=val` / `export KEY="val"`）。
+ * 读取敏感变量：优先进程/注入环境变量 → 显式 `envFile`/`MAGPIE_ENV_FILE`（绝不隐式读 `common.sh` 或 Magpie 配置文件）。
  * 命中哨兵值（如 `__FILL_ME__`）视作未配置，返回空串。
  */
 export function readSecretFromEnv(
@@ -72,16 +102,15 @@ export function readSecretFromEnv(
   { envFile = "", repoRoot = "", sentinel = DEFAULT_FILL_SENTINEL, env = process.env } = {}
 ) {
   if (!name) return "";
-  const fromEnv = env?.[name];
-  if (typeof fromEnv === "string" && fromEnv && fromEnv !== sentinel) return fromEnv;
+  const fromEnv = cleanSecretValue(env?.[name], sentinel);
+  if (fromEnv) return fromEnv;
   const file = resolveEnvFile({ envFile, repoRoot, env });
   if (!file) return "";
   try {
     const text = readFileSync(file, "utf8");
     const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const m = text.match(new RegExp(`^(?:export\\s+)?${escaped}=(?:"([^"]*)"|'([^']*)'|([^\\s#]+))`, "m"));
-    const val = m ? (m[1] ?? m[2] ?? m[3] ?? "") : "";
-    return val === sentinel ? "" : val;
+    return cleanSecretValue(m ? (m[1] ?? m[2] ?? m[3] ?? "") : "", sentinel);
   } catch {
     return "";
   }

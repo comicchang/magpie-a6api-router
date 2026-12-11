@@ -425,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
 
     api_key = None
     if args.api_key_env:
-        api_key = os.environ.get(args.api_key_env)
+        api_key = (os.environ.get(args.api_key_env) or "").strip() or None
         if not api_key:
             print(f"参数错误: 环境变量 {args.api_key_env} 未设置")
             return 2

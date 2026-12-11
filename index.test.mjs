@@ -3,7 +3,7 @@ import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import plugin, { pyCmd, formatPythonError, jobPlan, makeTick, startScheduler, start, JOBS, validatePacket, completionRecord, appendCompletion, billingStateDir, readA6apiProtection, readStatusSnapshot, statusSnapshotPath, STATUS_STALE_AFTER_S } from "./index.mjs";
+import plugin, { buildChildEnv, pyCmd, formatPythonError, jobPlan, makeTick, startScheduler, start, JOBS, validatePacket, completionRecord, appendCompletion, billingStateDir, readA6apiProtection, readStatusSnapshot, statusSnapshotPath, STATUS_STALE_AFTER_S } from "./index.mjs";
 import { esc, protectionRow, statusBanner, ageText, boot, refreshBillingRemote } from "./page/app.js";
 
 // 统一被动账单防护完成包（计划 §7.3）：基础协议字段 + 新必需字段单一口径。
@@ -56,8 +56,25 @@ describe("pyCmd 运行时解释器（禁烘焙 python 版本/路径）", () => {
     // brew 路径只允许出现在「目录存在才前置」的条件里，不参与 python 解析
     expect(cmd).toContain('[ -d /opt/homebrew/bin ] && export PATH=');
     expect(cmd).not.toMatch(INTERPRETER_PIN);
-    expect(cmd).toContain('"/repo/profiles/common/common.sh"');
+    expect(cmd).not.toContain("common.sh");
     expect(cmd).toContain('"/repo/scripts/a6api_billing_guard.py" "--json"');
+  });
+
+  it("buildChildEnv: 接收 Magpie 插件 options.env / options.a6api 并过滤占位哨兵", () => {
+    const childEnv = buildChildEnv(
+      {
+        env: { BYTECAT_GEMINI_API_KEY: "sk-bc", IGNORED: "__FILL_ME__", TMPL: "${UNSET}" },
+        a6api: { apiKey: "sk-a6-opt", consoleKey: "ck-opt", consoleUid: 43798 },
+      },
+      { PATH: "/usr/bin" },
+    );
+    expect(childEnv).toEqual({
+      PATH: "/usr/bin",
+      BYTECAT_GEMINI_API_KEY: "sk-bc",
+      A6API_API_KEY: "sk-a6-opt",
+      A6API_CONSOLE_API_KEY: "ck-opt",
+      A6API_CONSOLE_UID: "43798",
+    });
   });
 
   it("缺 python 时显式 exit 127 + stderr 指引（不静默）", () => {

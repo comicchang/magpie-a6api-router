@@ -110,7 +110,7 @@ If `A6API_MODELS` is unset, the engine reads `profiles/omp/models.yml` and takes
 | `MAGPIE_STATE_DIR` | `~/.local/share/dotai` | Shared state root. |
 | `MAGPIE_CACHE_DIR` | `~/.cache/dotai` | Shared cache root. |
 | `MAGPIE_BILLING_STATE_DIR` | `<state>/billing-guard` | Billing state directory. Takes precedence over `BILLING_GUARD_STATE_DIR`. |
-| `MAGPIE_ENV_FILE` | `<repo>/profiles/common/common.sh` | Optional env file. Prefer the plugin `envFile` option. |
+| `MAGPIE_ENV_FILE` | *(none)* | Optional explicit env file. By default plugins read keys from Magpie `plugin-auth.json` / `providers.json`. |
 | `MAGPIE_PYTHON` | `python3` on `PATH` | Python interpreter. |
 | `MAGPIE_WORKSPACE` / `DOTAI_REPO` | auto-detected | Workspace root override. Standalone installs do not need it. |
 

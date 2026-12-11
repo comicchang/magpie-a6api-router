@@ -442,7 +442,9 @@ def load_accounts(
     elif include_plugin_auth is True or plugin_auth_path is not None:
         should_load_plugin_auth = True
     else:
-        should_load_plugin_auth = env is None
+        # 绝不隐式读盘 ~/.config/magpie/plugin-auth.json；凭据由宿主通过 options.env / 环境变量注入，
+        # 仅在调用方显式指定 plugin_auth_path 或 include_plugin_auth=True 时才读取文件。
+        should_load_plugin_auth = False
 
     if not should_load_plugin_auth:
         return env_accounts
@@ -1185,9 +1187,7 @@ def merged_account_env(
             target_file = cand
 
     if target_file is None:
-        if common_sh_path is _AUTO_ENV_FILE:
-            target_file = _default_repo_common_sh(base_env)
-        elif common_sh_path is not None:
+        if common_sh_path is not _AUTO_ENV_FILE and common_sh_path is not None:
             cand = Path(common_sh_path).expanduser()
             if cand.is_file() and os.access(cand, os.R_OK):
                 target_file = cand
