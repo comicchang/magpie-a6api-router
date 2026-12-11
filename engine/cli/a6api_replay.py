@@ -10,8 +10,8 @@ summarize()+evaluate()，模拟 watcher 每小时轮询：对每个整点时刻�
     python3 scripts/a6api_replay.py --rows ... --start 18:00 --incident-start 18:22
 
 市场面（cache_hit_rate_24h / input_price_micros / recent_success_rate）不在账面行里，
-用 --market-file 指定（JSON: {model: [{channel_id, cache_hit_rate_24h, ...}]}）；
-不指定时按 2026-11-13 事故的实测值合成 gemini-3.8-flash 市场行（见 MARKET_FALLBACK）。
+必须用 --market-file 指定（JSON: {model: [{channel_id, cache_hit_rate_24h, ...}]}）；
+缺失时 argparse 直接报错退出，不再合成任何默认市场行。
 
 余额不随重放推进（fixture 无逐行余额），--balance 传入固定值（默认 5.0，不触发
 balance 告警；balance/debt 的真实触发由 fixture 内 debt 行驱动）。
@@ -60,21 +60,6 @@ from .a6api_spend_watch import (  # noqa: E402
 
 TZ = datetime.timezone(datetime.timedelta(hours=8))
 
-# 2026-11-13 事故实测的 gemini-3.8-flash 市场面（marketplace/channels/search 快照口径）：
-# 5 个事故渠道 24h 命中 29-46%；健康渠道 #5133 命中 66.5%、输入价 23880；
-# 低量渠道 #6337 输入价 9000。仅用于重放分支③/drift/cache 判据。
-MARKET_FALLBACK = {
-    "gemini-3.8-flash": [
-        {"channel_id": 6992, "cache_hit_rate_24h": 4583, "recent_success_rate": 9900, "input_price_micros": 36000},
-        {"channel_id": 6286, "cache_hit_rate_24h": 5700, "recent_success_rate": 9900, "input_price_micros": 24000},
-        {"channel_id": 4504, "cache_hit_rate_24h": 0, "recent_success_rate": 9900, "input_price_micros": 30960},
-        {"channel_id": 5361, "cache_hit_rate_24h": 0, "recent_success_rate": 9900, "input_price_micros": 21312},
-        {"channel_id": 6350, "cache_hit_rate_24h": 2900, "recent_success_rate": 9900, "input_price_micros": 22500},
-        {"channel_id": 5133, "cache_hit_rate_24h": 6650, "recent_success_rate": 9900, "input_price_micros": 23880},
-        {"channel_id": 6337, "cache_hit_rate_24h": 4400, "recent_success_rate": 9900, "input_price_micros": 9000},
-    ],
-}
-
 
 def parse_hhmm(s: str, day: datetime.datetime) -> datetime.datetime:
     hh, mm = s.split(":")
@@ -84,7 +69,7 @@ def parse_hhmm(s: str, day: datetime.datetime) -> datetime.datetime:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="A6API spend_watch 离线重放（阈值校准）")
     parser.add_argument("--rows", required=True, help="fixture JSON 路径（/api/log/self 行数组）")
-    parser.add_argument("--market-file", help="市场面 JSON（默认合成 2026-11-13 事故快照）")
+    parser.add_argument("--market-file", required=True, help="市场面 JSON（必填，{model: [{channel_id, cache_hit_rate_24h, ...}]}）")
     parser.add_argument("--thresholds", help="阈值 JSON 覆盖（合并进 DEFAULT_THRESHOLDS）")
     parser.add_argument("--incident-start", default="18:22", help="事故起点 HH:MM（默认 18:22，gemini 首个低命中渠道大流量）")
     parser.add_argument("--balance", type=float, default=5.0, help="重放期固定余额（默认 5.0 不触发 balance）")
@@ -96,9 +81,7 @@ def main(argv: list[str] | None = None) -> int:
         print("fixture 为空", file=sys.stderr)
         return 2
 
-    market_by_model = MARKET_FALLBACK
-    if args.market_file:
-        market_by_model = json.loads(Path(args.market_file).read_text(encoding="utf-8"))
+    market_by_model = json.loads(Path(args.market_file).read_text(encoding="utf-8"))
     thresholds = dict(DEFAULT_THRESHOLDS)
     if args.thresholds:
         thresholds.update(json.loads(Path(args.thresholds).read_text(encoding="utf-8")))
