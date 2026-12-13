@@ -36,6 +36,7 @@ if not __package__:
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -344,6 +345,14 @@ def _evict_channel_from_pool(model: str) -> tuple[bool, str]:
     return False, f"exit_{proc.returncode}:{tail}" if tail else f"exit_{proc.returncode}"
 
 
+def _host_tag() -> str:
+    try:
+        name = socket.gethostname().strip()
+        return name.split(".")[0] if name else "gateway"
+    except OSError:
+        return "gateway"
+
+
 def _notify_multi_channel(model: str, channel_counts: dict[int, int], total_errors: int) -> bool:
     """多渠道同时报错时投递桌面提醒，不拉黑、不熔断、由用户人工排查。"""
     ordered = sorted(channel_counts.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -356,6 +365,44 @@ def _notify_multi_channel(model: str, channel_counts: dict[int, int], total_erro
     try:
         from .._host_bridge import notify_mac as _mac_notify
         return bool(_mac_notify(title, message, url=url, group=f"a6api-multi-err-{model}"))
+    except Exception:  # noqa: BLE001 — 通知失败不得中断主调查链
+        return False
+
+
+def _notify_telegram_burst(
+    *,
+    kind: str,
+    model: str,
+    total_errors: int,
+    channel_counts: dict[int, int],
+    evict_reason: str = "",
+) -> bool:
+    """高频报错时投递 Telegram 提醒（单渠道已自动拉黑 / 多渠道透传待人工排查）。"""
+    host = _host_tag()
+    url = os.environ.get("A6API_CONSOLE_URL", "https://cf.a6api.net/")
+    if kind == "single_channel":
+        cid = next(iter(channel_counts))
+        ttl_h = int(TEMP_BLACKLIST_TTL_S // 3600)
+        title = f"[A6API 单渠道高频报错] {model}"
+        message = (
+            f"节点: {host}\n"
+            f"近5分钟 {total_errors} 次报错均来自渠道 #{cid}，已临时拉黑 {ttl_h}h"
+            f"（移出订阅池: {evict_reason or 'skipped'}）"
+        )
+    else:
+        ordered = sorted(channel_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ch_summary = ", ".join(f"#{cid}×{cnt}" for cid, cnt in ordered[:5])
+        if len(ordered) > 5:
+            ch_summary += f" 等{len(ordered)}个渠道"
+        title = f"[A6API 多渠道高频报错] {model}"
+        message = (
+            f"节点: {host}\n"
+            f"近5分钟 {total_errors} 次报错涉及 {len(ordered)} 个渠道（{ch_summary}），"
+            "已原样透传未拉黑，请人工排查"
+        )
+    try:
+        from .._host_bridge import notify_telegram as _tg_notify
+        return bool(_tg_notify(title, message, url=url))
     except Exception:  # noqa: BLE001 — 通知失败不得中断主调查链
         return False
 
@@ -501,6 +548,7 @@ def _evaluate_burst_remediation(
         last_evict = rem_state.get(evict_key, 0.0)
         evicted = False
         evict_reason = "skipped"
+        state_dirty = False
         if os.environ.get("DOTAI_A6_ROUTE_APPLY") == "0":
             evict_reason = "apply_disabled"
         elif last_evict > 0 and 0 <= now - last_evict < EVICT_COOLDOWN_S:
@@ -509,7 +557,28 @@ def _evaluate_burst_remediation(
             evicted, evict_reason = _evict_channel_from_pool(model)
             if evicted:
                 rem_state[evict_key] = now
-                _write_remediation_state(root, rem_state, now=now)
+                state_dirty = True
+
+        tg_key = f"tg_single:{model}:{bad_cid}"
+        last_tg = rem_state.get(tg_key, 0.0)
+        tg_notified = False
+        tg_reason = "cooldown"
+        if not (last_tg > 0 and 0 <= now - last_tg < MULTI_CHANNEL_NOTIFY_COOLDOWN_S):
+            tg_notified = _notify_telegram_burst(
+                kind="single_channel",
+                model=model,
+                total_errors=total_attributed,
+                channel_counts=channel_counts,
+                evict_reason=evict_reason,
+            )
+            if tg_notified:
+                tg_reason = "sent"
+                rem_state[tg_key] = now
+                state_dirty = True
+            else:
+                tg_reason = "delivery_failed"
+        if state_dirty:
+            _write_remediation_state(root, rem_state, now=now)
 
         return {
             "action": "single_channel_blacklisted",
@@ -520,30 +589,57 @@ def _evaluate_burst_remediation(
             "blacklisted": blacklisted,
             "evicted": evicted,
             "evict_reason": evict_reason,
+            "telegram_notified": tg_notified,
+            "telegram_reason": tg_reason,
             "resolved_channels": resolved_in_window,
         }
 
-    # 分支 2：多个渠道同时报错 → 说明有其他问题，不做拉黑/熔断，原样透传并通知用户
+    # 分支 2：多个渠道同时报错 → 说明有其他问题，不做拉黑/熔断，原样透传并通知用户（桌面 + Telegram）
+    state_dirty = False
     notify_key = f"notify:{model}"
     last_notify = rem_state.get(notify_key, 0.0)
-    notified = False
+    mac_notified = False
     notify_reason = "cooldown"
     if not (last_notify > 0 and 0 <= now - last_notify < MULTI_CHANNEL_NOTIFY_COOLDOWN_S):
-        notified = _notify_multi_channel(model, channel_counts, total_attributed)
-        if notified:
+        mac_notified = _notify_multi_channel(model, channel_counts, total_attributed)
+        if mac_notified:
             notify_reason = "sent"
             rem_state[notify_key] = now
-            _write_remediation_state(root, rem_state, now=now)
+            state_dirty = True
         else:
             notify_reason = "delivery_failed"
+
+    tg_key = f"tg_multi:{model}"
+    last_tg = rem_state.get(tg_key, 0.0)
+    tg_notified = False
+    tg_reason = "cooldown"
+    if not (last_tg > 0 and 0 <= now - last_tg < MULTI_CHANNEL_NOTIFY_COOLDOWN_S):
+        tg_notified = _notify_telegram_burst(
+            kind="multi_channel",
+            model=model,
+            total_errors=total_attributed,
+            channel_counts=channel_counts,
+        )
+        if tg_notified:
+            tg_reason = "sent"
+            rem_state[tg_key] = now
+            state_dirty = True
+        else:
+            tg_reason = "delivery_failed"
+
+    if state_dirty:
+        _write_remediation_state(root, rem_state, now=now)
 
     return {
         "action": "multi_channel_passthrough",
         "model": model,
         "channels": {str(k): v for k, v in sorted(channel_counts.items())},
         "error_count": total_attributed,
-        "notified": notified,
+        "notified": mac_notified or tg_notified,
+        "mac_notified": mac_notified,
         "notify_reason": notify_reason,
+        "telegram_notified": tg_notified,
+        "telegram_reason": tg_reason,
         "resolved_channels": resolved_in_window,
     }
 

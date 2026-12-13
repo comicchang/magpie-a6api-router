@@ -15,6 +15,8 @@ import os
 import subprocess
 import sys
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -156,6 +158,47 @@ def notify_mac(title: str, message: str, *args: Any, **kwargs: Any) -> Any:
         return False
 
 
+def notify_telegram(
+    title: str,
+    message: str,
+    *,
+    url: str = "",
+    timeout: float = 8.0,
+) -> bool:
+    """投递一条 Telegram Bot 通知。优先宿主 `scripts.notify_telegram`，独立模式退回纯标准库 env 直发。"""
+    mod = _try_import("scripts.notify_telegram")
+    if mod is not None and hasattr(mod, "notify"):
+        return bool(mod.notify(title, message, url=url, timeout=timeout))
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("DOTAI_TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("DOTAI_TELEGRAM_CHAT_ID") or "").strip()
+    if not token or not chat_id:
+        return False
+    lines = [str(title).strip(), str(message).strip()]
+    if url:
+        lines.append(str(url).strip())
+    text = "\n".join(part for part in lines if part)[:4000]
+    payload = json.dumps(
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return bool(isinstance(body, dict) and body.get("ok") is True)
+    except (OSError, urllib.error.URLError, ValueError):
+        return False
+
+
 __all__ = [
     "DEFAULT_EFFORT_SUFFIXES",
     "DEFAULT_ROLES_RELPATH",
@@ -173,6 +216,7 @@ __all__ = [
     "last_setup_env",
     "load_role_routes",
     "notify_mac",
+    "notify_telegram",
     "reject_offline_env",
     "yaml_safe_load",
 ]
