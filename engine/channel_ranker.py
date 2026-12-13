@@ -817,6 +817,7 @@ DEFAULT_CLIFF_RATIO = 1.50   # 相邻代差：后一名 ≥ 前一名 ×150% 在
 DEFAULT_MAX_SPREAD = 1.60    # 相对常态基线的累计倍率上限（防平滑阶梯拉进 5× 垃圾）
 DEFAULT_PROMO_GAP = 10.0     # 极端促销价断层（如 1 micro）：保留红利同时锚定常态档
 DEFAULT_BACKUP_MAX_RATIO = 2.0  # 头名孤立低价时的常态备援档上限（≤2× 纳入防单点；A6API 有缓存亲和粘滞，严禁放进 3–4× 高价渠）
+DEFAULT_MAX_PER_SUPPLIER = 2 # 全池软供应商上限（仅当存在 ≥2 个不同供应商时生效，防单上游克隆击穿容灾）
 DEFAULT_REPLACE_GAIN = 0.10  # 替换容差：新候选须优于待替换成员 10%
 
 @dataclass(frozen=True)
@@ -1163,6 +1164,31 @@ def _normal_anchor_index(ordered: Sequence[RankedCandidate], *,
     return 0
 
 
+def _apply_supplier_diversity(band: Sequence[RankedCandidate], *,
+                              max_per_supplier: int | None,
+                              tolerance: float) -> list[RankedCandidate]:
+    """全池软供应商去重：仅当质量带内存在 ≥2 个不同供应商时，限制单供应商克隆占比。
+
+    纯无状态容灾（非限速）：先按分数序保留每供应商最多 `max_per_supplier` 条；不偏袒任何
+    特定供应商，避免单一上游开出多条克隆渠道同时失效击穿兜底。
+    """
+    if not band or max_per_supplier is None or max_per_supplier < 1:
+        return list(band)
+    distinct = {c.supplier for c in band if c.supplier}
+    if len(distinct) < 2:
+        return list(band)
+    counts: dict[str, int] = {}
+    chosen: list[RankedCandidate] = []
+    for cand in band:
+        sup = cand.supplier
+        if sup:
+            if counts.get(sup, 0) >= max_per_supplier:
+                continue
+            counts[sup] = counts.get(sup, 0) + 1
+        chosen.append(cand)
+    return chosen
+
+
 def select_pool(ranked: Iterable[RankedCandidate], *,
                 target_min: int = DEFAULT_TARGET_MIN,
                 target_max: int = DEFAULT_TARGET_MAX,
@@ -1172,6 +1198,7 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
                 max_spread: float = DEFAULT_MAX_SPREAD,
                 promo_gap: float = DEFAULT_PROMO_GAP,
                 backup_max_ratio: float = DEFAULT_BACKUP_MAX_RATIO,
+                max_per_supplier: int | None = DEFAULT_MAX_PER_SUPPLIER,
                 replace_gain: float = DEFAULT_REPLACE_GAIN) -> PoolSelection:
     """合格候选 → 动态软池宽目标集合（纯函数；不硬凑 3+，也不硬封顶好渠道）。
 
@@ -1184,8 +1211,8 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
          · 若头名比次名便宜 1.5×–`backup_max_ratio`（默认 2×，仍拒高价垃圾）导致孤立成 1 条
            单点，保留头名作 `price_asc` 主路由，同时把次名及其常态同档纳入作备援；
          · 只要都在质量带宽内，默认不设硬上限（`capacity=None`），大量同价好渠道全部纳入；
-      4. 调用方显式指定有限 `capacity` 时，超出部分按 `_pick_near_group` 多样性择优；
-         默认 `capacity=None` 不设任何供应商配额（不按供应商切片成员名额）。
+      4. 全池软供应商分散：存在 ≥2 个不同供应商时单供应商最多保留 `max_per_supplier` 条；
+         若调用方显式指定有限 `capacity`，超出部分按 `_pick_near_group` 多样性择优。
     """
     for name, value in (("target_min", target_min), ("target_max", target_max)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -1203,6 +1230,9 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or not math.isfinite(float(value)) or float(value) < 1):
             raise ValueError(f"{name}: expected ratio >= 1, got {value!r}")
+    if max_per_supplier is not None:
+        if isinstance(max_per_supplier, bool) or not isinstance(max_per_supplier, int) or max_per_supplier < 1:
+            raise ValueError(f"max_per_supplier: expected positive integer or None, got {max_per_supplier!r}")
     if (isinstance(replace_gain, bool) or not isinstance(replace_gain, (int, float))
             or not math.isfinite(float(replace_gain)) or not 0 <= float(replace_gain) < 1):
         raise ValueError(f"replace_gain: expected fraction in [0, 1), got {replace_gain!r}")
@@ -1265,10 +1295,12 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
                 prev_score = cand.score
 
     # 若调用方显式指定有限 capacity，按近分组 + 多样性截断；默认 capacity=None 时不封顶，
-    # 也不按供应商设名额：所有优质同价好渠道全部入池。
+    # 仅应用软供应商去重，让所有优质同价好渠道全部入池。
     if capacity is not None:
         if len(quality) <= target_max:
-            kept = list(quality)
+            kept = _apply_supplier_diversity(
+                quality, max_per_supplier=max_per_supplier, tolerance=replace_gain
+            )
             band_ids: tuple[int, ...] = ()
         else:
             head_kept = list(quality[:target_max])
@@ -1289,7 +1321,9 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
         return PoolSelection(target, len(target) if total > len(target) else None,
                              band_ids, ())
 
-    kept = list(quality)
+    kept = _apply_supplier_diversity(
+        quality, max_per_supplier=max_per_supplier, tolerance=replace_gain
+    )
     band_ids = tuple(c.channel_id for c in kept[target_max:]) if len(kept) > target_max else ()
     target = tuple(c.channel_id for c in kept)
     return PoolSelection(target, len(target) if total > len(target) else None,

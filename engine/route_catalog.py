@@ -954,7 +954,7 @@ def _a6api_diagnostics(channel_rows, models_doc, fallback, hits, denylist,
         ceiling = _a6api_ceiling(channel_rows, model, candidates=candidates,
                                  platform_eligible=platform, peak_profile=profile,
                                  route_pin=route_pin)
-        out[model] = {"recommended": [int(c["channel_id"]) for c in candidates[:POOL_TARGET_N]],
+        out[model] = {"recommended": [int(c["channel_id"]) for c in candidates],
                       "platform_eligible": platform if gate else None,
                       "platform_gate": ({k: gate.get(k) for k in
                                          ("max_ratio", "min_cache_hit_rate_bps", "count")}

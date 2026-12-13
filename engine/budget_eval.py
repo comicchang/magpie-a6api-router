@@ -74,8 +74,11 @@ def _iso(moment: datetime.datetime) -> str:
     return moment.astimezone(_UTC).isoformat(timespec="seconds")
 
 def _parse_ts(text: str) -> datetime.datetime:
-    """ISO8601 → 带时区 datetime（naive 按 UTC）。非法即 ValueError。"""
-    moment = datetime.datetime.fromisoformat(str(text).strip())
+    """ISO8601 → 带时区 datetime（naive 按 UTC；兼容 Python 3.9/3.10 尾部 Z）。非法即 ValueError。"""
+    raw = str(text).strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    moment = datetime.datetime.fromisoformat(raw)
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=_UTC)
 
 def _normalize_day(day: Any) -> str:

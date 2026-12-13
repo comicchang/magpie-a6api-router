@@ -94,6 +94,7 @@ POOL_TARGET_MIN = _cr.DEFAULT_TARGET_MIN
 POOL_TARGET_MAX = _cr.DEFAULT_TARGET_MAX
 POOL_OUTLIER_RATIO = 0.2
 POOL_PROLONGED_COOLING_S = 600
+POOL_FUSE_MAX = 1
 POOL_FUSE_MIN_RECENT_SR_BPS = 9800
 POOL_FUSE_MIN_SR24_BPS = 9900
 # A6API 存在会话/前缀缓存亲和粘滞：一旦低价主渠抖动切到高价保险丝，后续数百请求会持续锁死在
@@ -853,7 +854,7 @@ def member_target(
             int(round((float(c.score) / primary_anchor_score) * 10)),
             c.channel_id,
         ))
-        for fc in fuse_pool:
+        for fc in fuse_pool[:POOL_FUSE_MAX]:
             if len(target_members) >= _cr.POOL_SOFT_MAX and len(target_members) >= 2:
                 target_members = target_members[:-1]
             target_members.append(fc.channel_id)

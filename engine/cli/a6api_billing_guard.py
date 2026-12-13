@@ -2366,14 +2366,14 @@ def build_overlay_publish_failures(journal_rows: list[dict], *,
                                    now: float) -> dict[str, dict]:
     """已读 journal 行 → {源路由键: 最近一次热 overlay 发布失败}（零 IO）。
 
-    只认 route_overlay_applied 完成行、当前北京日、源/目标身份精确齐全；同一源路由取最近
-    一条（后来的成功/no_change 即已解决）。不设尝试次数额度，条目含 planner 冻结形状 +
-    source/day 审计字段。
+    只认 route_overlay_applied 完成行、当前北京日、源/目标身份精确齐全；同一源路由按时间序
+    累计自上次成功/no_change 以来的连续失败次数 `consecutive_failures`（后来的成功/no_change
+    即已解决并归零）。条目含 planner 冻结形状 + source/day 审计字段。
     """
     now_ts = float(now)
     day, day_start = beijing_day(now_ts)
-    latest: dict[str, dict] = {}
-    for row in journal_rows or []:
+    ordered: list[tuple[float, int, str, str, dict, dict, dict]] = []
+    for idx, row in enumerate(journal_rows or []):
         if not isinstance(row, dict) or row.get("action") != OVERLAY_FAILURE_ACTION:
             continue
         ts = _num(row.get("ts"))
@@ -2388,11 +2388,31 @@ def build_overlay_publish_failures(journal_rows: list[dict], *,
             continue   # 身份/结论不可证：不立失败，也不清除（坏行不触发保护）
         route_key = route_key_of(source["station_id"], source["provider_id"],
                                  source["model"])
+        ordered.append((float(ts), idx, route_key, verdict, row, source, target))
+
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    latest: dict[str, dict] = {}
+    for ts_val, _idx, route_key, verdict, row, source, target in ordered:
         prev = latest.get(route_key)
-        if prev is not None and prev["ts"] > float(ts):
-            continue   # 已有更晚的完成结果：最近一次为准
-        latest[route_key] = {"ts": float(ts), "verdict": verdict, "row": row,
-                             "source": source, "target": target}
+        if verdict != "failed":
+            latest[route_key] = {
+                "ts": ts_val, "verdict": verdict, "row": row,
+                "source": source, "target": target,
+                "consecutive_failures": 0, "seen_action_ids": set(),
+            }
+            continue
+        seen_ids = set(prev["seen_action_ids"]) if (prev and prev["verdict"] == "failed") else set()
+        consec = int(prev["consecutive_failures"]) if (prev and prev["verdict"] == "failed") else 0
+        aid = str(row.get("action_id") or "").strip()
+        if not aid or aid not in seen_ids:
+            consec += 1
+            if aid:
+                seen_ids.add(aid)
+        latest[route_key] = {
+            "ts": ts_val, "verdict": verdict, "row": row,
+            "source": source, "target": target,
+            "consecutive_failures": consec, "seen_action_ids": seen_ids,
+        }
 
     failed = {key: slot for key, slot in latest.items()
               if slot["verdict"] == "failed"}
@@ -2419,7 +2439,7 @@ def build_overlay_publish_failures(journal_rows: list[dict], *,
             except Exception:  # noqa: BLE001 — 审计面缺条目身份不影响失败判定
                 identities = []
         out[route_key] = {
-            # —— planner 冻结形状（`_overlay_publish_failure` 只读 ts/target；
+            # —— planner 冻结形状（`_overlay_publish_failure` 读 ts/target/consecutive_failures；
             #    其余字段供卡片/审计与后续消费者共用一份真源）
             "route_key": route_key,
             "station_id": slot["source"]["station_id"],
@@ -2436,6 +2456,7 @@ def build_overlay_publish_failures(journal_rows: list[dict], *,
             "target": dict(slot["target"]),
             "identities": identities,
             "error": row.get("error"),
+            "consecutive_failures": int(slot["consecutive_failures"]),
             # —— 本面附加审计字段（Main 冻结：reason/overlay_entries 原样透传）
             "reason": row.get("reason"),
             "overlay_entries": entries,
@@ -6426,22 +6447,21 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
             "evidence_ref": "state:switches", "requires_human_confirm": True,
             "msg": (f"{len(not_recorded)} 条切换已 apply 但未写入执行台账"
                     f"（{not_recorded[0].get('switches_not_recorded')}）："
-                    "24h 成功冷却/双桶升级判据缺证据，下一轮可能重复同一动作"),
+                    "双桶升级判据缺证据，下一轮可能重复同一动作"),
         })
 
     # 失败 switch 必须外显（P1 + degraded）：执行腿返回 ok=false 却只躺在 packet.switches
-    # 里，等于「动作没生效」被静默吞掉——下一轮照旧付费/照旧同路由。预算拒绝是显式节流
-    # （note 带 budget_reject_reason），降为 P2 明示，不把节流误报成故障。
+    # 里，等于「动作没生效」被静默吞掉——下一轮照旧付费/照旧同路由。
     failed_switches = [row for row in switch_rows
                        if isinstance(row, dict) and row.get("ok") is False
                        and row.get("action") in applied_names]
-    # L1 的 apply 失败同样必须外显：pin 池没改成功=路由仍走原池，卡片/冷却面不能当没事
+    # L1 的 apply 失败同样必须外显：pin 池没改成功=路由仍走原池，卡片/观察面不能当没事
     failed_switches += [row for row in l1_rows
                         if isinstance(row, dict) and row.get("ok") is False
                         and row.get("action") == "apply"]
-    budget_skips = [row for row in switch_rows
-                    if isinstance(row, dict) and row.get("ok") is False
-                    and row.get("action") not in applied_names]
+    skipped_failures = [row for row in switch_rows
+                        if isinstance(row, dict) and row.get("ok") is False
+                        and row.get("action") not in applied_names]
     for row in failed_switches:
         ctx["degraded"] = True
         alerts.append({
@@ -6453,14 +6473,14 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
             "msg": (f"{row.get('kind')} 切换执行失败（{row.get('error') or '未知错误'}）："
                     f"目标未生效，路由仍走原路径；error={row.get('error')!r}"),
         })
-    if budget_skips:
+    if skipped_failures:
         alerts.append({
-            "kind": "alert", "key": "switch_budget_deferred", "severity": "P2",
-            "scope": "budget", "reason": "switch_budget_deferred",
-            "model": budget_skips[0].get("model"), "channel": None, "supplier": None,
+            "kind": "alert", "key": "switch_deferred", "severity": "P2",
+            "scope": "switch", "reason": "switch_deferred",
+            "model": skipped_failures[0].get("model"), "channel": None, "supplier": None,
             "evidence_ref": "state:switches", "requires_human_confirm": False,
-            "msg": (f"{len(budget_skips)} 条切换被预算/冷却拒绝（不执行）："
-                    f"{budget_skips[0].get('note') or ''}"),
+            "msg": (f"{len(skipped_failures)} 条切换未执行："
+                    f"{skipped_failures[0].get('note') or ''}"),
         })
 
     # 未执行的只数**真出 dry_run 行**的动作：offline 下 breaker 仍会执行（本地电路），
@@ -6581,10 +6601,9 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
                             "scope": row.get("scope"), "supplier": row.get("supplier"),
                             "reason": row.get("reason"), "ok": row.get("ok"),
                             "action_id": row.get("action_id"),
-                            # 失败/未记账/预算原因必须可见（round3 P2-4 / round4 P3）
+                            # 失败/未记账原因必须可见（round3 P2-4 / round4 P3）
                             "error": row.get("error"),
                             "switches_not_recorded": row.get("switches_not_recorded"),
-                            "budget_reject_reason": row.get("budget_reject_reason"),
                             "note": row.get("note")})
     # reads.remote_control = 真实控制面**读**（订阅拉取）+ 真实控制面**写**（L1 apply /
     # 冷切换 apply_switch）。breaker 只写本地 circuits.json、热 overlay 只写本地

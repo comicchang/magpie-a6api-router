@@ -1629,16 +1629,16 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
             if _satisfies_strict_gate(member.raw, sub):
                 protected.add(member.channel_id)
             removable[member.channel_id] = _strict_gate_violation(member.raw)
-        allow_remove = True if allow_remove is None else bool(allow_remove)
+        model_allow_remove = True if allow_remove is None else bool(allow_remove)
         policy_remove = mode == MANUAL_MODE
         allow_add = True
         if entry["target"]["declared"] and (entry["target"]["degraded"] or len(target_ids) < eff_min_keep):
-            allow_remove = False
+            model_allow_remove = False
             entry["actions"].append({"op": "note", "detail": (
                 f"目标成员 {len(target_ids)} 条 < {eff_min_keep}：只补位不删（degraded）")})
         if stale_note and not quick_fix:
             allow_add = False
-            allow_remove = False
+            model_allow_remove = False
             entry["actions"].append({"op": "note", "detail": (
                 f"证据过期/缺失（{stale_note}）：常规成员写暂停，只做 config 收敛；"
                 f"请先 refresh-channels 或确认渠道硬失败后走 --force-recovery")})
@@ -1682,7 +1682,7 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
                               winner_ok=winner_ok,
                               core_threshold=core_threshold,
                               allow_add=allow_add,
-                              allow_remove=allow_remove,
+                              allow_remove=model_allow_remove,
                               dead_members=set(dead_members) if dead_members else None)
         for cid in ops["adds"]:
             entry["actions"].append({"op": "add_member", "sub_id": sub.get("id"),

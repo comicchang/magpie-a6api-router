@@ -33,7 +33,7 @@ python3 scripts/a6api_accounts.py reset primary
 
 python3 scripts/a6api_route_pin.py plan
 python3 scripts/a6api_route_pin.py doctor
-python3 scripts/a6api_route_pin.py apply --allow-create --max-add 1 --max-remove 1
+python3 scripts/a6api_route_pin.py apply --allow-create
 python3 scripts/a6api_route_pin.py refresh-channels
 
 python3 scripts/a6api_quarantine.py latency-guard

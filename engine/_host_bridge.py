@@ -4,7 +4,8 @@
 - 让 engine/ 与 engine/cli/ 内部彻底摆脱对 `scripts.*` 的静态耦合，可独立发布与运行；
 - 运行在 dotai 宿主工作区内时，按需延迟加载宿主模块，保持与宿主测试 `mock.patch` 和
   角色/投影规则 100% 一致；
-- 独立运行时自动退回纯标准库 / 独立包实现（PyYAML / stdlib tomllib / osascript 等）。
+- 独立运行时自动退回内置纯标准库实现（`_yaml_compat` / `_toml_compat` / `osascript` 等），
+  任意 Python 3.9+ 无需任何第三方依赖（PyYAML / tomli）即可运行。
 """
 
 from __future__ import annotations
@@ -15,57 +16,6 @@ import json
 import os
 import subprocess
 import sys
-try:
-    import tomllib
-except ModuleNotFoundError:
-    try:
-        import tomli as tomllib
-    except ModuleNotFoundError:
-        # Minimal fallback: pip install tomli for full TOML support
-        class _TomllibFallback:
-            @staticmethod
-            def loads(text):
-                import re
-                result = {}
-                section = result
-                for line in text.splitlines():
-                    line = line.strip()
-                    if not line or line.startswith('#'):
-                        continue
-                    m = re.match(r'^\[([^\]]+)\]$', line)
-                    if m:
-                        keys = m.group(1).split('.')
-                        section = result
-                        for k in keys:
-                            section = section.setdefault(k.strip('"\''), {})
-                        continue
-                    m = re.match(r'^([\w.\-]+)\s*=\s*(.+)$', line)
-                    if m:
-                        key = m.group(1).strip('"\'')
-                        val = m.group(2).strip()
-                        if '  #' in val:
-                            val = val.split('  #')[0].strip()
-                        if val.startswith('"') or val.startswith("'"):
-                            val = val.strip('"\'')
-                        elif val in ('true', 'True'):
-                            val = True
-                        elif val in ('false', 'False'):
-                            val = False
-                        else:
-                            try:
-                                val = int(val)
-                            except ValueError:
-                                try:
-                                    val = float(val)
-                                except ValueError:
-                                    pass
-                        section[key] = val
-                return result
-            @staticmethod
-            def load(fp):
-                return _TomllibFallback.loads(fp.read())
-        tomllib = _TomllibFallback
-
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -89,13 +39,13 @@ def _try_import(module_name: str) -> ModuleType | None:
 
 
 def get_yaml_compat() -> Any:
-    """优先复用宿主 yaml_compat；独立模式退回 PyYAML。"""
+    """优先复用宿主 yaml_compat；独立模式使用内置纯 stdlib `_yaml_compat`（零外部依赖）。"""
     mod = _try_import("scripts.libs.yaml_compat")
     if mod is not None:
         return mod
-    import yaml  # type: ignore[import-untyped]
+    from . import _yaml_compat
 
-    return yaml
+    return _yaml_compat
 
 
 def yaml_safe_load(text: str) -> Any:
@@ -103,8 +53,13 @@ def yaml_safe_load(text: str) -> Any:
 
 
 def get_toml_compat() -> Any:
-    """优先使用标准库 tomllib（Python 3.11+）。"""
-    return tomllib
+    """优先复用宿主 toml_compat；独立模式使用内置纯 stdlib `_toml_compat`（3.9+ 全版本一致）。"""
+    mod = _try_import("scripts.libs.toml_compat")
+    if mod is not None:
+        return mod
+    from . import _toml_compat
+
+    return _toml_compat
 
 
 def get_role_routes() -> ModuleType | None:

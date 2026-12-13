@@ -27,7 +27,7 @@ route-peak 30min）。收口成**一个**定时任务后，由本模块按各阶
 | spend-watch     | `a6api_spend_watch.py --json --fetch-workers 6`             | 900s                        | 读 |
 | provider-status | `provider_status.py --json --write-snapshot`                | 900s                        | 只读 GET + 本地快照 |
 | route-plan      | `a6api_route_pin.py plan`                                       | 900s                        | 读（只读诊断，不触达写） |
-| route-members   | `a6api_route_pin.py apply --max-add 1 --max-remove 1 ...`    | 每小时（hostname 错开 0–59 分） | **写：成员增量（先加后删）** |
+| route-members   | `a6api_route_pin.py apply --allow-create ...`                | 每小时（hostname 错开 0–59 分） | **写：成员增量（先加后删）** |
 | route-alerts    | `a6api_route_alert.py --drain --json`                       | 60s                         | 读（事件消费；换路动作在 relay 侧） |
 | route-health    | `a6api_route_pin.py doctor`                                 | 900s（降级检查 600–900s）   | 读（手动成员面：`sub.channels`） |
 | route-log-health| `a6api_log_health.py --json`                                | 900s                        | 读（A6API 错误日志 + 真实消费首字慢渠道聚合） |
@@ -1003,7 +1003,8 @@ def members_decision(state: dict, now_ts: float, *, apply_enabled: bool, due: bo
          点得到模型的 unknown/auto/证据过期只从 `models` 里剔除，其它模型照常；
       ④ 上一轮写结果不明 → `readback`（先读回：同一命令会先 GET 再决定写什么）；
       ⑤ 普通轮到点（每小时/错开起点，且无市场级证据问题）→ `scheduled`；
-      ⑥ 有可修的降级/空池模型 → `fast_repair`（`--models` 收窄，不设节流窗）；
+      ⑥ 有可修的降级/空池模型且诊断证据较上次已成功修复更新 → `fast_repair`（`--models` 收窄；
+         同态证据去重防 60s 节拍反复空转，不设硬时间配额）；
          plan 的全局「证据不足」只挡普通轮，**不挡**这条可用性修复通道；
       ⑦ 否则 `not_due`（零写）。
     """
@@ -1011,12 +1012,21 @@ def members_decision(state: dict, now_ts: float, *, apply_enabled: bool, due: bo
     st = health_readback(st, health_entry, now_ts)
     gate = apply_gate(plan_entry, health_entry, now_ts)
     repair_candidates = [m for m in gate["repair_models"] if m not in gate["blocked"]]
-    allowed, throttled = list(repair_candidates), {}
+    evidence_ts = max(
+        int((plan_entry or {}).get("last_run_ts") or 0),
+        int((health_entry or {}).get("last_run_ts") or 0),
+    )
+    already_repaired_same_evidence = (
+        evidence_ts > 0
+        and st.get("last_outcome") == "ok"
+        and int(st.get("last_run_ts") or 0) >= evidence_ts
+    )
+    allowed = [] if already_repaired_same_evidence else list(repair_candidates)
     scope = list(gate["models"])          # 空 = 不收窄（仅在全局 manual 且无阻断时成立）
     if scope:
         allowed = [m for m in allowed if m in scope]
     decision: dict[str, Any] = {"run": False, "reason": "", "models": [],
-                                "blocked_models": {**gate["blocked"], **throttled},
+                                "blocked_models": dict(gate["blocked"]),
                                 "report": False, "gate": gate}
     if not apply_enabled:
         decision["reason"] = "apply_disabled"
@@ -1408,7 +1418,8 @@ def kill_switch_active(path: Path | None = None, now_ts: float | None = None) ->
     if not raw:
         return True, f"kill switch: {path}（无限期停用）"
     try:
-        until = datetime.datetime.fromisoformat(raw)
+        iso_raw = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        until = datetime.datetime.fromisoformat(iso_raw)
     except ValueError:
         return True, f"kill switch: {path}（内容不是 ISO 时间戳，按停用处理）"
     if until.tzinfo is None:

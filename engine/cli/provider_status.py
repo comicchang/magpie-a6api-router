@@ -635,7 +635,8 @@ def validate_snapshot(doc: dict, *, name: str = "snapshot") -> dict:
         if not isinstance(ts, str) or not ts:
             raise SnapshotInvalid(f"{name}/{sid}: imported_at 缺失")
         try:
-            datetime.datetime.fromisoformat(ts)
+            iso_ts = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
+            datetime.datetime.fromisoformat(iso_ts)
         except ValueError as exc:
             raise SnapshotInvalid(f"{name}/{sid}: imported_at 非 ISO8601: {exc}") from exc
         src = entry.get("source")

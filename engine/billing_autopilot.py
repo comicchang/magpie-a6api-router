@@ -4690,13 +4690,15 @@ def _urgent_has_target(st, slot, *, now) -> dict:
 
 
 OVERLAY_FAILURE_HOLD_STATUS = "overlay_publish_failed_circuit_held"
+OVERLAY_FAILURE_CIRCUIT_MIN_FAILURES = 2
 
 
 def _overlay_publish_failure(st, *, station, provider, model, cand, now) -> tuple:
     """本路由的 overlay 发布失败记录 → (record|None, 不触发原因|None)。
 
     形状由 guard 生产、planner 只读。全部满足才把决定权转成源电路：route_key 精确等于源
-    路由、ts 在北京日内、target 与本 tick 目标逐字相同（不设尝试次数额度）。
+    路由、ts 在北京日内、连续失败完成行达到 `OVERLAY_FAILURE_CIRCUIT_MIN_FAILURES`（防单次
+    瞬态抖动直接 429 杀路由）、target 与本 tick 目标逐字相同。
     """
     table = _pick(st.get("context"), "overlay_publish_failures", default=None)
     if not isinstance(table, dict):
@@ -4708,6 +4710,9 @@ def _overlay_publish_failure(st, *, station, provider, model, cand, now) -> tupl
     ts = _ts(record.get("ts"))
     if ts is None or ts < _day_start_ts(now) or ts > float(now):
         return None, "overlay_publish_failure_stale"
+    consec = record.get("consecutive_failures")
+    if isinstance(consec, bool) or not isinstance(consec, int) or consec < OVERLAY_FAILURE_CIRCUIT_MIN_FAILURES:
+        return None, "overlay_publish_failure_transient"
     target = record.get("target") if isinstance(record.get("target"), dict) else {}
     planned = {"provider_id": _text((cand or {}).get("provider_id")),
                "model": _text((cand or {}).get("model"))}

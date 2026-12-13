@@ -329,8 +329,7 @@ def _evict_channel_from_pool(model: str) -> tuple[bool, str]:
         return False, "route_pin_script_missing"
     try:
         proc = subprocess.run(
-            [sys.executable, str(script), "apply", "--models", model,
-             "--max-add", "1", "--max-remove", "1"],
+            [sys.executable, str(script), "apply", "--models", model],
             capture_output=True,
             text=True,
             timeout=90,
