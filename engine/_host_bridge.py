@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import html
 import importlib
 import json
 import os
@@ -158,6 +159,20 @@ def notify_mac(title: str, message: str, *args: Any, **kwargs: Any) -> Any:
         return False
 
 
+def _format_telegram_html(title: str, message: str, url: str = "") -> str:
+    parts: list[str] = []
+    t = str(title).strip()
+    m = str(message).strip()
+    u = str(url).strip()
+    if t:
+        parts.append(f"<b>{html.escape(t)}</b>")
+    if m:
+        parts.append(html.escape(m))
+    if u:
+        parts.append(html.escape(u))
+    return "\n".join(parts)[:4000]
+
+
 def notify_telegram(
     title: str,
     message: str,
@@ -165,12 +180,54 @@ def notify_telegram(
     url: str = "",
     timeout: float = 8.0,
 ) -> bool:
-    """投递一条 Telegram Bot 通知。优先宿主 `scripts.notify_telegram`，独立模式退回纯标准库 env 直发。"""
+    """投递一条 Telegram 通知。
+
+    优先级：
+    1. 宿主 `scripts.notify_telegram.notify(...)`；
+    2. 独立模式 `TELEGRAM_RELAY_URL`（中转站 `POST /v1/send`，无需分发 Bot Token）；
+    3. 独立模式直连 Bot API（`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`）。
+    """
     if os.environ.get("DOTAI_A6_NO_NOTIFY") == "1":
         return False
     mod = _try_import("scripts.notify_telegram")
     if mod is not None and hasattr(mod, "notify"):
         return bool(mod.notify(title, message, url=url, timeout=timeout))
+
+    relay_url = (
+        os.environ.get("TELEGRAM_RELAY_URL")
+        or os.environ.get("DOTAI_TELEGRAM_RELAY_URL")
+        or ""
+    ).strip().rstrip("/")
+    if relay_url:
+        endpoint = relay_url if relay_url.endswith("/v1/send") else f"{relay_url}/v1/send"
+        html_text = _format_telegram_html(title, message, url)
+        if not html_text:
+            return False
+        payload_dict: dict[str, Any] = {
+            "text": html_text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        chat_id = (os.environ.get("TELEGRAM_RELAY_CHAT_ID") or "").strip()
+        if chat_id:
+            payload_dict["chat_id"] = chat_id
+        thread_id = (os.environ.get("TELEGRAM_RELAY_THREAD_ID") or "").strip()
+        if thread_id:
+            payload_dict["thread_id"] = thread_id
+        payload = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return bool(isinstance(body, dict) and body.get("ok") is True)
+        except (OSError, urllib.error.URLError, ValueError):
+            return False
+
     token = (os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("DOTAI_TELEGRAM_BOT_TOKEN") or "").strip()
     chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("DOTAI_TELEGRAM_CHAT_ID") or "").strip()
     if not token or not chat_id:
