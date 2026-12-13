@@ -42,9 +42,6 @@ NOISE_RING_MAX = 200
 
 # L1 下放面（自动执行）；其余 kind 一律原样进 journal 待人工
 L1_KINDS = ("rebuild_pool", "disable_channel")
-# 预算闸（§15.1「动作预算沿用 selfheal」：≤1/模型/日、≤3/全局/日）
-BUDGET_PER_MODEL_PER_DAY = 999
-BUDGET_GLOBAL_PER_DAY = 999
 # pin 集合大小（用户 2026-11-14 裁定：pin 3–5 个优质渠道、平台在集合内按价选择）
 PIN_TOPK = 4
 # 出池态（§15.2 共识表定谳 B 语义）：
@@ -314,8 +311,6 @@ HIT_REUSABLE_EPS = 1e-9
 # 双桶升级（§3.5）：60min 桶，≥2 个不同桶
 OBSERVE_BUCKET_S = 3_600
 OBSERVE_BUCKETS_REQUIRED = 2
-# 成功切换后的重复冷却（只防重复成功动作；失败不吃这份冷却）
-SWITCH_SUCCESS_COOLDOWN_S = 0
 # 电路发布失败退避（§3.4）：1h → 4h → 24h
 CIRCUIT_BACKOFF_S = (3_600, 14_400, 86_400)
 # 拒绝决策的默认 Retry-After：与 relay 同口径（profiles/magpie/relay-plugin/circuits.mjs
@@ -327,8 +322,6 @@ DEFAULT_LAYER_POLICY = {
     "cross_model_allow": {"task": ["glm-5.3", "deepseek-v4.1-flash-1017", "glm-5.3-flash"]},
     # 只有这些角色参与跨模型/异站目标解析（gate §4 的 cross_model_roles 同口径）
     "cross_model_roles": ["task"],
-    "ordinary_per_route_day": 1,
-    "ordinary_global_day": 3,
     "price_evidence_ttl_s": MARKET_TTL_S,
     "balance_ttl_s": BALANCE_TTL_S,
     # 自动付费路由的北京日预算（§2.4）：全站合计 10 USD/日，7.5 USD 起只降不升。
@@ -357,8 +350,8 @@ DEFAULT_LAYER_POLICY = {
 # 分层 policy 的已登记键（单一真源 = 回退表 JSON 的 policy 块）。`DEFAULT_LAYER_POLICY`
 # 只在回退表缺该键时兜底，且必须与 JSON 逐键相等——tests/test_billing_autopilot.py 的
 # LayerPolicySourceTests 钉死这条不漂移；改 JSON 必须同步默认值。
-LAYER_POLICY_KEYS = ("cross_model_allow", "cross_model_roles", "ordinary_per_route_day",
-                     "ordinary_global_day", "price_evidence_ttl_s", "balance_ttl_s",
+LAYER_POLICY_KEYS = ("cross_model_allow", "cross_model_roles",
+                     "price_evidence_ttl_s", "balance_ttl_s",
                      "route_budget_limit_usd",
                      "route_warning_usd", "route_budget_timezone", "usage_window_s",
                      "target_quality_min_events", "target_success_min",
@@ -1603,8 +1596,7 @@ def layer_policy_with_sources(policy=None, fallback_policy=None) -> tuple[dict, 
     回退表给了该键就以它为准；来源必须外显（policy_sources + policy_default:<key>）。
     """
     out = {"cross_model_allow": {}, "cross_model_roles": [],
-           "ordinary_per_route_day": 1,
-           "ordinary_global_day": 3, "price_evidence_ttl_s": MARKET_TTL_S,
+           "price_evidence_ttl_s": MARKET_TTL_S,
            "balance_ttl_s": BALANCE_TTL_S,
            "route_budget_timezone": ROUTE_BUDGET_TZ,
            "canary_enabled": bool(DEFAULT_LAYER_POLICY["canary_enabled"]),
@@ -1628,8 +1620,7 @@ def layer_policy_with_sources(policy=None, fallback_policy=None) -> tuple[dict, 
                 raise ValueError("layer policy.cross_model_roles 非角色名列表: {0!r}".format(roles))
             out["cross_model_roles"] = [str(r) for r in roles]
             sources["cross_model_roles"] = label
-        for key in ("ordinary_per_route_day", "ordinary_global_day",
-                    "price_evidence_ttl_s", "balance_ttl_s"):
+        for key in ("price_evidence_ttl_s", "balance_ttl_s"):
             if key not in src:
                 continue
             val = src[key]
@@ -4702,10 +4693,10 @@ OVERLAY_FAILURE_HOLD_STATUS = "overlay_publish_failed_circuit_held"
 
 
 def _overlay_publish_failure(st, *, station, provider, model, cand, now) -> tuple:
-    """本路由的 overlay 发布失败记录（预算耗尽）→ (record|None, 不触发原因|None)。
+    """本路由的 overlay 发布失败记录 → (record|None, 不触发原因|None)。
 
     形状由 guard 生产、planner 只读。全部满足才把决定权转成源电路：route_key 精确等于源
-    路由、ts 在北京日内、attempt_budget_exhausted=True、target 与本 tick 目标逐字相同。
+    路由、ts 在北京日内、target 与本 tick 目标逐字相同（不设尝试次数额度）。
     """
     table = _pick(st.get("context"), "overlay_publish_failures", default=None)
     if not isinstance(table, dict):
@@ -4717,8 +4708,6 @@ def _overlay_publish_failure(st, *, station, provider, model, cand, now) -> tupl
     ts = _ts(record.get("ts"))
     if ts is None or ts < _day_start_ts(now) or ts > float(now):
         return None, "overlay_publish_failure_stale"
-    if record.get("attempt_budget_exhausted") is not True:
-        return None, "overlay_publish_attempts_remain"
     target = record.get("target") if isinstance(record.get("target"), dict) else {}
     planned = {"provider_id": _text((cand or {}).get("provider_id")),
                "model": _text((cand or {}).get("model"))}
@@ -6383,99 +6372,6 @@ def _commit_journal(journal, rows) -> None:
     append_noise(journal, noise_rows)
 
 
-def _ordinary_budget_state(journal, now_ts: float):
-    """journal → 普通换路预算的共享台账（L1 与 L2/L3 同一本账）。
-
-    返回 (l1_per_model, switch_per_key, models_with_l1, total)；dry_run/skip/deferred/
-    revert 不消耗预算。证实成功的续租不进计数；失败/未证实的续租照常计一次。
-    """
-    day_start = _day_start_ts(now_ts)
-    l1_per_model: dict[str, int] = {}
-    total = 0
-    # 先收「已结算」的 apply 行，再补「孤儿 attempt」：同一 (model, ts) 的 attempt
-    # 只是崩溃保护的先行行，成功/失败后由 apply 行代表，不能双计。
-    applied_keys = set()
-    noop_settled = set()
-    attempts = []
-
-    def _attempt_key(rec: dict):
-        """attempt 的结算键：优先稳定 action_id（同一模型同一秒的多条 attempt 才
-        不会互相抵销）；旧行没有 action_id 时退回 (model, ts)。"""
-        aid = _text(rec.get("action_id"))
-        if aid:
-            return ("action_id", aid)
-        return ("model_ts", _text(rec.get("model")), _row_ts(rec))
-
-    for rec in journal or []:
-        if not isinstance(rec, dict):
-            continue
-        action = rec.get("action")
-        if action == "skip" and (
-            str(rec.get("note") or "").startswith("converged_noop")
-            or (rec.get("held") is True and (rec.get("writes") or 0) == 0)
-        ):
-            # 零写入收敛或零写入 held：先行 attempt 行被这次 skip 结算，不计预算
-            # （否则空转或安全让出会吃掉 per-model 日额度，把真正需要的动作挡到次日）。
-            noop_settled.add(_attempt_key(rec))
-            continue
-        if action not in ("apply", "l1_attempt"):
-            continue
-        kind = rec.get("kind")
-        # 旧 L1 行无 kind 字段：按 L1 计（兼容历史 journal，不因升级丢预算事实）。
-        if kind is not None and kind not in L1_KINDS:
-            continue
-        ts = _row_ts(rec)
-        if ts is None or ts < day_start:
-            continue
-        model = _text(rec.get("model"))
-        if not model:
-            continue
-        if action == "l1_attempt":
-            attempts.append((_attempt_key(rec), model, ts))
-            continue
-        applied_keys.add(_attempt_key(rec))
-        total += 1
-        l1_per_model[model] = l1_per_model.get(model, 0) + 1
-    for key, model, ts in attempts:
-        if key in applied_keys or key in noop_settled:
-            continue
-        total += 1
-        l1_per_model[model] = l1_per_model.get(model, 0) + 1
-    per_key: dict[str, int] = {}
-    switched_models: set[str] = set()
-    for slot in _switch_attempts(journal, now_ts).values():
-        if slot.get("kind") == "breaker":
-            continue
-        if _renewal_exempt(slot):
-            # **证实成功**的热 overlay 续租不是一次新的换路尝试（同一目标只换有效期
-            # 窗口）：让它吃每条路由 1 次/日的尝试预算，第一次续租之后就只能看着
-            # overlay 过期、流量回到坏源站。付费成本仍由预算账本
-            # （`reserve_if_affordable`）把关。
-            # 失败/未证实的续租**照常计一次**（跨日不变量）：昨天的成功不能给今天的
-            # 失败永久免账，否则每 tick 都能以 continuation 重发且永不耗尽预算，
-            # planner 的 `attempt_budget_exhausted` 兜底面与精确源电路永远等不到。
-            continue
-        total += 1
-        per_key[slot["key"]] = per_key.get(slot["key"], 0) + 1
-        model = _text(slot.get("model"))
-        if model:
-            switched_models.add(model)
-    return l1_per_model, per_key, switched_models, total
-
-
-def _budget_state(journal, now_ts: float) -> tuple[dict, int]:
-    """兼容薄封装：L1 视角的 (同模型当日动作数, 当日全局动作数)。
-
-    与 _ordinary_budget_state 同一份实现（含跨层共享），避免第二套计数。
-    """
-    l1, _keys, switched, total = _ordinary_budget_state(journal, now_ts)
-    per_model = dict(l1)
-    for model in switched:
-        per_model[model] = per_model.get(model, 0) + 1
-    return per_model, total
-
-
-
 def _call_applier(applier, model, pins, prune):
     """调 applier 并归一返回（异常→ok=False + error，绝不向上炸）。
 
@@ -6519,29 +6415,21 @@ def _read_current(current_pins, model):
     return sorted(out)
 
 
-def execute_l1(actions, applier, journal, budget=None, dry_run=False,
+def execute_l1(actions, applier, journal, dry_run=False,
                current_pins=None, now=None, prune=True, verdicts=None):
     """执行 L1 计划；返回逐条结果行（同时 append 进 journal）。
 
     actions 可为 plan_l1 输出、l1 列表或 gate 输出（只认 L1_KINDS，其余降级 deferred）。
     只有状态变更行进审计台账；dry_run 与 skip 只落 actions-noise.jsonl。
-    budget 缺省走模块常量，数当日 action=="apply"；dry_run 零次调用 applier。
+    budget 已删除：L1 不设每日动作额度，历史 journal 只用于幂等/去重判定。
     verdicts 在场时成功动作交 billing_guard.record_switch_applied（单写者）。
     结果行 action ∈ {apply, dry_run, skip, deferred, revert}。
     """
     seq = _plan_sequence(actions)
     now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
     at = _now_iso(now)
-    budget = budget or {}
-    per_model_cap = int(budget.get("per_model_per_day", BUDGET_PER_MODEL_PER_DAY))
-    global_cap = int(budget.get("global_per_day", BUDGET_GLOBAL_PER_DAY))
 
     hist = read_journal(journal, since_ts=now_ts - JOURNAL_LOOKBACK_S)
-    per_model_used, _switch_keys, switched_models, global_used = _ordinary_budget_state(
-        hist, now_ts)
-    # 跨层共享：同模型当日已被 L2/L3 修过 → L1 不再叠加（计划 §3.4 同一本账）。
-    for _m in switched_models:
-        per_model_used[_m] = per_model_used.get(_m, 0) + 1
     # 待人工行去重域（§5）：journal 历史（尾部窗口）+ 本轮已产出的行。同一条 defer 结论
     # 只落一次；之后的重算只进噪声 ring（skip 不进审计台账），台账不再被同值行刷大。
     seen_deferred = {_deferred_identity(row) for row in hist
@@ -6639,22 +6527,6 @@ def execute_l1(actions, applier, journal, budget=None, dry_run=False,
             out.append(rec)
             continue
 
-        # 预算闸：同模型 ≤cap/日 ∧ 全局 ≤cap/日（dry_run 也要过，才能如实展示
-        # 「真跑会被拒」；dry_run 自身不记账不消耗）
-        reasons = []
-        if per_model_used.get(model, 0) >= per_model_cap:
-            reasons.append("per-model daily")
-        if global_used >= global_cap:
-            reasons.append("global daily")
-        if reasons:
-            rec["action"] = "skip"
-            rec["ok"] = False
-            rec["requires_human_confirm"] = True
-            rec["note"] = "预算拒绝: " + ";".join(reasons)
-            rec["budget_reject_reason"] = ";".join(reasons)
-            out.append(rec)
-            continue
-
         if dry_run:
             rec["action"] = "dry_run"
             rec["note"] = "dry_run：未调用 applier（预算已按当日用量核验通过）"
@@ -6681,8 +6553,6 @@ def execute_l1(actions, applier, journal, budget=None, dry_run=False,
             rec["writes"] = 0
             rec["held"] = True
             rec["note"] = res.get("note") or "lazy hold：本轮按容许范围不写平台"
-            # 同样必须结算先行的 l1_attempt 行，否则孤儿 attempt 会被
-            # `_ordinary_budget_state` 当成一次真实执行并误扣每日预算。
             rec["journal_state"] = True
             out.append(rec)
             continue
@@ -6722,9 +6592,6 @@ def execute_l1(actions, applier, journal, budget=None, dry_run=False,
         else:
             rec["note"] = "apply 返回 ok 但读回未通过（readback_ok=False）：不算 applied"
             rec["requires_human_confirm"] = True
-        # 预算记账（本轮内多条同模型动作也逐条累计）
-        per_model_used[model] = per_model_used.get(model, 0) + 1
-        global_used += 1
         out.append(rec)
 
     _commit_journal(journal, out)
@@ -7135,27 +7002,20 @@ def _switch_attempts(journal, now_ts: float) -> dict:
                           rec.get("station_id"), rec.get("supplier"), rec.get("scope"))
         ident = _text(rec.get("action_id"))
         # 去重到「一次真实控制尝试」：同一 action 的 attempt 先行行与结果行 ts 相同，
-        # 同路由不同时刻的重试必须各计一次（否则预算永远只算 1 次）。
+        # 同路由不同时刻的重试各记一行（仅供审计，不再有任何额度判定）。
         dedupe = (("id", ident) if ident else ("kind", rec.get("kind"))) + (key, ts)
         applied = rec.get("applied")
         if applied is None:
             applied = (not attempt_row) and bool(rec.get("ok"))
         slot = {"key": key, "kind": rec.get("kind"), "ts": ts,
-                # 预算跨层共享（§3.4）：L1 侧要用 `model` 判「同模型当日已被 L2/L3 修过」，
-                # 执行侧要用站身份把预算键收窄到同一条路由。旧实现不落这两个事实 →
-                # `_ordinary_budget_state` 的 switched_models 恒空，switch→L1 方向永远
-                # 认为该模型没动过（L1→switch 方向却有计数）。
+                # 站身份用于把审计行收窄到同一条路由；`model` 保留供观察面 join。
                 "model": _text(rec.get("model")),
                 "station_id": _station(rec.get("station_id")),
                 "provider_id": _text(rec.get("provider_id")),
                 "changed": rec.get("changed"), "ok": rec.get("ok"),
-                # 热 overlay 面：条目是存活判定的身份来源（成功冷却要靠它区分「还在生效」
-                # 和「早已过期」）；只有**证实过前次发布**的续租（`renewal_of` 存在）才
-                # 不是新的控制尝试、不占普通预算。首次发布/无历史的重发（carried=None）
-                # 仍是真实控制尝试，照常计一次（否则第一次换路会凭空不占额度）。
+                # 热 overlay 面：条目是存活判定的身份来源；`renewal_of` 存在表示这是
+                # 同一目标的有效期延长（付费账本复用 action_id，不新增额度概念）。
                 "overlay_entries": _row_overlay_entries(rec),
-                # `completed`：该槽是否已有**完成结果行**（attempt 行只有「开始」事实）。
-                # 续租豁免只看完成结论（`_renewal_exempt`），崩溃孤儿 attempt 照常计一次。
                 "completed": not attempt_row,
                 "renewal_of": _text(rec.get("renewal_of")),
                 "renewal": bool(_text(rec.get("renewal_of"))),
@@ -7188,47 +7048,6 @@ def _switch_attempts(journal, now_ts: float) -> dict:
     # 不进成功冷却（崩溃只剩 attempt 行时 changed 未知 → 保守计数）。
     return {ident: slot for ident, slot in out.items()
             if not (slot.get("changed") is False and slot.get("ok") is True)}
-
-
-def _renewal_exempt(slot) -> bool:
-    """热 overlay 续租是否证实成功（只延长有效期窗口 → 不是新的控制尝试）。
-
-    只有完成行且 applied 的续租才豁免预算；失败/崩溃孤儿照常计一次。失败吃预算不吃冷却。
-    """
-    return bool(slot.get("renewal")) and bool(slot.get("applied"))
-
-
-def _switch_budget_state(journal, now_ts: float) -> tuple[dict, int]:
-    """兼容薄封装：switch 视角的 (当日同 key attempt 数, 当日 attempt 总数)。
-
-    与 _ordinary_budget_state 同源；breaker 仍豁免普通预算。
-    """
-    _l1, per_key, _switched, _total = _ordinary_budget_state(journal, now_ts)
-    return per_key, sum(per_key.values())
-
-
-def _switch_applied_state(journal, now_ts: float,
-                          *, window_s: float = SWITCH_SUCCESS_COOLDOWN_S,
-                          live_keys=None) -> dict:
-    """journal → 当日成功切换台账 {预算键: 最近 applied ts}（成功冷却面）。
-
-    只有 apply 且读回通过的尝试进账；失败吃日预算不吃冷却。live_keys 传入时，不再存活的
-    overlay 槽位不计冷却（继续用等于把流量钉回坏源站）；None = 不判存活（与旧版一致）。
-    """
-    out: dict[str, float] = {}
-    for slot in _switch_attempts(journal, now_ts).values():
-        if not slot.get("applied"):
-            continue
-        ts = slot["ts"]
-        if now_ts - ts > float(window_s):
-            continue
-        if live_keys is not None and slot.get("overlay_entries"):
-            idents = _overlay_identities_of(slot["overlay_entries"])
-            if idents and not all(ident in live_keys for ident in idents):
-                continue
-        key = slot["key"]
-        out[key] = max(out.get(key, 0.0), ts)
-    return out
 
 
 def _breaker_identity(rec) -> str:
@@ -7572,7 +7391,7 @@ def _reserve_paid_route(ledger, act, rec, now_ts, policy=None, *,
                 estimate, station, detail["record_id"])}
 
 
-def execute_switches(actions, switch_fn, journal, budget=None, dry_run=False, now=None,
+def execute_switches(actions, switch_fn, journal, dry_run=False, now=None,
                      verdicts=None, policy=None, ledger=None, state_dir=None):
     """执行 L2/L3/L4 switch 动作；返回逐条结果行（同时 append 进 journal）。
 
@@ -7581,28 +7400,20 @@ def execute_switches(actions, switch_fn, journal, budget=None, dry_run=False, no
     budget 数真实控制尝试（失败也数），成功另记 24h 冷却；breaker 豁免普通预算。
     ledger/state_dir 未知 → 自动付费动作被拒；已产生预留永不删除，只记不下调。
     verdicts 在场时成功动作交 guard 单写者记账。
-    热 overlay：active → skip；renewal/republish → 不吃冷却、不占尝试预算但照过付费闸；
-    changed_target → 普通闸；档坏 → deferred。续租豁免还要求上次事件是证实成功的完成行。
+    热 overlay：active → skip；renewal/republish → 照过付费账本闸；
+    changed_target → 普通路径；档坏 → deferred。
     结果行 action ∈ {switch_attempt, apply_switch, route_overlay_attempt,
     route_overlay_applied, dry_run, skip, deferred}。
     """
     seq = _plan_sequence(actions)
     now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
     at = _now_iso(now)
-    budget = budget or {}
     pol = policy if isinstance(policy, dict) else {}
-    per_key_cap = int(budget.get("per_model_per_day",
-                                 pol.get("ordinary_per_route_day", BUDGET_PER_MODEL_PER_DAY)))
-    global_cap = int(budget.get("global_per_day",
-                                pol.get("ordinary_global_day", BUDGET_GLOBAL_PER_DAY)))
 
     hist = read_journal(journal, since_ts=now_ts - JOURNAL_LOOKBACK_S)
-    l1_per_model, per_key_used, _switched, global_used = _ordinary_budget_state(
-        hist, now_ts)
     # 热 overlay 的存活性只有一个真源：state_dir 下的 hot-route.json（与 relay 同源）。
     # 本批没有 overlay 动作时**不读档**（普通 L1/冷切换 tick 零额外 IO）。解析不出状态
-    # 目录/档坏 → `live_keys=None`（**不判存活**）：成功冷却与冷路径行为逐字保持旧版，
-    # 绝不因为「读不到」就宣称「没有 overlay」。
+    # 目录/档坏 → readable=False：绝不因为「读不到」就宣称「没有 overlay」。
     wants_overlay = any(
         isinstance(act, dict)
         and str(act.get("surface") or "").strip() == OVERLAY_SURFACE_NAME
@@ -7610,16 +7421,12 @@ def execute_switches(actions, switch_fn, journal, budget=None, dry_run=False, no
     if wants_overlay:
         overlay_live = _overlay_liveness(execution_state_dir(journal, state_dir),
                                         now=now_ts)
-        live_keys = (set(overlay_live["identities"])
-                     if overlay_live["readable"] else None)
         overlay_hist = _overlay_publish_history(hist)
     else:
         # 零 IO：本批没有 overlay 动作 → 绝不探真实状态目录（生产 HOME 的 hot-route.json
-        # 与普通 L1/冷切换 tick 无关），`live_keys=None` = 不判存活（旧行为逐字不变）。
+        # 与普通 L1/冷切换 tick 无关）。
         overlay_live = _inert_overlay_liveness()
-        live_keys = None
         overlay_hist = {}
-    applied_state = _switch_applied_state(hist, now_ts, live_keys=live_keys)
     breaker_hist = _breaker_history(hist, now_ts)
     # 「撤回旧 overlay」（目标=源站自身的自指条目）的当日台账：它撤掉的正是一条**仍在
     # 生效**的旧改派，所以不能吃那条改派留下的 24h 成功冷却与当日尝试额度（否则刚发布的
@@ -7724,18 +7531,14 @@ def execute_switches(actions, switch_fn, journal, budget=None, dry_run=False, no
                 rec["note"] = overlay_state["note"]
                 out.append(rec)
                 continue
-        # 续租/重发：同一目标只换有效期窗口 → 不是新的控制尝试。成功冷却与普通尝试预算
-        # 都不得把它挡回去（否则 TTL 一过流量就回到出故障的源站，直到次日），但付费账本
-        # 闸照常执行（复用上次证实发布的 action_id → 同 id 去重；否则按当日常规判上限）。
-        # **必须**有已证实的前次发布（journal 里 `route_overlay_applied ∧ ok` 的同身份行）：
-        # 首次发布 / 历史不可证的重发只是普通控制尝试，照常吃冷却与日预算——否则「叫重发」
-        # 就能凭空绕过 24h 冷却与 1 次/日额度。
+        # 续租/重发：同一目标只换有效期窗口。付费账本闸照常执行（复用上次证实发布的
+        # action_id → 同 id 去重；否则按当日常规判上限）。
+        # **必须**有已证实的前次发布（journal 里 `route_overlay_applied ∧ ok` 的同身份行）。
         carried = (_text((overlay_state or {}).get("carried_action_id"))
                    if overlay_state else None)
-        # 续租豁免的**跨日**前提：该身份最近一次真实事件是证实成功的发布。昨天的成功
-        # 不能为今天失败（或只开始未收尾的孤儿 attempt）永久免账——否则每 tick 都能以
-        # continuation 重发、永不耗尽普通预算，planner 的 `attempt_budget_exhausted`
-        # 兜底面与精确源电路永远等不到（判定只用 journal 既有事实，不新增定时器/探测）。
+        # 续租的**跨日**前提：该身份最近一次真实事件是证实成功的发布。昨天的成功不能为
+        # 今天失败（或只开始未收尾的孤儿 attempt）做背书（判定只用 journal 既有事实，
+        # 不新增定时器/探测）。
         proven = bool(overlay_state
                       and _overlay_renewal_proven(overlay_state["identities"],
                                                   overlay_hist))
@@ -7780,52 +7583,10 @@ def execute_switches(actions, switch_fn, journal, budget=None, dry_run=False, no
                 rec["requires_human_confirm"] = block == "circuit_backoff"
                 out.append(rec)
                 continue
-        else:
-            # 顺序：先「成功冷却」（成功动作 24h 内不重复），再日预算（真实尝试次数）。
-            # 两者都只拦「重复/超量」，失败 attempt 吃预算但不吃成功冷却。撤回（自指
-            # 目标）除外：它撤掉的就是那条成功改派本身，被那条事实的冷却/额度挡住等于
-            # 让旧 overlay 只能等 TTL 自愈（见上）。
-            if withdraw and applied_state.get(key, 0.0):
-                prior = _text(rec.get("overlay_note"))
-                rec["overlay_note"] = ("{0}；撤回不吃上次改派的 24h 成功冷却".format(prior)
-                                       if prior else
-                                       "撤回不吃上次改派的 24h 成功冷却（撤掉的就是那条改派）")
-            if applied_state.get(key, 0.0) and not continuation and not withdraw:
-                rec["action"] = "skip"
-                rec["note"] = ("success_cooldown：24h 内该路由已成功切换，不重复同一动作"
-                               "（失败 attempt 不吃这份冷却）")
-                out.append(rec)
-                continue
-            reasons = []
-            model = _text(rec.get("model"))
-            used = per_key_used.get(key, 0) + (1 if model and l1_per_model.get(model) else 0)
-            if used >= per_key_cap:
-                reasons.append("per-route daily")
-            if global_used >= global_cap:
-                reasons.append("global daily")
-            if reasons and not continuation and not withdraw:
-                rec["action"] = "skip"
-                rec["ok"] = False
-                rec["requires_human_confirm"] = True
-                rec["note"] = "预算拒绝: " + ";".join(reasons)
-                rec["budget_reject_reason"] = ";".join(reasons)
-                out.append(rec)
-                continue
-            if reasons and withdraw:
-                prior = _text(rec.get("overlay_note"))
-                text = "撤回豁免普通尝试预算（{0}；付费账本闸照常）".format(
-                    ";".join(reasons))
-                rec["overlay_note"] = "{0}；{1}".format(prior, text) if prior else text
-            if reasons and continuation:
-                rec["overlay_note"] = (
-                    "{0}；续租豁免普通尝试预算（{1}；同一目标仅延长有效期窗口）").format(
-                        rec.get("overlay_note") or "ordinary_attempt_budget",
-                        ";".join(reasons))
 
         if dry_run:
             rec["action"] = "dry_run"
-            rec["note"] = ("dry_run：未调用 switch_fn（预算/冷却已按当日用量核验通过；"
-                           "零预算预留）")
+            rec["note"] = "dry_run：未调用 switch_fn（零预算预留）"
             out.append(rec)
             continue
 
@@ -7899,22 +7660,9 @@ def execute_switches(actions, switch_fn, journal, budget=None, dry_run=False, no
             _mark_reservation(rec, "no_change_kept_unbilled")
         else:
             rec["note"] = ("生效证据不足（readback_ok!==true）：不算 applied，"
-                           "不进成功冷却/台账")
+                           "不进台账")
             rec["requires_human_confirm"] = True
-        if kind != "breaker":
-            # no_change（changed=false）不是一次变更尝试：不耗普通预算（§3.4）。读回
-            # 未通过但 changed 非 False 时写入真的发生了 → 仍计 attempt（否则会无限重试）。
-            # 只有**证实成功**的续租（`renewal_of` ∧ applied）才豁免普通尝试预算：它是同一
-            # 目标的有效期窗口延长，不是新的换路尝试。首次发布/无历史重发（carried=None）
-            # 仍是真实控制尝试 → 照常计一次；**失败/未证实的续租同样计一次**（跨日不变量：
-            # 昨天的成功不能给今天的失败永久免账，否则会绕开 `attempt_budget_exhausted`）。
-            renewal_exempt = bool(_text(rec.get("renewal_of"))) and bool(rec["applied"])
-            if rec["changed"] is not False and not renewal_exempt:
-                per_key_used[key] = per_key_used.get(key, 0) + 1
-                global_used += 1
-            if rec["applied"]:
-                applied_state[key] = now_ts
-        else:
+        if kind == "breaker":
             # 电路台账：成功 → 该 revision 记为已发布 + 稳定身份失败阶梯清零；
             # 失败 → 按稳定身份累加（新 cursor 不重置阶梯，B5）。
             bident = _breaker_identity(rec)

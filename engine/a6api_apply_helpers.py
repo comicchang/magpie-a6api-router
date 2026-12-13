@@ -144,8 +144,6 @@ def _adopt_duplicate_create(
     if missing:
         steps.append(f"收养后仍缺成员 {missing}（降级，留待下轮）")
     rp.record_write(model, ok=True, kind="create")
-    if hard:
-        rp.mark_hard_write(model)
     rp._log_decision(
         model, "write", writes=writes, note="adopted_duplicate_token_model",
         gate_digest=gate_digest, tolerated=[],

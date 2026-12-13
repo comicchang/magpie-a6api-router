@@ -2,7 +2,7 @@
 
 职责单一：
 - 本机 `route_write_state.json` 的线程安全读改写与原子替换；
-- `write_gate` / `record_write` / `mark_hard_write`（消费 429/503 Retry-After 与连续失败退避，不设每日死上限/共享墓碑）；
+- `write_gate` / `record_write`（只消费 429/503 Retry-After 与连续失败短退避，无自设节奏上限）；
 - `_ApplyLock` / `_WriteLock`（进程级 flock + 线程本地可重入深度）；
 - `_log_decision`（本机 append-only 判读台账 `route_apply.jsonl`）。
 """
@@ -25,9 +25,6 @@ ROUTE_WRITE_STATE_FILE = "route_write_state.json"
 WRITE_FREEZE_BACKOFF_S = (60, 180, 300)
 #: 平台没回 Retry-After 时的保守等待（429/503）。
 RETRY_AFTER_DEFAULT_S = 300
-#: 快速修复（hard）同模型最小间隔：避免故障轮里反复打同一个写面。
-HARD_WRITE_MIN_INTERVAL_S = 0
-
 _DECISION_LOG_LOCK = threading.Lock()
 _WRITE_STATE_LOCK = threading.Lock()
 
@@ -156,14 +153,14 @@ def _failure_status(error: object) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def write_gate(model: str, *, now: float | None = None, hard: bool = False,
+def write_gate(model: str, *, now: float | None = None,
                emergency: bool = False,
                state_dir: "Path | None" = None,
                account_id: str | None = None) -> tuple[bool, str]:
-    """写前闸：429/503 Retry-After + 失败短退避 + 快速修复间隔（返回 `(允许, 原因)`）。
+    """写前闸：429/503 Retry-After + 失败短退避（返回 `(允许, 原因)`）。
 
     `emergency=True`（空池保底 `--seed-empty`）仍尊重平台 `retry_after_until`，
-    但不被历史 `write_errors` 冻结或 `HARD_WRITE_MIN_INTERVAL_S` 阻断救池。
+    但不被历史 `write_errors` 冻结，保证救池。
     """
     now = time.time() if now is None else float(now)
     st = load_write_state(state_dir, account_id=account_id).get(model) or {}
@@ -178,25 +175,7 @@ def write_gate(model: str, *, now: float | None = None, hard: bool = False,
         if isinstance(until, (int, float)) and not isinstance(until, bool) \
                 and float(until) > now:
             return False, f"{reason}:{int(float(until) - now)}s"
-    if hard and not emergency:
-        last = st.get("last_hard_write_at")
-        if isinstance(last, (int, float)) and not isinstance(last, bool) \
-                and 0 <= now - float(last) < HARD_WRITE_MIN_INTERVAL_S:
-            return False, f"hard_interval:{int(now - float(last))}s"
     return True, "ok"
-
-
-def mark_hard_write(model: str, *, now: float | None = None,
-                    state_dir: "Path | None" = None,
-                    account_id: str | None = None) -> None:
-    """记录一次快速修复写（`write_gate(hard=True)` 的硬间隔依据）。"""
-    now = time.time() if now is None else float(now)
-    with _WRITE_STATE_LOCK:
-        doc = load_write_state(state_dir, account_id=account_id)
-        st = dict(doc.get(model) or {})
-        st["last_hard_write_at"] = now
-        doc[model] = st
-        save_write_state(doc, state_dir, account_id=account_id)
 
 
 def _log_decision(model: str, decision: str, *, writes: int, note: str | None = None,
@@ -307,7 +286,6 @@ class _WriteLock:
 
 
 __all__ = [
-    "HARD_WRITE_MIN_INTERVAL_S",
     "RETRY_AFTER_DEFAULT_S",
     "ROUTE_APPLY_LOG",
     "ROUTE_WRITE_STATE_FILE",
@@ -323,7 +301,6 @@ __all__ = [
     "_log_decision",
     "_write_state_path",
     "load_write_state",
-    "mark_hard_write",
     "record_write",
     "save_write_state",
     "write_gate",

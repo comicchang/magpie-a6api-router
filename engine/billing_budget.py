@@ -32,8 +32,6 @@ from .cache_hit_rate import file_lock
 # 纯解码/对账/视图计算内核已抽离至 Layer 1 模块 budget_eval.py，本模块保留完整 re-export。
 from .budget_eval import (
     ACTION_FOOTPRINT_FIELDS,
-    DEFAULT_CANARY_COOLDOWN_S,
-    DEFAULT_CANARY_MAX_PER_DAY,
     DEFAULT_LIMIT_USD,
     DEFAULT_WARN_USD,
     KIND_CANARY,
@@ -885,64 +883,6 @@ class BudgetLedger:
             warn_usd=_usd(warn_usd, "warn_usd"),
         )
 
-    def _canary_rows(self, station: str, provider: str, model: str) -> list[dict]:
-        """同一 (station, provider, model) 的全部试探记录（追加顺序）。"""
-        return [
-            record for record in self.records()
-            if record["kind"] == KIND_CANARY
-            and record["station_id"] == station
-            and record["provider_id"] == provider
-            and record["model"] == model
-        ]
-
-    def _canary_today(self, station: str, provider: str, model: str,
-                      now: datetime.datetime) -> list[dict]:
-        """同一北京日内该三元组的试探记录（日期由各自 ts 派生）。"""
-        day = beijing_day(now)
-        return [record for record in self._canary_rows(station, provider, model)
-                if beijing_day(_parse_ts(record["ts"])) == day]
-
-    def canary_available(
-        self,
-        station_id: Any,
-        provider_id: Any,
-        model: Any,
-        *,
-        cooldown_s: float = DEFAULT_CANARY_COOLDOWN_S,
-        max_per_day: int = DEFAULT_CANARY_MAX_PER_DAY,
-        now: Any = None,
-    ) -> dict:
-        """未知目标此刻还能不能做一次真实试探（同北京日、同 station/provider/model）。"""
-        station = _require_text(station_id, "station_id")
-        provider = _require_text(provider_id, "provider_id")
-        model_text = _require_text(model, "model")
-        if cooldown_s < 0:
-            raise ValueError(f"cooldown_s 不能为负：{cooldown_s!r}")
-        if isinstance(max_per_day, bool) or not isinstance(max_per_day, int) or max_per_day < 0:
-            raise ValueError(f"max_per_day 必须是非负整数：{max_per_day!r}")
-        moment = self._dt(now)
-        today = self._canary_today(station, provider, model_text, moment)
-        view = {
-            "ok": False,
-            "why": "ok",
-            "used_today": len(today),
-            "max_per_day": max_per_day,
-            "cooldown_s": float(cooldown_s),
-            "cooldown_remaining_s": 0.0,
-        }
-        if len(today) >= max_per_day:
-            view["why"] = "daily_cap"
-            return view
-        latest = max(today, key=lambda item: _parse_ts(item["ts"]), default=None)
-        if latest is not None and not latest["ok"]:
-            age = (moment - _parse_ts(latest["ts"])).total_seconds()
-            if age < cooldown_s:
-                view["why"] = "cooldown"
-                view["cooldown_remaining_s"] = round(float(cooldown_s) - max(age, 0.0), 3)
-                return view
-        view["ok"] = True
-        return view
-
     def compact_old_days(
         self,
         *,
@@ -1063,23 +1003,3 @@ class BudgetLedger:
                 "size_after": size_after,
             }
 
-    def canary_failed(
-        self,
-        station_id: Any,
-        provider_id: Any,
-        model: Any,
-        *,
-        cooldown_s: float = DEFAULT_CANARY_COOLDOWN_S,
-        now: Any = None,
-    ) -> bool:
-        """同北京日最近一次试探失败且仍在冷却窗内（`canary_available` 的布尔助手）。"""
-        station = _require_text(station_id, "station_id")
-        provider = _require_text(provider_id, "provider_id")
-        model_text = _require_text(model, "model")
-        moment = self._dt(now)
-        today = self._canary_today(station, provider, model_text, moment)
-        latest = max(today, key=lambda item: _parse_ts(item["ts"]), default=None)
-        if latest is None or latest["ok"]:
-            return False
-        age = (moment - _parse_ts(latest["ts"])).total_seconds()
-        return age < cooldown_s

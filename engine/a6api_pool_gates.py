@@ -89,11 +89,11 @@ _num = _pool_ops._num
 
 PRICE_ANCHOR_QUANTILE = 0.25
 
-POOL_TARGET_MIN = 3
-POOL_TARGET_MAX = 7
+# 池宽只有一处真源（channel_ranker 的动态软池宽）：这里只做别名，不再独立定义数字。
+POOL_TARGET_MIN = _cr.DEFAULT_TARGET_MIN
+POOL_TARGET_MAX = _cr.DEFAULT_TARGET_MAX
 POOL_OUTLIER_RATIO = 0.2
 POOL_PROLONGED_COOLING_S = 600
-POOL_FUSE_MAX = 2
 POOL_FUSE_MIN_RECENT_SR_BPS = 9800
 POOL_FUSE_MIN_SR24_BPS = 9900
 # A6API 存在会话/前缀缓存亲和粘滞：一旦低价主渠抖动切到高价保险丝，后续数百请求会持续锁死在
@@ -853,7 +853,7 @@ def member_target(
             int(round((float(c.score) / primary_anchor_score) * 10)),
             c.channel_id,
         ))
-        for fc in fuse_pool[:POOL_FUSE_MAX]:
+        for fc in fuse_pool:
             if len(target_members) >= _cr.POOL_SOFT_MAX and len(target_members) >= 2:
                 target_members = target_members[:-1]
             target_members.append(fc.channel_id)

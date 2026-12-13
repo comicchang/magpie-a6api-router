@@ -436,7 +436,6 @@ def plan_member_ops(current, target, *,
                     snapshot_ts: float | None = None,
                     target_max: int = _cr.DEFAULT_TARGET_MAX,
                     min_keep: int | None = None,
-                    max_add: int = 999, max_remove: int = 999,
                     replace_gain: float = DEFAULT_REPLACE_GAIN,
                     capacity: int | None = None,
                     lazy_pool: bool = False,
@@ -497,12 +496,10 @@ def plan_member_ops(current, target, *,
     )
 
     adds: list[int] = []
-    if allow_add and max_add > 0:
+    if allow_add:
         for cid in target_ids:
             if cid in current_set:
                 continue
-            if len(adds) >= int(max_add):
-                break
             rem_ts = removed_map.get(cid)
             if rem_ts is not None and rem_ts > 0 and not needs_floor:
                 if snap_ts is not None and rem_ts > snap_ts:
@@ -541,7 +538,7 @@ def plan_member_ops(current, target, *,
     dead_set = {int(c) for c in (dead_members or ())}
     sched = {int(c) for c in schedulable} if schedulable is not None else None
     # 明确失效（下架/用户禁用）且不在可调度集中的死成员零代价全量清理：
-    # 不占用活成员 max_remove 限速，也不受 min_keep/allow_remove 阻塞。
+    # 不受 min_keep/allow_remove 阻塞（死成员清理由平台事实驱动）。
     dead_prune_ids = (
         sorted(cid for cid in current_ids if cid in dead_set and (sched is None or cid not in sched))
         if dead_set else []
@@ -558,7 +555,7 @@ def plan_member_ops(current, target, *,
                                      0 if cid in evict_bad_set else 1,
                                      0 if cid in known else 1,
                                      -known.get(cid, 0.0), cid))
-    if not allow_remove or max_remove <= 0:
+    if not allow_remove:
         holds.extend({"channel_id": cid, "reason": "remove_not_allowed"}
                      for cid in candidates)
         return {"adds": adds, "removes": removes, "holds": holds, "pairs": pairs, "reasons": reasons}
@@ -571,16 +568,12 @@ def plan_member_ops(current, target, *,
                     key=lambda cid: (known[cid], cid))
     kept_scores = [known[cid] for cid in target_ids if cid in known]
     worst_kept = max(kept_scores) if kept_scores else None
-    live_removes = 0
     for cid in candidates:
         # 证据硬剔（缓存坍缩/线路 deny/成功率崩/价格劫持）优先于「满足严格门」的反向
         # 保护：严格门只看配置面，不看实测缓存与线路健康；2026-12-01 实证 5565 以
         # 0% 缓存满足严重门被永久保护、每轮 add 失败又跳过删除，坏线路永不退池。
         if cid in protected_set and cid not in (hard_bad_set | hijacker_set | soft_bad_set | evict_bad_set):
             holds.append({"channel_id": cid, "reason": "strict_gate_protected"})
-            continue
-        if live_removes >= int(max_remove):
-            holds.append({"channel_id": cid, "reason": "max_remove"})
             continue
         is_hard_bad = cid in hard_bad_set
         crt_ts = created_map.get(cid)
@@ -663,7 +656,6 @@ def plan_member_ops(current, target, *,
                 continue
             budget -= 1
         removes.append(cid)
-        live_removes += 1
         pairs[cid] = paired
         if paired is not None:
             unused.remove(paired)

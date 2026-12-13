@@ -1419,17 +1419,12 @@ def policy_revision(policy: dict | None) -> str:
 
 
 def merged_layer_policy(policy: dict | None, fallback: dict | None) -> dict:
-    """guard policy ← 回退表 policy → 执行面合成策略（真源 billing_autopilot.layer_policy）。
-
-    execute_l1 的 per_model_per_day/global_per_day 与分层键同值下发，同一份预算不允两套数字。
-    """
+    """guard policy ← 回退表 policy → 执行面合成策略（真源 billing_autopilot.layer_policy）。"""
     from ..billing_autopilot import layer_policy
 
     pol = resolve_policy(policy)
     merged = dict(pol)
     merged.update(layer_policy(pol, (fallback or {}).get("policy")))
-    merged["per_model_per_day"] = merged["ordinary_per_route_day"]
-    merged["global_per_day"] = merged["ordinary_global_day"]
     return merged
 
 
@@ -1659,14 +1654,13 @@ def make_applier(base: str, sess: str, uid: str, *, token_name: str | None = Non
         return [s for s in subs if isinstance(s, dict) and s.get("model_name") == model]
 
     def _write_yielded(model: str, hold: dict) -> dict:
-        """让出写面的统一出口：**零写**、不占预算、不进货真台账。
+        """让出写面的统一出口：**零写**、不进货真台账。
 
         故意**不**返回 `held=True`：`execute_l1` 的 held 分支不结算先行的 `l1_attempt`
-        行，下一轮 `_ordinary_budget_state` 会把孤儿 attempt 当成一次真实执行（per-model
-        日额度被空动作吃掉，随后每轮都出 `ok=False` 的预算拒绝行 → 假 findings）。
-        `ok=True / writes=0` 走 converged_noop 分支（结算 attempt、零写、不入 applied
-        台账，语义 = 守卫这条写面没有待收敛动作）；让出原因经 `pool_hold_events` →
-        `pool_hold_alerts` 进 packet.alerts 外显（manual 非 finding / unknown 为 P1）。
+        行，台账里会留下孤儿 attempt。`ok=True / writes=0` 走 converged_noop 分支
+        （结算 attempt、零写、不入 applied 台账，语义 = 守卫这条写面没有待收敛动作）；
+        让出原因经 `pool_hold_events` → `pool_hold_alerts` 进 packet.alerts 外显
+        （manual 非 finding / unknown 为 P1）。
         """
         event = dict(hold)
         event["model"] = model
@@ -2367,40 +2361,14 @@ def _overlay_publication_verdict(row: dict) -> str | None:
     return None
 
 
-def _ordinary_attempt_caps(policy: dict | None) -> tuple[int, int]:
-    """当日常规尝试上限 (per_route, global)：与 execute_switches 同一取值口径。
-
-    缺 per_model_per_day/global_per_day 时退回 ordinary_* 再退回默认常量（绝不读成 0）。
-    """
-    pol = policy if isinstance(policy, dict) else {}
-    try:
-        from .. import billing_autopilot as autopilot
-
-        per_route_default = int(getattr(autopilot, "BUDGET_PER_MODEL_PER_DAY", 1))
-        global_default = int(getattr(autopilot, "BUDGET_GLOBAL_PER_DAY", 3))
-    except Exception:  # noqa: BLE001 — 依赖缺失退回计划 §3.4 的常量
-        per_route_default, global_default = 1, 3
-    per_route = pol.get("per_model_per_day", pol.get("ordinary_per_route_day"))
-    global_cap = pol.get("global_per_day", pol.get("ordinary_global_day"))
-    try:
-        per_route_cap = int(per_route) if per_route is not None else per_route_default
-    except (TypeError, ValueError):
-        per_route_cap = per_route_default
-    try:
-        global_cap_value = int(global_cap) if global_cap is not None else global_default
-    except (TypeError, ValueError):
-        global_cap_value = global_default
-    return per_route_cap, global_cap_value
-
-
 def build_overlay_publish_failures(journal_rows: list[dict], *,
                                    policy: dict | None = None,
                                    now: float) -> dict[str, dict]:
     """已读 journal 行 → {源路由键: 最近一次热 overlay 发布失败}（零 IO）。
 
     只认 route_overlay_applied 完成行、当前北京日、源/目标身份精确齐全；同一源路由取最近
-    一条（后来的成功/no_change 即已解决）。attempt_budget_exhausted 复用 autopilot 的
-    计数语义，调用方只认显式 True。条目含 planner 冻结形状 + source/day 审计字段。
+    一条（后来的成功/no_change 即已解决）。不设尝试次数额度，条目含 planner 冻结形状 +
+    source/day 审计字段。
     """
     now_ts = float(now)
     day, day_start = beijing_day(now_ts)
@@ -2430,33 +2398,17 @@ def build_overlay_publish_failures(journal_rows: list[dict], *,
               if slot["verdict"] == "failed"}
     if not failed:
         return {}
-    per_route_cap, global_cap = _ordinary_attempt_caps(policy)
     try:
         from .. import billing_autopilot as autopilot
 
-        l1_per_model, per_key, _switched, total = autopilot._ordinary_budget_state(
-            journal_rows, now_ts)
-        switch_key = autopilot._switch_key
         overlay_identities = autopilot._overlay_identities_of
-        budget_available = True
-    except Exception:  # noqa: BLE001 — 计数不可用：只外显失败，不给「已耗尽」结论
-        l1_per_model, per_key, total = {}, {}, 0
-        switch_key = overlay_identities = None
-        budget_available = False
+    except Exception:  # noqa: BLE001 — 条目身份不可用只影响审计字段
+        overlay_identities = None
 
     out: dict[str, dict] = {}
     for route_key, slot in failed.items():
         row = slot["row"]
         model = slot["source"]["model"]
-        budget_key = None
-        if budget_available:
-            budget_key = switch_key(row.get("kind"), row.get("model"),
-                                    row.get("station_id"), row.get("supplier"),
-                                    row.get("scope"))
-        used = 0
-        if budget_key is not None:
-            used = int(per_key.get(budget_key, 0)) + (
-                1 if model and l1_per_model.get(model) else 0)
         raw_entries = row.get("overlay_entries")
         entries = ([dict(entry) for entry in raw_entries if isinstance(entry, dict)]
                    if isinstance(raw_entries, list) else [])
@@ -2467,8 +2419,8 @@ def build_overlay_publish_failures(journal_rows: list[dict], *,
             except Exception:  # noqa: BLE001 — 审计面缺条目身份不影响失败判定
                 identities = []
         out[route_key] = {
-            # —— planner 冻结形状（`_overlay_publish_failure` 只读 ts/target/
-            #    attempt_budget_exhausted；其余字段供卡片/审计与后续消费者共用一份真源）
+            # —— planner 冻结形状（`_overlay_publish_failure` 只读 ts/target；
+            #    其余字段供卡片/审计与后续消费者共用一份真源）
             "route_key": route_key,
             "station_id": slot["source"]["station_id"],
             "provider_id": slot["source"]["provider_id"],
@@ -2483,16 +2435,7 @@ def build_overlay_publish_failures(journal_rows: list[dict], *,
             "changed": row.get("changed"),
             "target": dict(slot["target"]),
             "identities": identities,
-            "budget_key": budget_key,
             "error": row.get("error"),
-            "attempts": used,
-            "per_route_cap": per_route_cap,
-            "global_attempts": int(total),
-            "global_cap": global_cap,
-            # 只有当日真实尝试数达 per-route 或全局上限才是 True（调用方只认显式 True）
-            "attempt_budget_exhausted": bool(budget_available and
-                                             (used >= per_route_cap
-                                              or int(total) >= global_cap)),
             # —— 本面附加审计字段（Main 冻结：reason/overlay_entries 原样透传）
             "reason": row.get("reason"),
             "overlay_entries": entries,
@@ -5485,16 +5428,12 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
                 "state_path": rstate_path, "verdicts_path": verdicts_path}
 
     # ---- 分层 policy 合成（单一真源 = 回退表 policy 块）----
-    # 预算/新鲜度/TTL/动作身份必须吃**合并**值：未合并的 guard policy 没有
-    # ordinary_per_route_day/ordinary_global_day 等键，执行腿会退回模块默认（预算形同虚设，
-    # 回退表把普通换路限到 1/日也拦不住）。
+    # 新鲜度/TTL/动作身份必须吃**合并**值：未合并的 guard policy 会退回模块默认。
     try:
         fallback_doc = load_fallback(fallback_path)
         merged_pol = merged_layer_policy(pol, fallback_doc)
     except (ImportError, ValueError) as exc:
         return _error(f"分层策略非法（回退表 policy 块）: {type(exc).__name__}: {exc}")
-    merged_pol["per_model_per_day"] = merged_pol["ordinary_per_route_day"]
-    merged_pol["global_per_day"] = merged_pol["ordinary_global_day"]
     rev = policy_revision(merged_pol)   # 此后决策/动作/完成包都用这个合并 revision
 
     for path in kill_paths:
@@ -6186,10 +6125,10 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
     context["applied_switches"] = build_applied_switches(verdicts, journal_rows)
     context["post_switch"] = derive_post_switch(journal_rows, station_events,
                                                 fallback=fallback, now=now)
-    # §3.3 发布面反馈（本 session 新增）：热 overlay 发布/读回失败的**精确源路由**事实，
-    # 只从上面已读完的 journal 行推导（零重读/零请求）：规划面据此在「发布反复失败且当日
-    # 常规尝试预算已耗尽」时先做精确源电路，而不是无限重发同一失败的 overlay。attempt
-    # 行、坏行、上一北京日行都不进这一面（绝不凭空触发保护）。
+    # §3.3 发布面反馈：热 overlay 发布/读回失败的**精确源路由**事实，只从上面已读完的
+    # journal 行推导（零重读/零请求）：规划面据此在「当日该源路由发布失败」时先做精确
+    # 源电路，而不是无限重发同一失败的 overlay（不设尝试次数额度）。attempt 行、坏行、
+    # 上一北京日行都不进这一面（绝不凭空触发保护）。
     overlay_publish_failures = build_overlay_publish_failures(
         journal_rows, policy=merged_pol, now=now)
     context["overlay_publish_failures"] = overlay_publish_failures
@@ -6389,10 +6328,9 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
     try:
         # 无 applier（缺凭据/未注入）→ L1 只能 dry_run：绝不把 None 当执行器调用。
         l1_dry = dry_run or applier_fn is None
-        # 预算吃**合并**策略（回退表 policy 是普通换路预算的配置面真源）；verdicts 交给腿：
-        # L1 成功动作由 billing_guard.record_switch_applied 单写者记台账（缺它则 L1 永不
-        # 进 verdicts["switches"]，冷却/观察面全部失明）。
-        l1_rows = autopilot.execute_l1(l1_actions, applier_fn, journal, budget=merged_pol,
+        # verdicts 交给腿：L1 成功动作由 billing_guard.record_switch_applied 单写者记台账
+        # （缺它则 L1 永不进 verdicts["switches"]，观察面失明）。
+        l1_rows = autopilot.execute_l1(l1_actions, applier_fn, journal,
                                        dry_run=l1_dry, current_pins=pins_reader, now=now,
                                        verdicts=verdicts)
         # 池模式闸的让出事件：`unknown` → fail-closed 零写必须外显（P1 finding → findings

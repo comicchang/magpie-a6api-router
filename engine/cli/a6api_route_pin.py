@@ -284,7 +284,6 @@ ROUTE_WRITE_WARN_STALE_S = _write_state_mod.ROUTE_WRITE_WARN_STALE_S
 ROUTE_WRITE_STATE_FILE = _write_state_mod.ROUTE_WRITE_STATE_FILE
 WRITE_FREEZE_BACKOFF_S = _write_state_mod.WRITE_FREEZE_BACKOFF_S
 RETRY_AFTER_DEFAULT_S = _write_state_mod.RETRY_AFTER_DEFAULT_S
-HARD_WRITE_MIN_INTERVAL_S = _write_state_mod.HARD_WRITE_MIN_INTERVAL_S
 _DECISION_LOG_LOCK = _write_state_mod._DECISION_LOG_LOCK
 _WRITE_STATE_LOCK = _write_state_mod._WRITE_STATE_LOCK
 _apply_state_dir = _write_state_mod._apply_state_dir
@@ -343,7 +342,6 @@ def write_gate(
     model: str,
     *,
     now: float | None = None,
-    hard: bool = False,
     emergency: bool = False,
     state_dir: "Path | None" = None,
     account_id: str | None = None,
@@ -351,23 +349,7 @@ def write_gate(
     return _write_state_mod.write_gate(
         model,
         now=now,
-        hard=hard,
         emergency=emergency,
-        state_dir=state_dir if state_dir is not None else _apply_state_dir(),
-        account_id=_effective_account_id(account_id),
-    )
-
-
-def mark_hard_write(
-    model: str,
-    *,
-    now: float | None = None,
-    state_dir: "Path | None" = None,
-    account_id: str | None = None,
-) -> None:
-    _write_state_mod.mark_hard_write(
-        model,
-        now=now,
         state_dir=state_dir if state_dir is not None else _apply_state_dir(),
         account_id=_effective_account_id(account_id),
     )
@@ -654,8 +636,8 @@ MAX_RATIO_CEILING = 0.5
 # 容忍带会被这种「假漂移」反复触发。
 ROUTE_FLOOR_QUANTUM_BPS = 100
 ROUTE_RATIO_QUANTUM = "0.0001"
-POOL_TARGET_MIN = 5
-POOL_TARGET_MAX = 7
+POOL_TARGET_MIN = _gates_mod.POOL_TARGET_MIN
+POOL_TARGET_MAX = _gates_mod.POOL_TARGET_MAX
 
 # 派生门槛时的离群低价闸：ratio < 中位价 × 该比例 = 试用/免费渠道，不作代表线路。
 POOL_OUTLIER_RATIO = 0.2
@@ -1388,7 +1370,7 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
                    quick_fix: bool = False,
                    lazy_pool: bool = False,
                    min_keep: int | None = None,
-                   max_add: int = 1, max_remove: int = 1,
+                   allow_remove: bool | None = None,
                    replace_gain: float = DEFAULT_REPLACE_GAIN
                    ) -> dict[str, dict]:
     """逐模型「严格门槛 config + 目标成员集合」vs live 的动作清单（纯函数，plan/apply 共用）。
@@ -1647,7 +1629,7 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
             if _satisfies_strict_gate(member.raw, sub):
                 protected.add(member.channel_id)
             removable[member.channel_id] = _strict_gate_violation(member.raw)
-        allow_remove = True
+        allow_remove = True if allow_remove is None else bool(allow_remove)
         policy_remove = mode == MANUAL_MODE
         allow_add = True
         if entry["target"]["declared"] and (entry["target"]["degraded"] or len(target_ids) < eff_min_keep):
@@ -1675,38 +1657,12 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
             if (anchor_score is not None and anchor_score > 0) else None
         )
         # 区分「在册可调度容量（防零池删下限）」与「当前真正健康可用容量（触发补位）」：
-        # 当在册池中存在冷却或近窗崩盘/硬不健康成员导致健康可用数 <= 1（失血裸奔）时，
-        # 自动提档紧急补位（eff_max_add >= 2）并触发 needs_floor；同时保留 sched 给 remove 侧
+        # 健康可用数 <= 1（失血裸奔）时触发 needs_floor；同时保留 sched 给 remove 侧
         # 守住 min_keep 底线，绝不在无候选可补时把最后成员删空。
         base_sched = healthy_sched_members if cooling_set else sched
         active_healthy = (
             [c for c in base_sched if c not in hard_unhealthy]
             if base_sched is not None else None
-        )
-        has_distress = bool(
-            cooling_set or (sched and any(c in hard_unhealthy for c in sched))
-        )
-        bleeding = (
-            has_distress
-            and active_healthy is not None
-            and len(active_healthy) < min(eff_min_keep, 2)
-        )
-        eff_max_add = (
-            max(int(max_add), 2)
-            if (bleeding and allow_add and int(max_add) > 0)
-            else max_add
-        )
-        # 证据确凿的坏/高价/劫持成员堆积时加速出清（最高 min(3, 可删预算)），避免 max_remove=1
-        # 把多条高价滞留渠道拖成 3–4 小时蜗牛出清（同时严守 min_keep 池底与普通删 1/轮语义）。
-        evidence_bad_now = {
-            c for c in (current or [])
-            if c not in target_set and c in (evict_bad | hard_unhealthy | hijackers)
-        }
-        sched_budget = max(0, len(sched or []) - eff_min_keep)
-        eff_max_remove = (
-            max(int(max_remove), min(3, len(evidence_bad_now), sched_budget))
-            if (allow_remove and int(max_remove) > 0 and len(evidence_bad_now) >= 2 and sched_budget >= 2)
-            else (max_remove if allow_remove else 0)
         )
         ops = plan_member_ops(current or [], target_ids, schedulable=sched,
                               healthy_schedulable=active_healthy,
@@ -1719,14 +1675,14 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
                               created_at=_pool_ops_mod._member_created_at(sub),
                               removed_at=_pool_ops_mod._member_removed_at(sub),
                               snapshot_ts=eff_snap_ts,
-                              min_keep=eff_min_keep, max_add=eff_max_add,
-                              max_remove=eff_max_remove,
+                              min_keep=eff_min_keep,
                               policy_remove=policy_remove,
                               replace_gain=replace_gain,
                               lazy_pool=lazy_pool,
                               winner_ok=winner_ok,
                               core_threshold=core_threshold,
                               allow_add=allow_add,
+                              allow_remove=allow_remove,
                               dead_members=set(dead_members) if dead_members else None)
         for cid in ops["adds"]:
             entry["actions"].append({"op": "add_member", "sub_id": sub.get("id"),
@@ -2159,7 +2115,6 @@ def plan_report(models: list[str], subs_by_model: dict[str, list[dict]],
                 snapshot_ts_by_model: dict[str, float] | None = None,
                 quick_fix: bool = False,
                 lazy_pool: bool = False,
-                max_add: int = 1, max_remove: int = 1,
                 replace_gain: float = DEFAULT_REPLACE_GAIN,
                 ) -> dict:
     """plan 的完整结果（打印面与机器可读面同一份数据，绝不各算一套）。
@@ -2168,7 +2123,7 @@ def plan_report(models: list[str], subs_by_model: dict[str, list[dict]],
      "reconcile": reconcile_plan(...)}——reconcile 段是逐模型动作清单（键见
     `reconcile_plan`），scope/findings 是本轮巡检范围与自检结果。targets_by_model
     缺省时 reconcile 按「当前成员」收敛（只比 config，不删成员）。`stale_by_model`
-    / `quick_fix` / `lazy_pool` / `max_add` / `max_remove` / `replace_gain` 与 apply
+    / `quick_fix` / `lazy_pool` / `replace_gain` 与 apply
     **同一份**语义（plan 展示的差集就是 apply 会执行的那份，不另算一套）。
     """
     return {"scope": scope_report(models, subs_by_model),
@@ -2183,8 +2138,6 @@ def plan_report(models: list[str], subs_by_model: dict[str, list[dict]],
                                         snapshot_ts_by_model=snapshot_ts_by_model,
                                         quick_fix=bool(quick_fix),
                                         lazy_pool=bool(lazy_pool),
-                                        max_add=max_add,
-                                        max_remove=max_remove,
                                         replace_gain=replace_gain)}
 
 
@@ -2314,8 +2267,6 @@ def cmd_plan(args: argparse.Namespace) -> int:
         allow_create = bool(getattr(args, "allow_create", False))
         quick_fix = bool(getattr(args, "force_recovery", False))
         demand_window = int(getattr(args, "demand_window", 0) or 0)
-        max_add = int(getattr(args, "max_add", 1) or 0)
-        max_remove = int(getattr(args, "max_remove", 1) or 0)
         is_lazy = not (quick_fix or demand_window <= 0)
         replace_gain = (
             DEFAULT_REPLACE_GAIN
@@ -2335,7 +2286,6 @@ def cmd_plan(args: argparse.Namespace) -> int:
                              snapshot_ts_by_model=None if not is_lazy else snapshot_ts_by_model(rows),
                              quick_fix=quick_fix,
                              lazy_pool=is_lazy,
-                             max_add=max_add, max_remove=max_remove,
                              replace_gain=replace_gain)
         plan = report["reconcile"]
         for model in models:
@@ -2426,25 +2376,6 @@ def _apply_workers(value: str) -> int:
         raise argparse.ArgumentTypeError(
             f"workers 必须在 1..{MAX_APPLY_WORKERS}，实际 {n}")
     return n
-
-
-def _member_budget(kind: str):
-    """`--max-add/--max-remove` 的 argtype：0..MEMBER_CAPACITY（8）的整数。
-
-    0 = 本轮禁用该方向（诊断/只补不删）；上限对齐单机硬上限 8，防止一次轮次
-    把池宽推过容量或删光。maintenance 的能力闸用 `apply --help` 里这两个开关判断
-    成员增量是否可用，所以它们必须出现在 argparse 面上，不能只做内部默认值。
-    """
-    def _parse(value: str) -> int:
-        try:
-            n = int(value)
-        except (TypeError, ValueError):
-            raise argparse.ArgumentTypeError(f"{kind} 必须是整数，实际 {value!r}")
-        if not 0 <= n <= MEMBER_CAPACITY:
-            raise argparse.ArgumentTypeError(
-                f"{kind} 必须在 0..{MEMBER_CAPACITY}，实际 {n}")
-        return n
-    return _parse
 
 
 _row_epoch = _apply_exec_mod._row_epoch
@@ -2770,20 +2701,12 @@ def main(argv: list[str] | None = None) -> int:
             "--force-recovery", action="store_true",
             help="强制走零池兜底派生（跳过「只收紧」）：平台池已空/报「未指定供应商」时"
                  "用它把目标 5 条（硬上限 8）可选线路恢复回来；也是证据过期时唯一允许成员写档")
-        sub.choices[_cmd].add_argument(
-            "--max-add", type=_member_budget("--max-add"), default=999,
-            help=f"单轮每模型最多新增成员数（0..{MEMBER_CAPACITY}，默认 999；"
-                 "新增按综合分升序取，先加后删）")
-        sub.choices[_cmd].add_argument(
-            "--max-remove", type=_member_budget("--max-remove"), default=999,
-            help=f"单轮每模型最多移除成员数（0..{MEMBER_CAPACITY}，默认 999；"
-                 "移除按最差综合分优先，须有 ≥10%% 改善配对或明确门槛违反证据）")
     sub.choices["apply"].add_argument(
         "--read-only", action="store_true",
         help="只算不写：照常枚举/派生/打印建议，但绝不发任何平台写请求（PUT/DELETE/POST）")
     sub.choices["apply"].add_argument(
         "--seed-empty", action="store_true",
-        help="setup 非空兜底模式：已有 ≥1 条可调度成员的模型直接跳过零写入；仅对空池或无订阅模型补 1 条当前最优渠道")
+        help="setup 非空兜底模式：已有 ≥1 条可调度成员的模型直接跳过零写入；仅对空池或无订阅模型补当前最优渠道")
     sub.choices["apply"].add_argument(
         "--workers", type=_apply_workers, default=DEFAULT_APPLY_WORKERS,
         help=f"模型级并发数（1..{MAX_APPLY_WORKERS}，默认 {DEFAULT_APPLY_WORKERS}）："
