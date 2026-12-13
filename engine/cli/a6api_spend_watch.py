@@ -167,7 +167,7 @@ DEFAULT_FETCH_WORKERS = a6api_scope.DEFAULT_FETCH_WORKERS
 DEFAULT_THRESHOLDS = {
     "min_balance": 1.0,
     "hourly_budget": 0.50,  # 2026-11-13 事故校准：事故前一小时峰值为 $0.214（16 时），事故第 2 小时 $2.168；0.50 在两态间留 ≥2.3× 余量（原 0.75 不影响本次触发轮次，下调是为更慢烧钱形态提前一轮）
-    "daily_budget": 3.0,
+    "daily_budget": None,  # 默认不设每日消费限额（仅显式传 --daily-budget > 0 时启用）
     "max_model_share": 0.6,  # 2026-11-13 校准：0.55 在当日 17:00 轮询误报 deepseek 56% 集中度（无事故日）；0.6 时 gemini mix 21:00 触发，debt/hourly/daily 已于 20:00 覆盖，无需提前
     # 命中门槛不自持数值：None = 按模型取 route_pin.CACHE_FLOORS 派生值
     # （= max(告警下界, 生效池地板)，池会剔除的区段不静默）；显式传值仍有最高优先级。
@@ -742,13 +742,14 @@ def evaluate(
         alerts.append({"kind": "debt", "key": "debt", "msg": f"出现余额封顶扣款欠费行：{debt['content']}"})
     if summary["hour_charge"] > thresholds["hourly_budget"]:
         alerts.append({"kind": "hourly", "key": "hourly", "msg": f"近 60 分钟扣费 ${summary['hour_charge']:.4f} > ${thresholds['hourly_budget']:.2f}"})
-    if summary["day_charge"] > thresholds["daily_budget"]:
+    daily_budget = thresholds.get("daily_budget")
+    if daily_budget is not None and daily_budget > 0 and summary["day_charge"] > daily_budget:
         # 口径必须写在文案里：默认档 day_charge = /api/log/self/stat 全量（不是行采样），
         # --all-models 档 = 当日全量行集（也是完整账本）。绝无「按采样估的日预算」。
         basis = ("账户全量 /api/log/self/stat" if summary.get("charge_basis") == "account_stat"
                  else f"当日全量行集 {summary['day_reqs']} 次调用")
         alerts.append({"kind": "daily", "key": "daily",
-                       "msg": f"当日扣费 ${summary['day_charge']:.4f} > ${thresholds['daily_budget']:.2f}（{basis}）"})
+                       "msg": f"当日扣费 ${summary['day_charge']:.4f} > ${daily_budget:.2f}（{basis}）"})
     # 集中度分母 = 分析窗内各家扣费之和（行集口径）。全量档该值与 day_charge 恒等
     # （每个 type-2 行都进了 by_model）；作用域档 day_charge 是账户全量（含别家消耗），
     # 拿它做分母会把自家的 100% 稀释掉——预算族仍用全量 day_charge，两口径不可混用。
@@ -1259,31 +1260,41 @@ def _notify_safe(text: str) -> str:
 
 
 def notify(alerts: list[dict]) -> bool:
-    """弹窗投递（辅助面）。返回是否送达。
+    """告警投递（macOS 桌面 + Telegram）。任一通道送达即返回 True。
 
     sent 记账后才 dedup（2026-11-14 反方 B 封口）：投递失败不得消费去重钟，
-    否则一次 osascript 失败 = 整个持续段永久静默。返回值即投递凭证。
-    OSError（osascript 不在/进程起不来等）= 投递失败回执 False，不是巡检
-    崩溃——投递面坏不该带崩监控本身（watchdog-the-watcher：观察者必须活着）。
+    否则一次投递失败 = 整个持续段永久静默。返回值即投递凭证。
+    投递面坏不该带崩监控本身（watchdog-the-watcher：观察者必须活着）。
     """
-    title = "A6API 用量巡检告警"
+    if os.environ.get("DOTAI_A6_NO_NOTIFY") == "1":
+        return False
+    title = "A6API 账单与用量异常告警"
     text = "; ".join(a["msg"] for a in alerts)[:200]
+    tg_text = "\n".join(f"- {a['msg']}" for a in alerts)[:3500]
     url = os.environ.get("A6API_CONSOLE_URL", "https://cf.a6api.net/")
+    mac_ok = False
     try:
         from .._host_bridge import notify_mac as _mac_notify
-        return _mac_notify(title, text, url=url, group="a6api-spend")
+        mac_ok = bool(_mac_notify(title, text, url=url, group="a6api-spend"))
     except Exception:
-        pass
-    try:
-        proc = subprocess.run(
-            ["osascript", "-e",
-             f'display notification "{_notify_safe(text)}" with title "{_notify_safe(title)}"'],
-            check=False,
-            capture_output=True,
-        )
-    except OSError:
-        return False
-    return proc.returncode == 0
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e",
+                 f'display notification "{_notify_safe(text)}" with title "{_notify_safe(title)}"'],
+                check=False,
+                capture_output=True,
+            )
+            mac_ok = proc.returncode == 0
+        except OSError:
+            mac_ok = False
+    tg_ok = False
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from .._host_bridge import notify_telegram as _tg_notify
+            tg_ok = bool(_tg_notify(f"[{_HOST.split('.')[0]}] {title}", tg_text, url=url))
+        except Exception:
+            tg_ok = False
+    return mac_ok or tg_ok
 
 
 _HOST = socket.gethostname()

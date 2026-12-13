@@ -116,12 +116,18 @@ def save_fingerprint_ledger(ledger: dict[str, Any], path: Path = DEFAULT_LEDGER_
 
 
 def notify_anomaly(channel_name: str, model: str, details: str, target_url: str = "http://127.0.0.1:3481/") -> None:
-    """指纹异常时只投递 Notification Center banner（纯旁路异步执行，绝不阻断正常业务）。
+    """指纹异常时投递桌面通知与 Telegram 提醒（纯旁路执行，绝不阻断正常业务）。
 
     严禁 display alert/dialog：模态窗会抢焦点并阻断用户当前工作（2026-12-02 用户裁定）。
     target_url 保留仅为兼容既有调用签名。"""
     title = "⚠ 活跃渠道指纹异常告警"
     msg = f"渠道 {channel_name} ({model}) 确诊指纹逻辑异常！答题推导失败：{details}"
+    if os.environ.get("DOTAI_A6_NO_NOTIFY") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from ._host_bridge import notify_telegram as _tg_notify
+            _tg_notify(title, msg)
+        except Exception:
+            pass
     tn = next(
         (p for p in ("/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier") if os.path.exists(p)),
         None,

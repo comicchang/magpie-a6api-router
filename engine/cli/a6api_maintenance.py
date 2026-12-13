@@ -1639,43 +1639,54 @@ def _notify_safe(text: str) -> str:
 
 
 def _notify_user(title: str, message: str) -> bool:
-    """macOS 系统通知（测试/无头/DOTAI_A6_NO_NOTIFY=1 下静默跳过；投递失败不崩溃巡检）。
+    """用户告警通知（macOS 桌面 + Telegram；测试/DOTAI_A6_NO_NOTIFY=1 下静默跳过；投递失败不崩溃巡检）。
 
-    terminal-notifier 优先：点击可直达控制台；osascript 通知点击会打开脚本编辑器。
+    macOS 优先 terminal-notifier（点击直达控制台），回退 osascript；所有平台同步尝试 Telegram 推送，
+    确保无桌面 Linux 网关的账单 P0 异常也能实时送达用户。
     """
     if (
-        sys.platform != "darwin"
-        or os.environ.get("DOTAI_A6_NO_NOTIFY") == "1"
+        os.environ.get("DOTAI_A6_NO_NOTIFY") == "1"
         or os.environ.get("PYTEST_CURRENT_TEST")
     ):
         return False
     url = os.environ.get("A6API_CONSOLE_URL", "https://cf.a6api.net/")
-    tn = next(
-        (p for p in ("/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier") if os.path.exists(p)),
-        None,
-    )
-    try:
-        if tn:
-            proc = subprocess.run(
-                [tn, "-title", title[:80], "-message", message[:200],
-                 "-open", url, "-group", "a6api-maintenance"],
-                check=False, capture_output=True, timeout=5,
-            )
-            return proc.returncode == 0
-        proc = subprocess.run(
-            [
-                "osascript",
-                "-e",
-                f'display notification "{_notify_safe(message)[:200]}" '
-                f'with title "{_notify_safe(title)[:80]}"',
-            ],
-            check=False,
-            capture_output=True,
-            timeout=5,
+    mac_ok = False
+    if sys.platform == "darwin":
+        tn = next(
+            (p for p in ("/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier") if os.path.exists(p)),
+            None,
         )
-        return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+        try:
+            if tn:
+                proc = subprocess.run(
+                    [tn, "-title", title[:80], "-message", message[:200],
+                     "-open", url, "-group", "a6api-maintenance"],
+                    check=False, capture_output=True, timeout=5,
+                )
+                mac_ok = proc.returncode == 0
+            else:
+                proc = subprocess.run(
+                    [
+                        "osascript",
+                        "-e",
+                        f'display notification "{_notify_safe(message)[:200]}" '
+                        f'with title "{_notify_safe(title)[:80]}"',
+                    ],
+                    check=False,
+                    capture_output=True,
+                    timeout=5,
+                )
+                mac_ok = proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            mac_ok = False
+    tg_ok = False
+    try:
+        from .._host_bridge import notify_telegram as _tg_notify
+        host = socket.gethostname().split(".")[0]
+        tg_ok = bool(_tg_notify(f"[{host}] {title}", message, url=url))
+    except Exception:  # noqa: BLE001 — 通知失败不得中断巡检
+        tg_ok = False
+    return mac_ok or tg_ok
 
 
 BILLING_ALERT_NOTIFY_KEY = "_billing_alert_notify"

@@ -166,6 +166,8 @@ def notify_telegram(
     timeout: float = 8.0,
 ) -> bool:
     """投递一条 Telegram Bot 通知。优先宿主 `scripts.notify_telegram`，独立模式退回纯标准库 env 直发。"""
+    if os.environ.get("DOTAI_A6_NO_NOTIFY") == "1":
+        return False
     mod = _try_import("scripts.notify_telegram")
     if mod is not None and hasattr(mod, "notify"):
         return bool(mod.notify(title, message, url=url, timeout=timeout))
@@ -199,6 +201,30 @@ def notify_telegram(
         return False
 
 
+def notify_all(
+    title: str,
+    message: str,
+    *,
+    url: str = "",
+    group: str = "",
+    timeout: float = 8.0,
+) -> bool:
+    """统一告警通知入口：同时投递桌面通知（macOS）与 Telegram 通知，任一渠道成功即返回 True。"""
+    if os.environ.get("DOTAI_A6_NO_NOTIFY") == "1":
+        return False
+    mac_ok = False
+    try:
+        mac_ok = bool(notify_mac(title, message, url=url, group=group))
+    except Exception:  # noqa: BLE001 — 单通道异常不得阻断其他通知通道
+        mac_ok = False
+    tg_ok = False
+    try:
+        tg_ok = bool(notify_telegram(title, message, url=url, timeout=timeout))
+    except Exception:  # noqa: BLE001
+        tg_ok = False
+    return mac_ok or tg_ok
+
+
 __all__ = [
     "DEFAULT_EFFORT_SUFFIXES",
     "DEFAULT_ROLES_RELPATH",
@@ -215,6 +241,7 @@ __all__ = [
     "get_yaml_compat",
     "last_setup_env",
     "load_role_routes",
+    "notify_all",
     "notify_mac",
     "notify_telegram",
     "reject_offline_env",

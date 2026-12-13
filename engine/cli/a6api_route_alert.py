@@ -70,7 +70,7 @@ DEFERRED_DRAIN_MIN_AGE_S = 3.0  # relay 未 spawn（deferred=True）的告警只
 # 旁路频繁报错自动归因与单/多渠道分流处置参数（不熔断、不拦截请求）
 BURST_WINDOW_S = 300.0  # 5 分钟突发统计窗口
 BURST_MIN_ERRORS = 3  # 同模型窗口内至少 3 次可归因报错才触发处置
-TEMP_BLACKLIST_TTL_S = 6 * 3600  # 单渠道临时拉黑 TTL（6 小时，过期自动释放）
+TEMP_BLACKLIST_TTL_S = 30 * 60  # 单渠道临时拉黑 TTL（30 分钟，过期自动释放）
 EVICT_COOLDOWN_S = 180.0  # 同 (model, channel) 触发 route_pin 除名最小间隔（3 分钟）
 MULTI_CHANNEL_NOTIFY_COOLDOWN_S = 900.0  # 同模型多渠道透传提醒最小间隔（15 分钟）
 REMEDIATION_STATE_NAME = "route-alert-remediation-state.json"
@@ -382,11 +382,11 @@ def _notify_telegram_burst(
     url = os.environ.get("A6API_CONSOLE_URL", "https://cf.a6api.net/")
     if kind == "single_channel":
         cid = next(iter(channel_counts))
-        ttl_h = int(TEMP_BLACKLIST_TTL_S // 3600)
+        ttl_min = max(1, int(round(TEMP_BLACKLIST_TTL_S / 60)))
         title = f"[A6API 单渠道高频报错] {model}"
         message = (
             f"节点: {host}\n"
-            f"近5分钟 {total_errors} 次报错均来自渠道 #{cid}，已临时拉黑 {ttl_h}h"
+            f"近5分钟 {total_errors} 次报错均来自渠道 #{cid}，已临时拉黑 {ttl_min} 分钟"
             f"（移出订阅池: {evict_reason or 'skipped'}）"
         )
     else:
