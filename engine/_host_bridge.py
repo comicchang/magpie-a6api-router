@@ -15,7 +15,57 @@ import json
 import os
 import subprocess
 import sys
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        # Minimal fallback: pip install tomli for full TOML support
+        class _TomllibFallback:
+            @staticmethod
+            def loads(text):
+                import re
+                result = {}
+                section = result
+                for line in text.splitlines():
+                    line = line.strip()
+                    if not line or line.startswith('#'):
+                        continue
+                    m = re.match(r'^\[([^\]]+)\]$', line)
+                    if m:
+                        keys = m.group(1).split('.')
+                        section = result
+                        for k in keys:
+                            section = section.setdefault(k.strip('"\''), {})
+                        continue
+                    m = re.match(r'^([\w.\-]+)\s*=\s*(.+)$', line)
+                    if m:
+                        key = m.group(1).strip('"\'')
+                        val = m.group(2).strip()
+                        if '  #' in val:
+                            val = val.split('  #')[0].strip()
+                        if val.startswith('"') or val.startswith("'"):
+                            val = val.strip('"\'')
+                        elif val in ('true', 'True'):
+                            val = True
+                        elif val in ('false', 'False'):
+                            val = False
+                        else:
+                            try:
+                                val = int(val)
+                            except ValueError:
+                                try:
+                                    val = float(val)
+                                except ValueError:
+                                    pass
+                        section[key] = val
+                return result
+            @staticmethod
+            def load(fp):
+                return _TomllibFallback.loads(fp.read())
+        tomllib = _TomllibFallback
+
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -189,6 +239,23 @@ def notify_telegram(
     """
     if os.environ.get("DOTAI_A6_NO_NOTIFY") == "1":
         return False
+    # Client-side dedup: check relay for recent identical alerts before sending.
+    relay_base = (
+        os.environ.get("TELEGRAM_RELAY_URL")
+        or os.environ.get("DOTAI_TELEGRAM_RELAY_URL")
+        or ""
+    ).strip().rstrip("/")
+    if relay_base:
+        check_url = relay_base.rstrip("/") + "/v1/dedup/check"
+        try:
+            from urllib.parse import quote as _q
+            import urllib.request as _ur
+            with _ur.urlopen(f"{check_url}?text={_q(message[:300])}", timeout=3.0) as _r:
+                _d = json.loads(_r.read().decode("utf-8", errors="replace"))
+            if _d.get("deduped"):
+                return True
+        except Exception:
+            pass  # network error on check -> proceed with send
     mod = _try_import("scripts.notify_telegram")
     if mod is not None and hasattr(mod, "notify"):
         return bool(mod.notify(title, message, url=url, timeout=timeout))

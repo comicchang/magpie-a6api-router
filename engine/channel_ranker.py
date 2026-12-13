@@ -799,7 +799,7 @@ def rank_channels(rows: list[dict], model: str, workload: Workload | None = None
 # 动态软池宽原则：
 #   · 大量优质同价好渠道不受硬上限（capacity=None 默认不封顶），全部纳入；
 #   · 若只有 1–2 条能用、其余都是明显劣化的歪瓜裂枣，按代差/累计带宽自然截断，不硬凑 3+。
-DEFAULT_TARGET_MIN = 1       # 兼容旧调用：显式 target_min 仍可只留 1 条
+DEFAULT_TARGET_MIN = 3       # 最小池宽 3（2026-12-13 裁定）
 DEFAULT_TARGET_MAX = 7       # 兼容旧调用：生产路径显式传 soft/hard 常量
 DEFAULT_CAPACITY = 8         # 生产硬上限；select_pool 默认仍 capacity=None 以兼容只读调用
 # 生产动态池（2026-12-01 国内专家团共识）：目标 soft=5、硬上限 8、池底 2。

@@ -950,7 +950,8 @@ def _a6api_attempt_evidence(state_dir, now_ts) -> dict:
     证据 = charge_snapshot.json 的 stations.a6api.rows[].other.attempt_count。窗口 30 天按
     行自身 created_at；有效样本 ≥20 行；bound = 窗口内最大值（1..8）。缺字段/不可解析/
     越界/无法归窗的行进 missing，绝不替缺失行补 1。每次构建都重算，旧证据随 TTL 退化。
-    无快照/样本不足/全读不出 ⇒ 未证（attempt_bound=None + gap），只能 observable_only。
+    无快照/样本不足/全读不出 ⇒ 未证（attempt_bound=None + gap）：仅作信息性证据缺口外显，
+    不阻断派发、不再强制 observable_only。
     """
     path = Path(ledger_state_dir(state_dir)) / CHARGE_SNAPSHOT_NAME
     doc = _load_json(path)
@@ -1011,7 +1012,7 @@ def _a6api_diagnostics(channel_rows, models_doc, fallback, hits, denylist,
     # 决议 A7（2026-11-27 会诊）：不再从文件加载峰谷画像——价格判定恒当前挂牌价；
     # peak 画像数据管道已删除，仅兼容外部注入参数（Step B 观察期后再清理参数链）。
     # 注册面恒参与诊断：渠道快照缺失时模型仍必须有**一条**不透明路（上限未证 ⇒
-    # observable_only + opaque_bound_unproven），绝不能因为「没有渠道行」就凭空消失。
+    # 仅记 opaque_bound_unproven 信息性缺口，不强制 observable_only），绝不能因为「没有渠道行」就凭空消失。
     providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
     block = providers.get("A6API") if isinstance(providers, dict) else None
     registered = {str(m["id"]) for m in (block or {}).get("models") or []
@@ -1019,8 +1020,9 @@ def _a6api_diagnostics(channel_rows, models_doc, fallback, hits, denylist,
     models = sorted({_text(r.get("model_name")) for r in channel_rows} - {None} | registered)
     out: dict[str, dict] = {}
     # 尝试上限证据 = 平台计费日志的自报 `attempt_count`（见 `_a6api_attempt_evidence`）。
-    # 未证时 attempt_bound=None、gap 外显，该路由只能 observable_only；证出时按实测最大值
-    # 做预算乘子。注入值再过一次区间校验：证据面与读方共用 `_valid_attempt_bound`。
+    # 未证时 attempt_bound=None、gap 外显（信息性，不阻断派发、不强制 observable_only）；
+    # 证出时按实测最大值记录（同样只作中性证据，不做预算乘子）。
+    # 注入值再过一次区间校验：证据面与读方共用 `_valid_attempt_bound`。
     bound = _valid_attempt_bound(attempt.get("attempt_bound"))
     gate_gap = attempt.get("gap") or "opaque_platform_attempt_bound_unproven"
     for model in models:
@@ -1106,7 +1108,8 @@ def _opaque_bound_proven(diag: dict) -> bool:
     """不透明路的「可计费上限已证」= 价目上限 ∧ 平台内可计费尝试上限。
 
     尝试上限必须同时有合法值（1..8 整数）与 attempt_bound_proven 标记（同源产出）；缺一
-    即不算，_gate_membership 会打 opaque_bound_unproven，该行只能 observable_only。
+    即不算，_gate_membership 会打 opaque_bound_unproven（信息性证据缺口，不强制
+    observable_only、不阻断派发）。
     """
     return (bool(diag.get("ceiling"))
             and diag.get("attempt_bound_proven") is True
@@ -1117,8 +1120,8 @@ def _a6api_rows(diagnostics, models_doc, fallback, quality_for, balance_map,
                 relay_state, denylist) -> list[dict]:
     """A6API 不透明目标 → 每 canonical model 一条证据行（no-pin，单目标）。
 
-    未证 ⇒ 只能 observable_only，A6API 只 shadow 不 enforce；证出 ⇒ 发布 route 带
-    attempt_bound（预算乘子），未证写 null（绝不用常量 1 冒充）。
+    未证 ⇒ 仅记 opaque_bound_unproven 信息性缺口（不强制 observable_only、不阻断派发）；
+    证出 ⇒ 发布 route 带 attempt_bound（中性证据），未证写 null（绝不用常量 1 冒充）。
     """
     rows: list[dict] = []
     providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}

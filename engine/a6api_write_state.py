@@ -26,7 +26,7 @@ WRITE_FREEZE_BACKOFF_S = (60, 180, 300)
 #: 平台没回 Retry-After 时的保守等待（429/503）。
 RETRY_AFTER_DEFAULT_S = 300
 #: 快速修复（hard）同模型最小间隔：避免故障轮里反复打同一个写面。
-HARD_WRITE_MIN_INTERVAL_S = 600
+HARD_WRITE_MIN_INTERVAL_S = 0
 
 _DECISION_LOG_LOCK = threading.Lock()
 _WRITE_STATE_LOCK = threading.Lock()

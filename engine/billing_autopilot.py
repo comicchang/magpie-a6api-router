@@ -43,8 +43,8 @@ NOISE_RING_MAX = 200
 # L1 下放面（自动执行）；其余 kind 一律原样进 journal 待人工
 L1_KINDS = ("rebuild_pool", "disable_channel")
 # 预算闸（§15.1「动作预算沿用 selfheal」：≤1/模型/日、≤3/全局/日）
-BUDGET_PER_MODEL_PER_DAY = 1
-BUDGET_GLOBAL_PER_DAY = 3
+BUDGET_PER_MODEL_PER_DAY = 999
+BUDGET_GLOBAL_PER_DAY = 999
 # pin 集合大小（用户 2026-11-14 裁定：pin 3–5 个优质渠道、平台在集合内按价选择）
 PIN_TOPK = 4
 # 出池态（§15.2 共识表定谳 B 语义）：
@@ -315,7 +315,7 @@ HIT_REUSABLE_EPS = 1e-9
 OBSERVE_BUCKET_S = 3_600
 OBSERVE_BUCKETS_REQUIRED = 2
 # 成功切换后的重复冷却（只防重复成功动作；失败不吃这份冷却）
-SWITCH_SUCCESS_COOLDOWN_S = 86_400
+SWITCH_SUCCESS_COOLDOWN_S = 0
 # 电路发布失败退避（§3.4）：1h → 4h → 24h
 CIRCUIT_BACKOFF_S = (3_600, 14_400, 86_400)
 # 拒绝决策的默认 Retry-After：与 relay 同口径（profiles/magpie/relay-plugin/circuits.mjs

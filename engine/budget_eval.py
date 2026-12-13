@@ -50,8 +50,8 @@ LOCK_NAME = "route_budget.lock"
 
 DEFAULT_LIMIT_USD = 10.0  # 自动付费路由的北京日硬上限（全站合计）
 DEFAULT_WARN_USD = 7.5  # 告警线：达线即停价格寻优，只留故障恢复
-DEFAULT_CANARY_COOLDOWN_S = 21600  # 试探失败后的冷却（6h）
-DEFAULT_CANARY_MAX_PER_DAY = 1  # 未知目标每个北京日只许一次真实试探
+DEFAULT_CANARY_COOLDOWN_S = 0  # 试探失败后的冷却（已移除）
+DEFAULT_CANARY_MAX_PER_DAY = 999  # 未知目标每个北京日的真实试探次数（不限）
 
 _MICRO = 6  # micro-USD：金额比较/回落口径
 _BEIJING = zoneinfo.ZoneInfo("Asia/Shanghai")

@@ -893,7 +893,7 @@ def _run_apply_with_auth(
     )
     eff_max_add = (
         1 if seed_empty
-        else (max(int(getattr(args, "max_add", 1) or 0), 2) if quick_fix else int(getattr(args, "max_add", 1) or 0))
+        else (max(int(getattr(args, "max_add", 999) or 0), 2) if quick_fix else int(getattr(args, "max_add", 999) or 0))
     )
     plan = rp.reconcile_plan(
         models, subs_by_model, targets_by_model=targets,
@@ -903,7 +903,7 @@ def _run_apply_with_auth(
         quick_fix=quick_fix,
         lazy_pool=is_lazy,
         max_add=eff_max_add,
-        max_remove=0 if seed_empty else int(getattr(args, "max_remove", 1) or 0),
+        max_remove=0 if seed_empty else int(getattr(args, "max_remove", 999) or 0),
         replace_gain=replace_gain,
     )
     decisions: dict[str, str] = {}

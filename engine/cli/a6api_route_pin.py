@@ -2771,12 +2771,12 @@ def main(argv: list[str] | None = None) -> int:
             help="强制走零池兜底派生（跳过「只收紧」）：平台池已空/报「未指定供应商」时"
                  "用它把目标 5 条（硬上限 8）可选线路恢复回来；也是证据过期时唯一允许成员写档")
         sub.choices[_cmd].add_argument(
-            "--max-add", type=_member_budget("--max-add"), default=1,
-            help=f"单轮每模型最多新增成员数（0..{MEMBER_CAPACITY}，默认 1；"
+            "--max-add", type=_member_budget("--max-add"), default=999,
+            help=f"单轮每模型最多新增成员数（0..{MEMBER_CAPACITY}，默认 999；"
                  "新增按综合分升序取，先加后删）")
         sub.choices[_cmd].add_argument(
-            "--max-remove", type=_member_budget("--max-remove"), default=1,
-            help=f"单轮每模型最多移除成员数（0..{MEMBER_CAPACITY}，默认 1；"
+            "--max-remove", type=_member_budget("--max-remove"), default=999,
+            help=f"单轮每模型最多移除成员数（0..{MEMBER_CAPACITY}，默认 999；"
                  "移除按最差综合分优先，须有 ≥10%% 改善配对或明确门槛违反证据）")
     sub.choices["apply"].add_argument(
         "--read-only", action="store_true",

@@ -236,7 +236,7 @@ _ALL_STAGES: tuple[dict, ...] = (
     # 跨机无需额外本地验收标记文件。
     # `member_write: True` 表示它不进只读阶段的并发批，由 `members_decision()` 串行、显式触发。
     {"name": "route-members", "script": "scripts/a6api_route_pin.py",
-     "args": ["apply", "--allow-create", "--max-add", "1", "--max-remove", "1",
+     "args": ["apply", "--allow-create",
               "--demand-window", "21600"],
      "interval_s": NORMAL_ROUND_S, "schedule": "hourly_offset", "member_write": True,
      "timeout_s": 300},
