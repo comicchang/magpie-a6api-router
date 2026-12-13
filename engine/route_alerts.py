@@ -130,11 +130,13 @@ def investigated_ids(investigations: Iterable[dict[str, Any]]) -> set[str]:
 
 def pending_alerts(alerts: Iterable[dict[str, Any]],
                    investigations: Iterable[dict[str, Any]], *,
-                   now: float, grace_s: float) -> list[dict[str, Any]]:
+                   now: float, grace_s: float,
+                   deferred_grace_s: float | None = None) -> list[dict[str, Any]]:
     """已发生但还没有调查结论的告警。
 
     `grace_s` 给 relay→调查进程的启动留余量（冷启动 + 平台日志可见性重试都在其内）；
-    合并（coalesced）事件本来就不单独调查，不算待调查。
+    `deferred_grace_s` 给 relay 未实际 spawn（`deferred=True`）的告警单独的更短等待窗，
+    避免明知未启动仍白等完整宽限期；合并（coalesced）事件本来就不单独调查，不算待调查。
     """
     done = investigated_ids(investigations)
     out: list[dict[str, Any]] = []
@@ -145,7 +147,8 @@ def pending_alerts(alerts: Iterable[dict[str, Any]],
         if alert.get("coalesced") is True:
             continue
         ts = alert_ts(alert)
-        if ts is None or now - ts > 24 * 3600 or now - ts < grace_s:
+        eff_grace = deferred_grace_s if (deferred_grace_s is not None and alert.get("deferred") is True) else grace_s
+        if ts is None or now - ts > 24 * 3600 or now - ts < eff_grace:
             continue
         out.append(alert)
     return out
