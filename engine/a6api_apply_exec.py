@@ -176,7 +176,7 @@ def apply_model(
             writer.prime_sub_ids(live_subs)
         needs_write = any(a.get("op") in rp.ACTIONABLE_OPS for a in actions)
         if needs_write:
-            permitted, why = rp.write_gate(model, hard=hard, emergency=emergency)
+            permitted, why = rp.write_gate(model, emergency=emergency)
             if not permitted:
                 return _hold(f"write_gate:{why}")
         create = next((a for a in actions if a.get("op") == "create"), None)
@@ -233,8 +233,6 @@ def apply_model(
                 f"channels={[c.get('channel_id') for c in body['channels']]}"
             )
             rp.record_write(model, ok=True, kind="create")
-            if hard:
-                rp.mark_hard_write(model)
             try:
                 pool = writer.read_pool(model)
             except (ba.ManualPoolApiError, ba.ReadbackError, ApiError, OSError,
@@ -362,8 +360,6 @@ def apply_model(
             writes += 1
             steps.extend(rb.steps)
             rp.record_write(model, ok=True, kind="config")
-            if hard:
-                rp.mark_hard_write(model)
 
         # ---- 2) add ----
         added: list[int] = []
@@ -475,8 +471,6 @@ def apply_model(
             added.append(cid)
             steps.extend(rb.steps)
             rp.record_write(model, ok=True, kind="member")
-            if hard:
-                rp.mark_hard_write(model)
             effective = (rb.observed or {}).get("route_effective")
             if effective is not True:
                 steps.append(
@@ -629,8 +623,6 @@ def apply_model(
             removed.append(cid)
             steps.extend(rb.steps)
             rp.record_write(model, ok=True, kind="member")
-            if hard:
-                rp.mark_hard_write(model)
             if why in _pool_ops.EVIDENCE_HARD_REASONS:
                 # 太空狼人杀梗（用户 2026-11-27）：低价池子判定 sus——离线除名
                 steps.append(
@@ -891,10 +883,6 @@ def _run_apply_with_auth(
         if not is_lazy
         else _pool_ops.STATELESS_REPLACE_GAIN
     )
-    eff_max_add = (
-        1 if seed_empty
-        else (max(int(getattr(args, "max_add", 1) or 0), 2) if quick_fix else int(getattr(args, "max_add", 1) or 0))
-    )
     plan = rp.reconcile_plan(
         models, subs_by_model, targets_by_model=targets,
         calibrations_by_model=calibrations,
@@ -902,8 +890,6 @@ def _run_apply_with_auth(
         snapshot_ts_by_model=None if not is_lazy else snapshot_ts_by_model,
         quick_fix=quick_fix,
         lazy_pool=is_lazy,
-        max_add=eff_max_add,
-        max_remove=0 if seed_empty else int(getattr(args, "max_remove", 1) or 0),
         replace_gain=replace_gain,
     )
     decisions: dict[str, str] = {}

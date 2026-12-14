@@ -1102,7 +1102,8 @@ def keys_to_notify(
             due.append(key)
             continue
         try:
-            last = datetime.datetime.fromisoformat(ts)
+            iso_ts = ts[:-1] + "+00:00" if isinstance(ts, str) and ts.endswith(("Z", "z")) else ts
+            last = datetime.datetime.fromisoformat(iso_ts)
         except (TypeError, ValueError):
             due.append(key)
             continue
@@ -1716,7 +1717,10 @@ def main(argv: list[str] | None = None) -> int:
         print(render_table(result))
     state_path = state_file
     keys = alert_keys(alerts)
-    now_dt = datetime.datetime.fromisoformat(result["at"])
+    at_raw = str(result["at"])
+    now_dt = datetime.datetime.fromisoformat(
+        at_raw[:-1] + "+00:00" if at_raw.endswith(("Z", "z")) else at_raw
+    )
     p0_keys = {
         str(a.get("key") or f"{a['kind']}:{a['msg']}")
         for a in alerts
@@ -1729,7 +1733,8 @@ def main(argv: list[str] | None = None) -> int:
     for k, v in seen_raw.items():
         ts = v.get("ts") if isinstance(v, dict) else v  # 兼容旧 str 形态
         try:
-            age = (now_dt - datetime.datetime.fromisoformat(ts)).total_seconds()
+            iso_ts = ts[:-1] + "+00:00" if isinstance(ts, str) and ts.endswith(("Z", "z")) else ts
+            age = (now_dt - datetime.datetime.fromisoformat(iso_ts)).total_seconds()
         except (TypeError, ValueError):
             continue
         if age < 2 * 86400:

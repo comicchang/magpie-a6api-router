@@ -4,7 +4,8 @@
 - 让 engine/ 与 engine/cli/ 内部彻底摆脱对 `scripts.*` 的静态耦合，可独立发布与运行；
 - 运行在 dotai 宿主工作区内时，按需延迟加载宿主模块，保持与宿主测试 `mock.patch` 和
   角色/投影规则 100% 一致；
-- 独立运行时自动退回纯标准库 / 独立包实现（PyYAML / stdlib tomllib / osascript 等）。
+- 独立运行时自动退回内置纯标准库实现（`_yaml_compat` / `_toml_compat` / `osascript` 等），
+  任意 Python 3.9+ 无需任何第三方依赖（PyYAML / tomli）即可运行。
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ import json
 import os
 import subprocess
 import sys
-import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -39,13 +39,13 @@ def _try_import(module_name: str) -> ModuleType | None:
 
 
 def get_yaml_compat() -> Any:
-    """优先复用宿主 yaml_compat；独立模式退回 PyYAML。"""
+    """优先复用宿主 yaml_compat；独立模式使用内置纯 stdlib `_yaml_compat`（零外部依赖）。"""
     mod = _try_import("scripts.libs.yaml_compat")
     if mod is not None:
         return mod
-    import yaml  # type: ignore[import-untyped]
+    from . import _yaml_compat
 
-    return yaml
+    return _yaml_compat
 
 
 def yaml_safe_load(text: str) -> Any:
@@ -53,8 +53,13 @@ def yaml_safe_load(text: str) -> Any:
 
 
 def get_toml_compat() -> Any:
-    """优先使用标准库 tomllib（Python 3.11+）。"""
-    return tomllib
+    """优先复用宿主 toml_compat；独立模式使用内置纯 stdlib `_toml_compat`（3.9+ 全版本一致）。"""
+    mod = _try_import("scripts.libs.toml_compat")
+    if mod is not None:
+        return mod
+    from . import _toml_compat
+
+    return _toml_compat
 
 
 def get_role_routes() -> ModuleType | None:
@@ -189,6 +194,23 @@ def notify_telegram(
     """
     if os.environ.get("DOTAI_A6_NO_NOTIFY") == "1":
         return False
+    # Client-side dedup: check relay for recent identical alerts before sending.
+    relay_base = (
+        os.environ.get("TELEGRAM_RELAY_URL")
+        or os.environ.get("DOTAI_TELEGRAM_RELAY_URL")
+        or ""
+    ).strip().rstrip("/")
+    if relay_base:
+        check_url = relay_base.rstrip("/") + "/v1/dedup/check"
+        try:
+            from urllib.parse import quote as _q
+            import urllib.request as _ur
+            with _ur.urlopen(f"{check_url}?text={_q(message[:300])}", timeout=3.0) as _r:
+                _d = json.loads(_r.read().decode("utf-8", errors="replace"))
+            if _d.get("deduped"):
+                return True
+        except Exception:
+            pass  # network error on check -> proceed with send
     mod = _try_import("scripts.notify_telegram")
     if mod is not None and hasattr(mod, "notify"):
         return bool(mod.notify(title, message, url=url, timeout=timeout))

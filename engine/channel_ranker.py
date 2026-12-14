@@ -799,7 +799,7 @@ def rank_channels(rows: list[dict], model: str, workload: Workload | None = None
 # 动态软池宽原则：
 #   · 大量优质同价好渠道不受硬上限（capacity=None 默认不封顶），全部纳入；
 #   · 若只有 1–2 条能用、其余都是明显劣化的歪瓜裂枣，按代差/累计带宽自然截断，不硬凑 3+。
-DEFAULT_TARGET_MIN = 1       # 兼容旧调用：显式 target_min 仍可只留 1 条
+DEFAULT_TARGET_MIN = 3       # 最小池宽 3（2026-12-13 裁定）
 DEFAULT_TARGET_MAX = 7       # 兼容旧调用：生产路径显式传 soft/hard 常量
 DEFAULT_CAPACITY = 8         # 生产硬上限；select_pool 默认仍 capacity=None 以兼容只读调用
 # 生产动态池（2026-12-01 国内专家团共识）：目标 soft=5、硬上限 8、池底 2。
@@ -817,7 +817,7 @@ DEFAULT_CLIFF_RATIO = 1.50   # 相邻代差：后一名 ≥ 前一名 ×150% 在
 DEFAULT_MAX_SPREAD = 1.60    # 相对常态基线的累计倍率上限（防平滑阶梯拉进 5× 垃圾）
 DEFAULT_PROMO_GAP = 10.0     # 极端促销价断层（如 1 micro）：保留红利同时锚定常态档
 DEFAULT_BACKUP_MAX_RATIO = 2.0  # 头名孤立低价时的常态备援档上限（≤2× 纳入防单点；A6API 有缓存亲和粘滞，严禁放进 3–4× 高价渠）
-DEFAULT_MAX_PER_SUPPLIER = 2 # 全池软供应商上限（仅当存在 ≥2 个不同供应商时生效）
+DEFAULT_MAX_PER_SUPPLIER = 2 # 全池软供应商上限（仅当存在 ≥2 个不同供应商时生效，防单上游克隆击穿容灾）
 DEFAULT_REPLACE_GAIN = 0.10  # 替换容差：新候选须优于待替换成员 10%
 
 @dataclass(frozen=True)
@@ -1169,8 +1169,8 @@ def _apply_supplier_diversity(band: Sequence[RankedCandidate], *,
                               tolerance: float) -> list[RankedCandidate]:
     """全池软供应商去重：仅当质量带内存在 ≥2 个不同供应商时，限制单供应商克隆占比。
 
-    纯无状态：先按分数序保留每供应商最多 `max_per_supplier` 条；不偏袒任何特定供应商，
-    避免单一上游开出多条克隆渠道同时失效击穿兜底。
+    纯无状态容灾（非限速）：先按分数序保留每供应商最多 `max_per_supplier` 条；不偏袒任何
+    特定供应商，避免单一上游开出多条克隆渠道同时失效击穿兜底。
     """
     if not band or max_per_supplier is None or max_per_supplier < 1:
         return list(band)

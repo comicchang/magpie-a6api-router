@@ -62,8 +62,6 @@ FUND_REASON_HINTS = ("runway", "balance", "insufficient", "debt", "quota",
                      "budget")
 DEFAULT_POLICY = {
     "cross_model_allow": {"task": ["glm-5.3", "deepseek-v4.1-flash-1017", "glm-5.3-flash"]},
-    "ordinary_per_route_day": 1,
-    "ordinary_global_day": 3,
     "price_evidence_ttl_s": 86400,
     "balance_ttl_s": 7200,
 }
@@ -109,8 +107,7 @@ def _norm_policy(raw) -> dict:
         return out
     if not isinstance(raw, dict):
         raise SwitchError("回退表 policy 非对象: {0!r}".format(raw))
-    for key in ("ordinary_per_route_day", "ordinary_global_day",
-                "price_evidence_ttl_s", "balance_ttl_s", "circuit_price_ttl_s",
+    for key in ("price_evidence_ttl_s", "balance_ttl_s", "circuit_price_ttl_s",
                 "circuit_hold_ttl_s", "circuit_fund_ttl_s"):
         if key not in raw:
             continue

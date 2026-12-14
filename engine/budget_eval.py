@@ -50,8 +50,6 @@ LOCK_NAME = "route_budget.lock"
 
 DEFAULT_LIMIT_USD = 10.0  # 自动付费路由的北京日硬上限（全站合计）
 DEFAULT_WARN_USD = 7.5  # 告警线：达线即停价格寻优，只留故障恢复
-DEFAULT_CANARY_COOLDOWN_S = 21600  # 试探失败后的冷却（6h）
-DEFAULT_CANARY_MAX_PER_DAY = 1  # 未知目标每个北京日只许一次真实试探
 
 _MICRO = 6  # micro-USD：金额比较/回落口径
 _BEIJING = zoneinfo.ZoneInfo("Asia/Shanghai")
@@ -76,8 +74,11 @@ def _iso(moment: datetime.datetime) -> str:
     return moment.astimezone(_UTC).isoformat(timespec="seconds")
 
 def _parse_ts(text: str) -> datetime.datetime:
-    """ISO8601 → 带时区 datetime（naive 按 UTC）。非法即 ValueError。"""
-    moment = datetime.datetime.fromisoformat(str(text).strip())
+    """ISO8601 → 带时区 datetime（naive 按 UTC；兼容 Python 3.9/3.10 尾部 Z）。非法即 ValueError。"""
+    raw = str(text).strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    moment = datetime.datetime.fromisoformat(raw)
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=_UTC)
 
 def _normalize_day(day: Any) -> str:

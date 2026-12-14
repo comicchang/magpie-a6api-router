@@ -27,7 +27,7 @@ route-peak 30min）。收口成**一个**定时任务后，由本模块按各阶
 | spend-watch     | `a6api_spend_watch.py --json --fetch-workers 6`             | 900s                        | 读 |
 | provider-status | `provider_status.py --json --write-snapshot`                | 900s                        | 只读 GET + 本地快照 |
 | route-plan      | `a6api_route_pin.py plan`                                       | 900s                        | 读（只读诊断，不触达写） |
-| route-members   | `a6api_route_pin.py apply --max-add 1 --max-remove 1 ...`    | 每小时（hostname 错开 0–59 分） | **写：成员增量（先加后删）** |
+| route-members   | `a6api_route_pin.py apply --allow-create ...`                | 每小时（hostname 错开 0–59 分） | **写：成员增量（先加后删）** |
 | route-alerts    | `a6api_route_alert.py --drain --json`                       | 60s                         | 读（事件消费；换路动作在 relay 侧） |
 | route-health    | `a6api_route_pin.py doctor`                                 | 900s（降级检查 600–900s）   | 读（手动成员面：`sub.channels`） |
 | route-log-health| `a6api_log_health.py --json`                                | 900s                        | 读（A6API 错误日志 + 真实消费首字慢渠道聚合） |
@@ -58,7 +58,6 @@ deprecation）。`route-quarantine` / `route-unblock` 保持退役（`a6api_quar
 节奏（全部纯函数，给定 now/host/state 判定，便于单测）：
 - 普通轮每台机每小时一次，起点按 hostname 哈希错开到 0–59 分（`host_stagger_seconds`）；
 - 降级检查 600–900s（route-health，取 900s）；
-- 每模型快速修复最小间隔 600s（`fast_repair_gate`）；
 - 写阶段遇 429/503 按 `Retry-After` 退避（本轮 `deferred`，下一轮重算）；
   写结果不明（超时/读回异常）→ 下一轮先读回（doctor 的成员读回可结清该标记）。
   记账沿用 `state.json` 里既有的 `route-members` 条目，不新建第二套台账。
@@ -148,8 +147,6 @@ APPLY_ENV = "DOTAI_A6_ROUTE_APPLY"
 # ---- 节奏常量（纯函数用；单测直接断言这些数字） ----
 NORMAL_ROUND_S = 3600        # 普通轮：每台机每小时一次
 STAGGER_MINUTES = 60         # 起点按 hostname 哈希错开到 0–59 分
-# 与 a6api_write_state.HARD_WRITE_MIN_INTERVAL_S 保持单源（SSOT）
-FAST_REPAIR_MIN_S = _write_state_mod.HARD_WRITE_MIN_INTERVAL_S
 DEGRADED_CHECK_S = 900       # 降级检查间隔（计划口径 600–900s）
 EVIDENCE_TTL_S = 1800        # 模式/成员证据的有效期（2×降级检查；过期按 unknown 处理）
 DEFAULT_RETRY_AFTER_S = 300  # 429/503 未给 Retry-After 时的退避
@@ -229,15 +226,14 @@ _ALL_STAGES: tuple[dict, ...] = (
      "args": ["plan"], "interval_s": 900, "timeout_s": 180},
     # 手动成员写阶段（计划「每轮更新」+ route_pin 设计 C3）：**唯一**的路由成员写入口。
     # 节奏 = 每小时一次、起点按 hostname 哈希错开到 0–59 分（`schedule=hourly_offset`）；
-    # 单轮每模型至多 add 1 + remove 1（`--max-add/--max-remove`）。先加后删、读回
-    # `route_effective`、删后 ≥2 可调度由 route_pin 内部保证；本层再套模式门
+    # 不设单轮增删条数额度（`--max-add/--max-remove` 已于 2026-12-13 删除）。先加后删、
+    # 读回 `route_effective`、删后 ≥2 可调度由 route_pin 内部保证；本层再套模式门
     # （`pool_mode != manual` → 不写）、429/503 退避与「写结果不明先读回」。
-    # ⚠ 前提：`DOTAI_A6_ROUTE_APPLY` 默认开启（设为 0 可急停）；本阶段受能力闸
-    # （`--max-add/--max-remove` 存在）与模式门（`pool_mode != manual` → 不写）保护，
-    # 跨机无需额外本地验收标记文件。
+    # ⚠ 前提：`DOTAI_A6_ROUTE_APPLY` 默认开启（设为 0 可急停）；本阶段受模式门
+    # （`pool_mode != manual` → 不写）保护，跨机无需额外本地验收标记文件。
     # `member_write: True` 表示它不进只读阶段的并发批，由 `members_decision()` 串行、显式触发。
     {"name": "route-members", "script": "scripts/a6api_route_pin.py",
-     "args": ["apply", "--allow-create", "--max-add", "1", "--max-remove", "1",
+     "args": ["apply", "--allow-create",
               "--demand-window", "21600"],
      "interval_s": NORMAL_ROUND_S, "schedule": "hourly_offset", "member_write": True,
      "timeout_s": 300},
@@ -532,28 +528,6 @@ def normal_round_due(state: dict, now_ts: float, host: str) -> bool:
     return normal_round_slot(now_ts, host) > normal_round_slot(last, host)
 
 
-def fast_repair_gate(members_state: dict, now_ts: float, models: Iterable[object]
-                     ) -> tuple[list[str], dict[str, int]]:
-    """每模型快速修复节流（≥`FAST_REPAIR_MIN_S`）：返回 (可修模型, {被挡模型: 剩余秒})。"""
-    repairs = (members_state or {}).get("models") or {}
-    allowed: list[str] = []
-    blocked: dict[str, int] = {}
-    seen: set[str] = set()
-    for model in models:
-        name = str(model or "").strip()
-        if not name or name in seen:
-            continue
-        seen.add(name)
-        rec = repairs.get(name) if isinstance(repairs, dict) else None
-        last = float(rec.get("last_repair_ts") or 0) if isinstance(rec, dict) else 0.0
-        remain = FAST_REPAIR_MIN_S - (now_ts - last)
-        if last > 0 and remain > 0:
-            blocked[name] = int(remain) + (1 if remain > int(remain) else 0)
-        else:
-            allowed.append(name)
-    return allowed, blocked
-
-
 _RETRY_AFTER_RE = re.compile(r"retry[-_ ]?after\W{0,4}(\d{1,5})", re.IGNORECASE)
 # 限流/上游不可用的识别标记。`429` 本身就是限流码；`503` 只在服务不可用语境下算，
 # 避免把日志里的渠道编号/毫秒数误判成限流（那会把下一轮写白白推迟）。
@@ -630,11 +604,10 @@ def record_write_outcome(members_state: dict, now_ts: float, entry: dict,
 
     - `rate_limited` → `retry_until = now + Retry-After`（缺省 300s），下一轮重算；
     - `ambiguous` → `readback_required`（下一轮先读回，doctor 可结清）；
-    - `ok` → 清退避/读回标记，并记下本轮修过的模型（`fast_repair_gate` 消费）。
+    - `ok` → 清退避/读回标记。
     """
     st = dict(members_state or {})
     kind = outcome or write_outcome_of(entry)
-    repairs = dict(st.get("models") or {})
     st["last_run_ts"] = int(now_ts)
     st["last_outcome"] = kind
     if kind == "rate_limited":
@@ -653,12 +626,6 @@ def record_write_outcome(members_state: dict, now_ts: float, entry: dict,
         st.pop("retry_after_s", None)
         st["readback_required"] = False
         st.pop("defer_reason", None)
-        if kind == "ok":
-            for model in models:
-                name = str(model or "").strip()
-                if name:
-                    repairs[name] = {"last_repair_ts": int(now_ts)}
-    st["models"] = repairs
     return st
 
 
@@ -1042,7 +1009,8 @@ def members_decision(state: dict, now_ts: float, *, apply_enabled: bool, due: bo
          点得到模型的 unknown/auto/证据过期只从 `models` 里剔除，其它模型照常；
       ④ 上一轮写结果不明 → `readback`（先读回：同一命令会先 GET 再决定写什么）；
       ⑤ 普通轮到点（每小时/错开起点，且无市场级证据问题）→ `scheduled`；
-      ⑥ 有可修的降级/空池模型且过 600s 节流 → `fast_repair`（`--models` 收窄）；
+      ⑥ 有可修的降级/空池模型且诊断证据较上次已成功修复更新 → `fast_repair`（`--models` 收窄；
+         同态证据去重防 60s 节拍反复空转，不设硬时间配额）；
          plan 的全局「证据不足」只挡普通轮，**不挡**这条可用性修复通道；
       ⑦ 否则 `not_due`（零写）。
     """
@@ -1050,12 +1018,21 @@ def members_decision(state: dict, now_ts: float, *, apply_enabled: bool, due: bo
     st = health_readback(st, health_entry, now_ts)
     gate = apply_gate(plan_entry, health_entry, now_ts)
     repair_candidates = [m for m in gate["repair_models"] if m not in gate["blocked"]]
-    allowed, throttled = fast_repair_gate(st, now_ts, repair_candidates)
+    evidence_ts = max(
+        int((plan_entry or {}).get("last_run_ts") or 0),
+        int((health_entry or {}).get("last_run_ts") or 0),
+    )
+    already_repaired_same_evidence = (
+        evidence_ts > 0
+        and st.get("last_outcome") == "ok"
+        and int(st.get("last_run_ts") or 0) >= evidence_ts
+    )
+    allowed = [] if already_repaired_same_evidence else list(repair_candidates)
     scope = list(gate["models"])          # 空 = 不收窄（仅在全局 manual 且无阻断时成立）
     if scope:
         allowed = [m for m in allowed if m in scope]
     decision: dict[str, Any] = {"run": False, "reason": "", "models": [],
-                                "blocked_models": {**gate["blocked"], **throttled},
+                                "blocked_models": dict(gate["blocked"]),
                                 "report": False, "gate": gate}
     if not apply_enabled:
         decision["reason"] = "apply_disabled"
@@ -1447,7 +1424,8 @@ def kill_switch_active(path: Path | None = None, now_ts: float | None = None) ->
     if not raw:
         return True, f"kill switch: {path}（无限期停用）"
     try:
-        until = datetime.datetime.fromisoformat(raw)
+        iso_raw = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        until = datetime.datetime.fromisoformat(iso_raw)
     except ValueError:
         return True, f"kill switch: {path}（内容不是 ISO 时间戳，按停用处理）"
     if until.tzinfo is None:
@@ -2163,7 +2141,7 @@ def render_table(packet: dict) -> str:
         lines.append(f"  members: {'run' if members.get('run') else 'skip'} "
                      f"{members.get('reason')}  models={members.get('models') or '-'}")
         if members.get("blocked_models"):
-            lines.append(f"    blocked(<{FAST_REPAIR_MIN_S}s): {members['blocked_models']}")
+            lines.append(f"    blocked: {members['blocked_models']}")
     return "\n".join(lines)
 
 

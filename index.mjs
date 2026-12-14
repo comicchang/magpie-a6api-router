@@ -789,7 +789,7 @@ function serve(port, options) {
             : ["--all-models"]
           const accountArgs = accountId ? ["--account", accountId] : []
           const result = await runPython(repo, "a6api_route_pin.py",
-            ["apply", ...scopeArgs, ...accountArgs, "--demand-window", "0", "--max-add", "8", "--max-remove", "8"],
+            ["apply", ...scopeArgs, ...accountArgs, "--demand-window", "0"],
             300_000, options)
           const exitCode = Number(result.code ?? 0)
           const applyError = result.error

@@ -1335,7 +1335,6 @@ PROMPT_INJECT_RATIO = 5
 PROMPT_INJECT_DEFAULT_BASELINE = 64
 PROMPT_INJECT_CONFIRM_HITS = 2       # 连续命中轮数才写平台
 PROMPT_INJECT_MAX_GAP_S = 86400      # 两次命中间隔上限，超时 hits 归 1
-PROMPT_INJECT_MAX_BLOCKS = 2         # 每轮写入上限（爆炸半径）
 PROMPT_INJECT_MAX_CONSEC_FAILURES = 2
 
 
@@ -1731,14 +1730,8 @@ def _cmd_prompt_inject_guard(args: argparse.Namespace) -> int:
         if applied and blocked_err is not None:
             failures += 1
         elif applied:
-            budget = max(0, int(getattr(args, "max_blocks", PROMPT_INJECT_MAX_BLOCKS)))
             consecutive = 0
             for item in plan["confirmed"]:
-                if budget <= 0:
-                    print(f"  ⚠ 达到本轮写入上限（{args.max_blocks}），"
-                          "剩余确认渠道下轮继续", file=sys.stderr)
-                    break
-                budget -= 1
                 reason = encode_prompt_inject_reason(ts=now, tokens=item["prompt_tokens"])
                 if _write("禁用注入渠道失败", block_channel, item["channel_id"],
                           item["model"], base=base, sess=sess, uid=uid, reason=reason):
@@ -1847,8 +1840,6 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"渠道快照路径（默认 {rp.DEFAULT_CHANNELS}）")
     pg.add_argument("--obs-dir", default=str(DEFAULT_OBS_DIR),
                     help=f"真实流量 observations 目录（默认 {DEFAULT_OBS_DIR}）")
-    pg.add_argument("--max-blocks", type=int, default=PROMPT_INJECT_MAX_BLOCKS,
-                    help=f"本轮最多写入条数（默认 {PROMPT_INJECT_MAX_BLOCKS}）")
     pg.set_defaults(func=_cmd_prompt_inject_guard)
     args = parser.parse_args(argv)
     return args.func(args)

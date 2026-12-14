@@ -89,7 +89,6 @@ from .catalog_publish import (
 
 POOL_TARGET_MIN = 3        # 可选路 <3 ⇒ pool_thin:<n>
 POOL_TARGET_N = 8          # 基准池宽 = top N（用户裁定 2026-11-20：取 top N 左右）
-POOL_TARGET_MAX = 12       # 相似价格整段纳入后的硬上限
 POOL_RANGE_BAND = 0.10     # 范围阈值：成本 ≤ top N 价 ×(1+10%) ⇒ 视作「相似价格」全部包进
 CACHE_MIN_SAMPLES = 20     # 同渠道 24h 实测缓存证据最少样本
 # 内网公司站：没有站方余额读数面，价格只由 registry（models.yml）权威锚声明——
@@ -136,16 +135,6 @@ def _scenario_tier(station_id, env) -> int:
         return order.index(str(station_id))
     except ValueError:
         return len(order)
-# 不透明目标的可计费尝试上限**证据来源** = 平台计费日志自报的 `attempt_count`
-# （`<state-dir>/charge_snapshot.json` 的 `stations.a6api.rows[].other`，JSON 字符串）。
-# 窗口 30 天：attempt 语义是平台的稳定行为，快照又由用户显式导入——7 天窗口会在两次
-# 导入间隔里让 A6API 无谓退回 observable_only。上限只接受 1..8 的整数（再大不是「重试」，
-# 宁可标未证，也不把异常值当证据）。注意：该值只作**可选中性证据与报告面**，不参与
-# 预留预算乘子（用户裁定：预算按单次最坏价算；池宽按价格分布自适应，夹在 [3, 10]）。
-A6API_ATTEMPT_WINDOW_S = 30 * 86_400.0
-A6API_ATTEMPT_MIN_ROWS = 20      # 有效样本下限（只数带合法 attempt_count 的行）
-A6API_ATTEMPT_BOUND_MAX = 8      # 合理性上限（含）：1..8 之外的尝试次数不是可信证据
-CHARGE_SNAPSHOT_NAME = "charge_snapshot.json"
 
 # 评分权重唯一真源 = channel_ranker.DEFAULT_WEIGHTS（.50 cost + .10 cache + .35 stability
 # + .05 speed）；本模块不另立权重，也不做跨模型比分数。
@@ -183,16 +172,6 @@ def _num(value) -> float | None:
         return None
     number = float(value)
     return number if math.isfinite(number) else None
-
-
-def _valid_attempt_bound(value) -> int | None:
-    """可计费尝试上限的合理区间：1..8 的整数；其余一律 None。
-
-    发布面与网关各自校验同一区间；越界值不截断到边界（否则异常值会被伪装成证据）。
-    """
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if 1 <= value <= A6API_ATTEMPT_BOUND_MAX else None
 
 
 def _ceil_micros(usd_per_million) -> int | None:
@@ -876,13 +855,10 @@ def collect_inputs(*, now=None, env: str | None = None, models_doc: dict | None 
                 quota=None, relay=relay_state(sid, wire, canonical),
                 blocked=_blocked_reasons(denylist, canonical)))
 
-    # A6API 不透明路的尝试上限证据（平台计费日志）：算**一次**给所有模型复用——
-    # attempt 是平台行为，不随模型变化；缺快照/样本不足 ⇒ 未证（不臆造界）。
-    attempt = _a6api_attempt_evidence(state_dir, now_ts)
     # 诊断面（推荐/平台合格/计费上限）只吃有渠道身份的行：挂牌行会让 rank_channels 抛
     # KeyError（见 `_identity_channel_rows`）。漂移面照旧看全量（挂牌行也带 official_price）。
     a6api_diag = _a6api_diagnostics(rankable_rows, doc, fb, hits, denylist, peak_profile,
-                                    notes, attempt=attempt)
+                                    notes)
     rows.extend(_a6api_rows(a6api_diag, doc, fb, quality_for, balance_map, relay_state,
                             denylist))
 
@@ -944,64 +920,12 @@ def _drift_archive(models_doc, root) -> list[dict]:
 
 
 
-def _a6api_attempt_evidence(state_dir, now_ts) -> dict:
-    """平台自报的可计费尝试上限（不透明池 bound 的另一半：价目上限 ∧ 尝试上限）。
-
-    证据 = charge_snapshot.json 的 stations.a6api.rows[].other.attempt_count。窗口 30 天按
-    行自身 created_at；有效样本 ≥20 行；bound = 窗口内最大值（1..8）。缺字段/不可解析/
-    越界/无法归窗的行进 missing，绝不替缺失行补 1。每次构建都重算，旧证据随 TTL 退化。
-    无快照/样本不足/全读不出 ⇒ 未证（attempt_bound=None + gap），只能 observable_only。
-    """
-    path = Path(ledger_state_dir(state_dir)) / CHARGE_SNAPSHOT_NAME
-    doc = _load_json(path)
-    stations = doc.get("stations") if isinstance(doc, dict) else None
-    station = stations.get(A6API_STATION) if isinstance(stations, dict) else None
-    rows = station.get("rows") if isinstance(station, dict) else None
-    counts: list[int] = []
-    missing = 0
-    latest = None
-    for raw in rows if isinstance(rows, list) else ():
-        if not isinstance(raw, dict):
-            continue
-        created = _parse_ts(raw.get("created_at"))
-        if created is not None and (created > now_ts
-                                    or (now_ts - created) > A6API_ATTEMPT_WINDOW_S):
-            continue                      # 窗口外：整行忽略（不是本窗口的证据）
-        other = raw.get("other")
-        if isinstance(other, str):
-            try:
-                other = json.loads(other)
-            except (TypeError, ValueError):
-                other = None
-        count = _valid_attempt_bound(other.get("attempt_count")) \
-            if isinstance(other, dict) else None
-        if count is None or created is None:
-            # 缺 attempt_count / 值不可信 / 无时间戳（无法归窗）：记 missing，不参与 max。
-            missing += 1
-            continue
-        counts.append(count)
-        if latest is None or created > latest:
-            latest = created
-    at = _iso(latest)
-    if len(counts) < A6API_ATTEMPT_MIN_ROWS:
-        return {"attempt_bound": None, "rows": len(counts), "missing": missing,
-                "at": at, "evidence": None,
-                "gap": "opaque_platform_attempt_bound_unproven"}
-    bound = max(counts)
-    return {"attempt_bound": bound, "rows": len(counts), "missing": missing, "at": at,
-            "evidence": "platform_usage_log:attempts_max={0};rows={1};missing={2};at={3}"
-                        .format(bound, len(counts), missing, at),
-            "gap": None}
-
-
 def _a6api_diagnostics(channel_rows, models_doc, fallback, hits, denylist,
-                       peak_profile, notes, attempt=None) -> dict:
+                       peak_profile, notes) -> dict:
     """A6API 逐模型三宽度诊断：推荐（我方 ≤10 ID）/ 平台合格（derive_pool_gates）。
 
     只读预览，绝不写平台；推荐面复用 rank_pin_candidates、合格集复用 derive_pool_gates。
-    attempt 是全模型共用一次的计费日志证据；未注入按未证处理，绝不臆造上界。
     """
-    attempt = attempt if isinstance(attempt, dict) else {}
     try:
         from . import a6api_pool_gates as route_pin
     except (ImportError, ValueError) as exc:   # pragma: no cover - 缺模块时降级为「无证据」
@@ -1010,19 +934,14 @@ def _a6api_diagnostics(channel_rows, models_doc, fallback, hits, denylist,
     profile = peak_profile if peak_profile is not None else None
     # 决议 A7（2026-11-27 会诊）：不再从文件加载峰谷画像——价格判定恒当前挂牌价；
     # peak 画像数据管道已删除，仅兼容外部注入参数（Step B 观察期后再清理参数链）。
-    # 注册面恒参与诊断：渠道快照缺失时模型仍必须有**一条**不透明路（上限未证 ⇒
-    # observable_only + opaque_bound_unproven），绝不能因为「没有渠道行」就凭空消失。
+    # 注册面恒参与诊断：渠道快照缺失时模型仍必须有**一条**不透明路（不设证据门槛），
+    # 绝不能因为「没有渠道行」就凭空消失。
     providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
     block = providers.get("A6API") if isinstance(providers, dict) else None
     registered = {str(m["id"]) for m in (block or {}).get("models") or []
                   if isinstance(m, dict) and m.get("id")} if isinstance(block, dict) else set()
     models = sorted({_text(r.get("model_name")) for r in channel_rows} - {None} | registered)
     out: dict[str, dict] = {}
-    # 尝试上限证据 = 平台计费日志的自报 `attempt_count`（见 `_a6api_attempt_evidence`）。
-    # 未证时 attempt_bound=None、gap 外显，该路由只能 observable_only；证出时按实测最大值
-    # 做预算乘子。注入值再过一次区间校验：证据面与读方共用 `_valid_attempt_bound`。
-    bound = _valid_attempt_bound(attempt.get("attempt_bound"))
-    gate_gap = attempt.get("gap") or "opaque_platform_attempt_bound_unproven"
     for model in models:
         banned = short_context_excluded(model)
         selection = route_pin.rank_pin_candidates(channel_rows, model,
@@ -1035,17 +954,13 @@ def _a6api_diagnostics(channel_rows, models_doc, fallback, hits, denylist,
         ceiling = _a6api_ceiling(channel_rows, model, candidates=candidates,
                                  platform_eligible=platform, peak_profile=profile,
                                  route_pin=route_pin)
-        out[model] = {"recommended": [int(c["channel_id"]) for c in candidates[:POOL_TARGET_MAX]],
+        out[model] = {"recommended": [int(c["channel_id"]) for c in candidates],
                       "platform_eligible": platform if gate else None,
                       "platform_gate": ({k: gate.get(k) for k in
                                          ("max_ratio", "min_cache_hit_rate_bps", "count")}
                                         if gate else None),
                       "platform_reason": None if gate else "platform_gate_not_derivable",
                       "local_selectable": None,   # build_catalog 回填
-                      "attempt_bound": bound,
-                      "attempt_bound_proven": bound is not None,
-                      "attempt_bound_evidence": attempt.get("evidence"),
-                      "bound_gap": None if bound is not None else gate_gap,
                       "ceiling": ceiling.get("tariff"),
                       "ceiling_channels": ceiling.get("channels", 0),
                       "excluded": selection.get("excluded") or []}
@@ -1102,24 +1017,9 @@ def _a6api_ceiling(channel_rows, model, *, candidates, platform_eligible, peak_p
     return {"tariff": tariff, "channels": used, "basis": basis}
 
 
-def _opaque_bound_proven(diag: dict) -> bool:
-    """不透明路的「可计费上限已证」= 价目上限 ∧ 平台内可计费尝试上限。
-
-    尝试上限必须同时有合法值（1..8 整数）与 attempt_bound_proven 标记（同源产出）；缺一
-    即不算，_gate_membership 会打 opaque_bound_unproven，该行只能 observable_only。
-    """
-    return (bool(diag.get("ceiling"))
-            and diag.get("attempt_bound_proven") is True
-            and _valid_attempt_bound(diag.get("attempt_bound")) is not None)
-
-
 def _a6api_rows(diagnostics, models_doc, fallback, quality_for, balance_map,
                 relay_state, denylist) -> list[dict]:
-    """A6API 不透明目标 → 每 canonical model 一条证据行（no-pin，单目标）。
-
-    未证 ⇒ 只能 observable_only，A6API 只 shadow 不 enforce；证出 ⇒ 发布 route 带
-    attempt_bound（预算乘子），未证写 null（绝不用常量 1 冒充）。
-    """
+    """A6API 不透明目标 → 每 canonical model 一条证据行（no-pin，单目标）。"""
     rows: list[dict] = []
     providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
     block = providers.get("A6API")
@@ -1143,9 +1043,7 @@ def _a6api_rows(diagnostics, models_doc, fallback, quality_for, balance_map,
             quality=quality_for(A6API_STATION, "A6API", model),
             cache={"hit_rate": None, "samples": 0, "at": None},
             quota=None, relay=relay_state(A6API_STATION, model, model),
-            blocked=_blocked_reasons(denylist, model),
-            attempt_bound=diag.get("attempt_bound"),
-            bound_proven=_opaque_bound_proven(diag)))
+            blocked=_blocked_reasons(denylist, model)))
     return rows
 
 
@@ -1558,10 +1456,6 @@ def _gate_membership(route: dict, row: dict, *, hard, soft, gap) -> None:
             _add_reason(hard, "relay_coverage_false")
         elif relay is None:
             _add_reason(gap, "relay_coverage_missing")
-        if route["control"] == CONTROL_OPAQUE and row.get("bound_proven") is not True:
-            # 未证 = 价目上限缺失 **或** 平台可计费尝试上限缺失（后者的证据源是
-            # `charge_snapshot.json` 的 `attempt_count`，见 `_a6api_attempt_evidence`）。
-            _add_reason(gap, "opaque_bound_unproven")
         return
     if row.get("entitlement") is not True:
         _add_reason(soft, "no_model_entitlement_evidence")
@@ -1654,10 +1548,6 @@ def _entry(row: dict, *, now: float, policy: dict, required: dict,
     raw_caps = row.get("capabilities") if isinstance(row.get("capabilities"), dict) else {}
     control = row.get("control") if row.get("control") in (CONTROL_ENDPOINT, CONTROL_OPAQUE) \
         else CONTROL_ENDPOINT
-    # 可计费尝试上限：可控单目标 = 派发实现的单发不变量（恒 1）；不透明池只认证据行的
-    # `attempt_bound`（平台计费日志最大值，未证 = None）。这里不再补 1：未知就是未知。
-    attempt_bound = _valid_attempt_bound(row.get("attempt_bound")) \
-        if control == CONTROL_OPAQUE else 1
     canonical = _text(row.get("canonical_model")) or "unknown"
     route = {
         "route_id": row.get("route_id") or route_id_for(
@@ -1675,7 +1565,6 @@ def _entry(row: dict, *, now: float, policy: dict, required: dict,
         "billing_kind": row.get("billing_kind") if row.get("billing_kind") in
         (BILLING_METERED, BILLING_SUBSCRIPTION) else BILLING_METERED,
         "control": control,
-        "attempt_bound": attempt_bound,
         "capabilities": {"context_window": int(raw_caps.get("context_window") or 0)
                          if isinstance(raw_caps.get("context_window"), (int, float))
                          and not isinstance(raw_caps.get("context_window"), bool) else 0,
@@ -1752,7 +1641,7 @@ def _class_key(entry: dict) -> tuple:
 
 def _adaptive_width(costs: list[float]) -> int:
     """top N + 范围阈值定池宽：取最低 N 条为基准，再把价格在第 N 条 ×(1+band) 以内的
-    合格报价一并纳入（同价段整段展开而非被 N 截断），再按硬上限截断。
+    合格报价一并纳入（同价段整段展开而非被 N 截断），不设宽度硬上限。
 
     绝不为凑数纳入超过阈值的贵路；调用方按「场景分层 → 评分」排序取前 width 条。
     """
@@ -1761,12 +1650,12 @@ def _adaptive_width(costs: list[float]) -> int:
         return 0
     if len(top) <= POOL_TARGET_MIN:
         return len(top)
-    base = min(POOL_TARGET_N, POOL_TARGET_MAX, len(top))
+    base = min(POOL_TARGET_N, len(top))
     boundary = top[base - 1]
     limit = boundary * (1.0 + POOL_RANGE_BAND)
     limit += abs(limit) * 1e-9      # 浮点安全：阈值边界本身必须可含
     width = sum(1 for c in top if c <= limit)
-    return max(POOL_TARGET_MIN, min(width, POOL_TARGET_MAX))
+    return max(POOL_TARGET_MIN, width)
 
 
 def _quantile(sorted_values: list[float], q: float) -> float:

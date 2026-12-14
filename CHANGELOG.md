@@ -1,5 +1,31 @@
 # Changelog
 
+## [Unreleased] - 2026-12-13
+
+### Removed
+
+- **Self-imposed rate limits, deleted at the mechanism level (not re-tuned).** Nothing in this list ever came from the user's spec (`docs/REDBOOK.md` §5.4 bans exactly this class of gate). Constants that were previously retuned to `999`/`0` are gone, together with their plumbing:
+  - Daily action budget and the 24h success cooldown in `billing_autopilot` (`BUDGET_PER_MODEL_PER_DAY`, `BUDGET_GLOBAL_PER_DAY`, `SWITCH_SUCCESS_COOLDOWN_S`, the counters behind them, and the `budget=` argument of `execute_l1` / `execute_switches`).
+  - Layered-policy keys `ordinary_per_route_day` / `ordinary_global_day` (defaults, registration list, parser, fallback profile JSON).
+  - Canary quotas: `DEFAULT_CANARY_*`, `BudgetLedger.canary_available()` / `canary_failed()` (only `record_canary()` evidence recording remains).
+  - Write throttle: `HARD_WRITE_MIN_INTERVAL_S`, `write_gate(hard=)`, `mark_hard_write()`, and the maintenance fast-repair gate `FAST_REPAIR_MIN_S` / `fast_repair_gate()`.
+  - Per-round member mutation caps: `plan_member_ops(max_add, max_remove)`, `reconcile_plan`'s cap arguments, the `--max-add` / `--max-remove` CLI flags, and the cold-pool `COLD_MAX_ADD` / `COLD_MAX_REMOVE`.
+  - Prompt-injection blast-radius cap: `PROMPT_INJECT_MAX_BLOCKS` and `--max-blocks`.
+  - Pool-shape caps: `POOL_TARGET_MAX` (catalog width hard cap), and the stale duplicate `POOL_TARGET_MIN = 5` in `cli/a6api_route_pin.py`. (`POOL_FUSE_MAX = 1` anti-sticky-bill fuse slot and `DEFAULT_MAX_PER_SUPPLIER = 2` multi-supplier soft resilience are kept as structural/HA protections, not rate limits.)
+  - `attempt_bound` evidence chain in `route_catalog` / `catalog_publish`: `A6API_ATTEMPT_*`, `_a6api_attempt_evidence`, `_opaque_bound_proven`, the published `attempt_bound` field, and the `opaque_bound_unproven` gap.
+
+### Changed
+
+- Pool width now has one source of truth (`channel_ranker.DEFAULT_TARGET_MIN/MAX`, floor 3 per the 2026-12-13 ruling) and no upper hard cap.
+- `reconcile_plan(allow_remove=...)` replaces the old `max_remove=0` way of disabling removals (per-model local scope, no cross-model bleed in batches).
+- `fast_repair` uses same-evidence deduplication instead of a fixed cooldown; L4 fallback circuit on overlay publish failure requires `consecutive_failures >= 2` to avoid single-transient trips.
+- Pure-stdlib Python 3.9+ compatibility: engine ships built-in `_yaml_compat` / `_toml_compat` fallback and Python 3.9 ISO-8601 `Z`-suffix handling, removing runtime dependency on PyYAML / `tomli` / Python 3.11+ `tomllib`.
+
+### Kept (platform-driven, not quotas)
+
+- 429/503 `Retry-After`, bounded short failure backoff, circuit publish backoff, same-tick idempotency/dedup, and the paid-route USD ledger.
+
+
 ## [0.3.5] - 2026-12-03
 
 ### Changed
