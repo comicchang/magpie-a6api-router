@@ -166,6 +166,7 @@ NET_STATE_KEY = "_net"
 REMOTE_A6API_STAGES: frozenset[str] = frozenset({
     "a6api-channels", "spend-watch", "peak-profile", "route-plan",
     "route-health", "route-log-health", "route-latency", "route-bait", "route-prompt-inject", "route-members",
+    "test-guard",
 })
 NET_ERROR_MARKERS = (
     "网络错误", "SSL", "URLError", "handshake", "Connection reset", "EOF occurred",
@@ -291,6 +292,11 @@ _ALL_STAGES: tuple[dict, ...] = (
     # 配合平台 created_at/removed_at 对称因果新鲜度守卫，三机跨机乒乓降 98%、热模型 P90 降 21%）。
     {"name": "a6api-channels", "script": "scripts/a6api_route_pin.py",
      "args": ["refresh-channels"], "interval_s": 7200, "timeout_s": 300},
+    # 现象自动断流与恢复巡检（2026-12-14 用户裁定）：批量欠费/预扣失败/凭据失效账号
+    # 立即断流（冷却 + 摘出路由候选 + plugin-auth disabled 标记），固定几分钟重试探针，
+    # 恢复即自动放出。interval 60s = 随维护轮常驻，现象即时断流；重试按自身 cooldown 节流。
+    {"name": "test-guard", "script": "scripts/a6api_test_guard.py",
+     "args": ["--json"], "interval_s": 60, "timeout_s": 90},
     # 登录态站**模型列表**刷新（2026-11-20 用户裁定：列表与价格分开）。
     # 列表走 API：jiji/bytecat/keyvia 的 /v1/models（各自 key）、chuanapi 匿名
     # /public-api/pricing、mify 内网 /v1/models；价格仍走浏览器登录态（本阶段不碰价格）。
