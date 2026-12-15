@@ -812,6 +812,24 @@ POOL_HARD_MAX = 8
 CACHE_SHRINK_MIN_SAMPLES = 30
 CACHE_SHRINK_PRIOR_N = 12.0
 CACHE_PRIOR_FALLBACK = 0.5
+# cache_read 字段缺失率惩罚（2026-12-15 事故）：成员渠道实测事件中缺 cache_read
+# 字段的占比直接乘进综合分 score（score *= 1 + PENALTY*missing_rate）。缺字段 =
+# 无缓存命中证据、按全价 input 计费；2026-12-15 plain served 面 110/1577 条
+# route_event 缺 cache_read（7.0%）且无任何成员行能被剔除——成员侧同类信号在
+# 本地账本 openai 事件里同样存在（当日 measured skipped.invalid_usage=89，此前
+# 整条丢弃）。0.5 系数：missing=1.0 → score ×1.5；missing=0.5 → ×1.25。
+# 与 measured hit 并存不双计：已按 0 命中计入实测 hit 的行不盖此章（见
+# a6api_measured_hits.overlay_cache_rates），盖章行是没有命中覆盖的成员。
+CACHE_MISSING_RATE_PENALTY = 0.5
+
+
+def _measured_missing_rate(row: Mapping[str, Any]) -> float:
+    """行内 `measured_cache_missing_rate` 章（0..1）；缺失/非法 → 0.0（中性，不猜）。"""
+    raw = row.get("measured_cache_missing_rate")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0.0
+    value = float(raw)
+    return value if math.isfinite(value) and 0.0 < value <= 1.0 else 0.0
 DEFAULT_NEAR_RATIO = 1.05    # 近分扩展带容差（供显式传 capacity 时使用）
 DEFAULT_CLIFF_RATIO = 1.50   # 相邻代差：后一名 ≥ 前一名 ×150% 在此截断
 DEFAULT_MAX_SPREAD = 1.60    # 相对常态基线的累计倍率上限（防平滑阶梯拉进 5× 垃圾）
@@ -1086,8 +1104,13 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
             cache_bonus = 1.0 - 0.15 * max(0.0, min(1.0, h))
             traffic_factor = _low_traffic_factor(_calls_24h_value(row), ref_calls)
             fail_penalty = _failure_penalty(success)
+            # 有效成本口径的缺失率惩罚：score 既已含 eff(h)（实测/宣称命中折算的
+            # 期望成本），再乘 (1+0.5*missing_rate) 把「cache_read 字段缺失率」
+            # 作为独立成本项（2026-12-15：plain 面缺字段 7.0%、成员侧同类事件
+            # 此前被整条丢弃）。无此章的行恒 ×1.0，旧排序不变。
+            missing_factor = 1.0 + CACHE_MISSING_RATE_PENALTY * _measured_missing_rate(row)
             score = (
-                (eff * cache_bonus) / max(0.01, success)
+                (eff * cache_bonus * missing_factor) / max(0.01, success)
                 * fail_penalty * ttft_factor * tps_factor * traffic_factor
             )
         if score != math.inf:

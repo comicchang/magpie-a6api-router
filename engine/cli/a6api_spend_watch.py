@@ -190,6 +190,13 @@ DEFAULT_THRESHOLDS = {
     # 单轮 P1 告警上限（2026-11-18 live 一轮 13 条：小样本 + 多渠道分裂把通知刷成墙）。
     # 超出的折叠为一条 kind=suppressed 汇总；P0 与 scan 完整性信号不受此闸约束。
     "max_p1_alerts": 5,
+    # served-drift（2026-12-15 事故）：平台按订阅模型（-1017）派发却实际服务 plain 模型，
+    # 份额过半且量足够 → 告警（key=served-drift:model）。分母=served 已知的条数，分子=不一致条数。
+    "served_drift_share": 0.5,
+    "served_drift_min_mismatch": 20,
+    # stale-price：picked 模型在 pool-prices.json 中缺失或观测超过此时长 → 告警（key=stale-price:model）。
+    # 26h：价格证据供给侧正常节奏为小时级，超 26h 必是断供而非慢。
+    "stale_price_max_age_h": 26,
 }
 
 # 402 价格保护签名（type5 失败行 content）；plan-only：不自动 unpin，仅提示人工执行 plan 命令
@@ -203,6 +210,8 @@ ALERTS_P0_KINDS = ("balance", "debt", "hourly", "daily")  # 资金即时风险=P
 P0_RENOTIFY_S = 4 * 3600  # P0 未解重发钟（初值需重放校准）
 P1_RENOTIFY_S = 7 * 86400  # P1 周摘要：同日同模型的结构性问题不逐日重发（2026-11-18 用户裁定）
 KILL_SWITCH_PATH = Path.home() / ".cache" / "dotai" / "a6api-spend-watch.disabled"
+BILLING_GUARD_DIR = Path.home() / ".local" / "share" / "dotai" / "billing-guard"
+POOL_PRICES_PATH = BILLING_GUARD_DIR / "pool-prices.json"
 
 # ---- 单轮 P1 上限（2026-11-18 live：一轮 13 条 + 同模型多渠道每轮换 key 绕过去重） ----
 # 折叠排序 = 严重度档（本表）→ 同档内按 alert["weight"]（扣费/次数/倍数等量级）降序。
@@ -214,8 +223,10 @@ P1_SEVERITY_RANK = {
     "peak": 5,      # 峰时溢价路由：钱此刻按 1.5–2× 计费，最可操作
     "drift": 4,     # 实付价 ≥ 健康渠道倍数（价锚漂移）
     "collapse": 3,  # 渠道级坍缩（命中塌 + 单位成本高）
+    "served-drift": 3,  # served 与订阅不一致过半（同坍缩档：钱在错的模型上烧）
     "scope": 3,     # 非我们模型的消耗（价锚/预算都不覆盖它，和坍缩同档）
     "cache": 2,     # 24h 命中低于池地板（结构性离池）
+    "stale-price": 1,  # 池价缺失/过期（结构性观察：价锚地基问题）
     "mix": 1,       # 单模型集中度
 }
 # 完整性/汇总信号永不折叠：截断外显、被折叠的汇总自身（保证幂等）。
@@ -828,6 +839,13 @@ def evaluate(
     if "day_start_ts" not in summary:
         summary["day_start_ts"] = 0  # 单测构造的 summary 无此键：分支①退化为不可判（宁缺勿滥）
     alerts.extend(_collapse_alerts(summary, market_by_model, thresholds))
+    # served-drift（行级面）：控制台行 other.served_model 与订阅模型不一致过半。
+    # 只判 picked/scope 模型：meta 路由（group/*）served 天然不同名，纳入必误报。
+    if rows:
+        _pairs = _served_pairs_from_rows(rows)
+        if scope_models is not None:
+            _pairs = {m: _pairs[m] for m in scope_models if m in _pairs}
+        alerts.extend(_served_drift_alerts_from_pairs(_pairs, thresholds))
     alerts.extend(_guard_alerts(summary.get("failure_rows") or [], market_by_model,
                                 first_seen=guard_first_seen))
     # 单轮 P1 上限（2026-11-18 噪声闸）：P0（balance/debt/hourly/daily）与完整性信号
@@ -1021,6 +1039,163 @@ def _collapse_alerts(summary: dict, market_by_model: dict[str, list[dict]], thre
             "weight": float(sum(h["reqs"] for h in hits)),
         })
     return alerts
+
+
+def _served_drift_alerts_from_pairs(pairs: dict, thresholds: dict) -> list[dict]:
+    """served-drift：requested（订阅/picked）与 served 不一致份额 > share 且不一致条数 ≥ 下限。
+
+    pairs：model → {served_name: count}（只计 served 已知的条数；未知绝不补 0 充当一致）。
+    2026-12-15 实证：billing 事件 model=deepseek-v4.1-flash-1017、route.served=
+    deepseek-v4.1-flash 占已知 served 的 73%（1577/2153），旧 cache/collapse 判据全漏。
+    """
+    share_thr = float(thresholds.get("served_drift_share", 0.5))
+    min_mismatch = int(thresholds.get("served_drift_min_mismatch", 20))
+    out: list[dict] = []
+    for model in sorted(pairs):
+        served_map = pairs.get(model) or {}
+        known = sum(int(c) for c in served_map.values())
+        mismatch = known - int(served_map.get(model, 0))
+        if known <= 0 or mismatch < min_mismatch:
+            continue
+        share = mismatch / known
+        if share <= share_thr:
+            continue
+        top_served, top_count = max(
+            ((s, int(c)) for s, c in served_map.items() if s != model),
+            key=lambda kv: kv[1], default=("", 0))
+        out.append({
+            "kind": "served-drift",
+            "key": f"served-drift:{model}",
+            "msg": (f"{model} 实际服务漂移：served={top_served} 占 {top_count}/{known} 条"
+                    f"（不一致共 {mismatch} 条，份额 {share:.0%} > {share_thr:.0%}，"
+                    f"且 ≥ {min_mismatch} 条）——订阅模型与实际服务模型不一致"),
+            "weight": float(mismatch),
+        })
+    return out
+
+
+def _served_pairs_from_rows(rows: list[dict]) -> dict[str, dict[str, int]]:
+    """控制台账单行 → (model_name, other.served_model) 计数（同 billing_guard.py:825 口径）。"""
+    pairs: dict[str, dict[str, int]] = {}
+    for row in rows or []:
+        if int(row.get("type") or 0) != 2:
+            continue
+        model = str(row.get("model_name") or "")
+        if not model:
+            continue
+        other = parse_other(row)
+        served = other.get("served_model", other.get("actual_model"))
+        if not served:
+            continue
+        bucket = pairs.setdefault(model, {})
+        bucket[str(served)] = bucket.get(str(served), 0) + 1
+    return pairs
+
+
+def _served_pairs_from_billing_events(paths: list[Path], since_ts: int) -> dict[str, dict[str, int]]:
+    """billing-guard events-YYYY-MM-DD.jsonl → (model, route.served) 计数。
+
+    实测结构（2026-12-15）：顶层 model + route.served（缺失时 route.attempts 末次 served）；
+    文件缺失/坏行直接跳过（该检查是附加证据面，不拖垮主巡检）。
+    """
+    pairs: dict[str, dict[str, int]] = {}
+    for path in paths:
+        try:
+            fh = path.open(encoding="utf-8")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                occurred = str(rec.get("occurred_at") or "")
+                if since_ts and occurred:
+                    try:
+                        ts = datetime.datetime.fromisoformat(
+                            occurred[:-1] + "+00:00" if occurred.endswith(("Z", "z")) else occurred)
+                        if ts.timestamp() < since_ts:
+                            continue
+                    except ValueError:
+                        pass
+                route = rec.get("route") if isinstance(rec.get("route"), dict) else {}
+                served = route.get("served")
+                if not served:
+                    attempts = route.get("attempts") or []
+                    for attempt in reversed(attempts):
+                        if isinstance(attempt, dict) and attempt.get("served"):
+                            served = attempt["served"]
+                            break
+                model = str(rec.get("model") or "")
+                if not model or not served:
+                    continue
+                bucket = pairs.setdefault(model, {})
+                bucket[str(served)] = bucket.get(str(served), 0) + 1
+    return pairs
+
+
+def _pool_price_entry(models: dict, model: str) -> dict | None:
+    """pool-prices.json 的 models 以 station 前缀键存储（实测全为 `a6api/<model>`）。"""
+    for key in (model, f"a6api/{model}"):
+        entry = models.get(key)
+        if isinstance(entry, dict):
+            return entry
+    return None
+
+
+def _stale_price_alerts(models: list[str], thresholds: dict, now_ts: int,
+                        path: Path | None = None) -> list[dict]:
+    """stale-price：picked 模型价格缺失，或观测时刻（observed_at/updated_at）超龄。
+
+    文件整体缺失/不可读 → 不判（无证据面 ≠ 全模型缺价，避免新机首跑刷屏）；
+    文件在而条目缺失/无 cost/超龄 → 逐模型告警，msg 带实际年龄 vs 阈值。
+    """
+    target = path if path is not None else POOL_PRICES_PATH
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    price_models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(price_models, dict):
+        return []
+    max_age_h = float(thresholds.get("stale_price_max_age_h", 26))
+    out: list[dict] = []
+    for model in models:
+        entry = _pool_price_entry(price_models, model)
+        cost = entry.get("cost") if isinstance(entry, dict) else None
+        if not isinstance(entry, dict) or not isinstance(cost, dict) or not cost.get("input"):
+            out.append({
+                "kind": "stale-price",
+                "key": f"stale-price:{model}",
+                "msg": f"{model} 在 pool-prices.json 中无价格条目（价格缺失 > 0h，阈值 {max_age_h:.0f}h）",
+                "weight": 1.0,
+            })
+            continue
+        stamp = entry.get("observed_at", entry.get("updated_at"))
+        ts: float | None = None
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+            ts = float(stamp)
+        elif isinstance(stamp, str) and stamp:
+            try:
+                ts = datetime.datetime.fromisoformat(
+                    stamp[:-1] + "+00:00" if stamp.endswith(("Z", "z")) else stamp).timestamp()
+            except ValueError:
+                ts = None
+        if ts is None:
+            continue  # 有价格但无时刻：不编造年龄
+        age_h = (now_ts - ts) / 3600.0
+        if age_h > max_age_h:
+            out.append({
+                "kind": "stale-price",
+                "key": f"stale-price:{model}",
+                "msg": (f"{model} 池价过期：观测年龄 {age_h:.1f}h > {max_age_h:.0f}h"
+                        f"（observed_at={int(ts)}，now={now_ts}）"),
+                "weight": float(age_h),
+            })
+    return out
 
 
 def _guard_alerts(failure_rows: list[dict], market_by_model: dict[str, list[dict]],
@@ -1466,6 +1641,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--collapse-market-hit-bps", type=float, default=DEFAULT_THRESHOLDS["collapse_market_hit_bps"],
                         help="collapse 分支③ 平台 24h 命中门槛（默认按模型取 route_pin 派生值）；"
                              "仍受 --collapse-min-reqs 请求数门约束")
+    parser.add_argument("--served-drift-share", type=float, default=DEFAULT_THRESHOLDS["served_drift_share"],
+                        help="served-drift：不一致份额阈值（默认 0.5，分母=served 已知条数）")
+    parser.add_argument("--served-drift-min-mismatch", type=int, default=DEFAULT_THRESHOLDS["served_drift_min_mismatch"],
+                        help="served-drift：不一致条数下限（默认 20）")
+    parser.add_argument("--stale-price-max-age-h", type=float, default=DEFAULT_THRESHOLDS["stale_price_max_age_h"],
+                        help="stale-price：pool-prices.json 观测超龄阈值小时（默认 26h）")
     parser.add_argument("--max-p1-alerts", type=int, default=DEFAULT_THRESHOLDS["max_p1_alerts"],
                         help="单轮 P1 告警上限（默认 5；超出的折叠为一条 suppressed 汇总，"
                              "P0 与 scan 完整性信号不受限）")
@@ -1529,6 +1710,9 @@ def main(argv: list[str] | None = None) -> int:
         "collapse_write_ratio": args.collapse_write_ratio,
         "collapse_market_hit_bps": args.collapse_market_hit_bps,
         "max_p1_alerts": args.max_p1_alerts,
+        "served_drift_share": args.served_drift_share,
+        "served_drift_min_mismatch": args.served_drift_min_mismatch,
+        "stale_price_max_age_h": args.stale_price_max_age_h,
     }
 
     now = datetime.datetime.now().astimezone()
@@ -1664,6 +1848,23 @@ def main(argv: list[str] | None = None) -> int:
             alerts = alerts + [_truncated_alert(
                 all_models=args.all_models, models=scope_models,
                 truncated_models=truncated_models, max_pages=args.model_max_pages)]
+        # served-drift（billing 事件面）+ stale-price（池价面）：复用同一 alerts 通道，
+        # 在 P1 上限收口前并入；与 evaluate 行级面同 key 时不重复（行级面已覆盖则留行级文案）。
+        _existing_keys = {str(a.get("key") or "") for a in alerts if isinstance(a, dict)}
+        _event_dates = {now.date(), now.date() - datetime.timedelta(days=1)}
+        _event_paths = [BILLING_GUARD_DIR / f"events-{d.isoformat()}.jsonl" for d in sorted(_event_dates)]
+        _billing_pairs = _served_pairs_from_billing_events(_event_paths, window_start)
+        _allowed_models = set(scope_models) | set(summary.get("by_model") or {})
+        _billing_pairs = {m: _billing_pairs[m] for m in _allowed_models if m in _billing_pairs}
+        for _a in _served_drift_alerts_from_pairs(_billing_pairs, thresholds):
+            if _a["key"] not in _existing_keys:
+                alerts.append(_a)
+                _existing_keys.add(_a["key"])
+        _picked_models = list(summary.get("by_model") or {}) or scope_models
+        for _a in _stale_price_alerts(_picked_models, thresholds, now_ts):
+            if _a["key"] not in _existing_keys:
+                alerts.append(_a)
+                _existing_keys.add(_a["key"])
         # 单轮 P1 上限统一在此收口（evaluate 内已跑过一次，此调用幂等）：tail 档的
         # 统一成本守卫同样受闸，scan 完整性信号与 P0 无论如何都不折叠。
         alerts = _apply_p1_cap(alerts, thresholds.get("max_p1_alerts"))

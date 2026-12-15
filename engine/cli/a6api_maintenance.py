@@ -1204,9 +1204,12 @@ def _summary_of(stage: str, stdout: str) -> dict:
     if not payload:
         return {"tail": tail}
     if stage == "spend-watch":
+        # msg/severity 必须保留（2026-12-15）：此前只留 key/kind，数值证据在编排层被剥掉，
+        # 完成包与用户可见面只剩 key、看不到「实际值 vs 阈值」——对齐 billing-guard 分支口径。
         alerts = payload.get("alerts") or []
-        return {"alerts": [{"key": a.get("key"), "kind": a.get("kind")} for a in alerts
-                           if isinstance(a, dict)][:20],
+        return {"alerts": [{"key": a.get("key"), "kind": a.get("kind"),
+                            "severity": a.get("severity"), "msg": a.get("msg")}
+                           for a in alerts if isinstance(a, dict)][:20],
                 "balance_usd": payload.get("balance_usd")}
     if stage == "peak-profile":
         return {"models": len((payload.get("models") or {})),
@@ -1688,6 +1691,53 @@ def _notify_user(title: str, message: str) -> bool:
     return mac_ok or tg_ok
 
 
+# spend-watch critical 口径（2026-12-15）：坍缩/缓存/余额/欠费 + served 漂移/池价过期。
+# 此前 spend-watch 告警只进完成包 alerts 且 msg 被 _summary_of 剥掉，无人类可见面；
+# 现在固定进 packet["spend_watch_critical"]、render_table 专节与 billing-guard/alerts-latest.json。
+SPEND_WATCH_CRITICAL_KINDS = ("collapse", "cache", "balance", "debt", "served-drift", "stale-price")
+SPEND_ALERTS_LATEST_PATH = Path.home() / ".local" / "share" / "dotai" / "billing-guard" / "alerts-latest.json"
+
+
+def spend_watch_critical_alerts(stages: Mapping[str, Mapping[str, Any]],
+                                state: Mapping[str, Any] | None = None) -> list[dict]:
+    """spend-watch critical 告警抽取：本轮阶段摘要优先，缺席时回落 state 上次摘要。"""
+    raw: Any = None
+    entry = stages.get("spend-watch") if isinstance(stages, Mapping) else None
+    if isinstance(entry, Mapping):
+        summary = entry.get("summary")
+        if isinstance(summary, Mapping):
+            raw = summary.get("alerts")
+    if raw is None and isinstance(state, Mapping):
+        prev = state.get("spend-watch")
+        if isinstance(prev, Mapping):
+            last = prev.get("last_summary")
+            if isinstance(last, Mapping):
+                raw = last.get("alerts")
+    out: list[dict] = []
+    for alert in raw or []:
+        if not isinstance(alert, Mapping):
+            continue
+        if str(alert.get("kind") or "") not in SPEND_WATCH_CRITICAL_KINDS:
+            continue
+        out.append({"key": alert.get("key"), "kind": alert.get("kind"),
+                    "severity": alert.get("severity"), "msg": alert.get("msg")})
+    return out
+
+
+def persist_spend_alerts_latest(alerts: list[dict], now_ts: float,
+                                path: Path | None = None) -> Path | None:
+    """billing-guard/alerts-latest.json：时间戳 + critical 条目（原子替换；写失败返回 None 不拖垮轮次）。"""
+    target = path if path is not None else SPEND_ALERTS_LATEST_PATH
+    payload = {"updated_at": _iso(now_ts), "alerts": alerts}
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        return None
+    return target
+
 BILLING_ALERT_NOTIFY_KEY = "_billing_alert_notify"
 BILLING_ALERT_NOTIFY_COOLDOWN_S = 3600
 
@@ -2113,6 +2163,10 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
         # 只要 state 中仍有未恢复的 error 阶段，顶层绝不报 healthy（至少 degraded，并在包内显式挂出 failed_stages）。
         if status == "healthy" and (failed_stages or active_models_error):
             status = "degraded"
+    # spend-watch critical 固定区块 + alerts-latest.json（2026-12-15 可见面）：
+    # 本轮没跑 spend-watch 时回落 state 上次摘要，文件仍刷新时间戳（无人看的问题在此收口）。
+    spend_critical = spend_watch_critical_alerts(stages, state)
+    spend_latest_path = persist_spend_alerts_latest(spend_critical, now_ts)
     packet = build_packet(
         run_id=run_id, started_at=started_at, status=status, stages=stages,
         alerts=alerts, apply_enabled=apply_enabled,
@@ -2127,6 +2181,8 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
             "active_models": active_models_list,
             "skipped_inactive_models": ctx["skipped_inactive_models"],
             "shared_cache": ctx["shared_cache"],
+            "spend_watch_critical": spend_critical,
+            "spend_alerts_latest": str(spend_latest_path) if spend_latest_path else None,
         },
     )
     append_completion(packet)
@@ -2162,6 +2218,11 @@ def render_table(packet: dict) -> str:
         lines.append(f"  alerts: {len(packet['alerts'])}")
         for alert in packet["alerts"][:10]:
             lines.append(f"    - {alert.get('kind')}: {alert.get('key')}")
+    if packet.get("spend_watch_critical"):
+        lines.append(f"  spend-watch critical: {len(packet['spend_watch_critical'])}")
+        for alert in packet["spend_watch_critical"]:
+            detail = str(alert.get("msg") or alert.get("key") or "")[:160]
+            lines.append(f"    ! {alert.get('kind')}: {detail}")
     members = packet.get("members") or {}
     if members:
         lines.append(f"  members: {'run' if members.get('run') else 'skip'} "

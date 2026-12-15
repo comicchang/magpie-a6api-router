@@ -52,15 +52,47 @@ def _measured_hit(measured, model, cid, claimed: float | None = None) -> float |
         return claimed if raw is None else number(raw, "measured_hit", maximum=1)
     return number(measured, "measured_hit", maximum=1)
 
+def _stamp_missing_rate(row: dict, model: str, missing_map: Any) -> dict | None:
+    """渠道级（精确 cid，绝不回退 model 级键 0）缺失率 → 成员行盖章副本；无证据 → None。"""
+    if not isinstance(missing_map, dict):
+        return None
+    scoped = missing_map.get(model)
+    if not isinstance(scoped, dict):
+        return None
+    cid = row.get("channel_id")
+    raw = scoped.get(cid) if isinstance(cid, int) and not isinstance(cid, bool) else None
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return None
+    rate = float(raw)
+    if not (0.0 < rate <= 1.0):
+        return None
+    item = dict(row)
+    item["measured_cache_missing_rate"] = rate
+    return item
+
 
 def overlay_cache_rates(rows: list[dict[str, Any]], model: str, measured) -> tuple[list[dict[str, Any]], set[int]]:
     """把 0..1 实测命中比例覆盖为统一算法使用的 bps 字段。
 
     返回 (覆盖后的行, 有实测证据的渠道集合)。没有实测证据的渠道原样保留
     （`None` 是「无证据」，不是「命中 0%」）。
+
+    `measured` 可为 hits dict、{model:{cid:hit}}，也可为 load_measured_hits /
+    measured_hit_evidence 的完整报告（自动解包 hits+missing）。完整报告下，
+    未获命中覆盖但有渠道级 cache_read 缺失率的成员行盖
+    `measured_cache_missing_rate` 章，供 ranker
+    有效成本惩罚与 channel_health 坍缩判定消费；已获命中覆盖的行不盖章
+    （缺失事件已按 0 命中计入 hit，避免双计）。model 级键 `0` 的缺失率
+    （平台聚合面，如 2026-12-15 served=plain 且 channel_id=None 的流量）
+    绝不盖到成员行——那不是任何成员渠道的证据。
     """
     if measured is None:
         return rows, set()
+    missing_map: Any = None
+    if isinstance(measured, dict) and isinstance(measured.get("hits"), dict) \
+            and any(k in measured for k in ("groups", "skipped", "min_events")):
+        missing_map = measured.get("missing") if isinstance(measured.get("missing"), dict) else None
+        measured = measured["hits"]
     out: list[dict[str, Any]] = []
     measured_cids: set[int] = set()
     for row in rows:
@@ -69,7 +101,8 @@ def overlay_cache_rates(rows: list[dict[str, Any]], model: str, measured) -> tup
             continue
         raw = _measured_hit(measured, model, row.get("channel_id"), None)  # type: ignore[arg-type]
         if not isinstance(raw, (int, float)) or isinstance(raw, bool):
-            out.append(row)
+            stamped = _stamp_missing_rate(row, model, missing_map)
+            out.append(stamped if stamped is not None else row)
             continue
         hit = float(raw)
         item = dict(row)
@@ -190,9 +223,17 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
             continue
         prompt = _event_tokens(usage.get("prompt"))
         cache_read = _event_tokens(usage.get("cache_read"))
-        if prompt is None or prompt <= 0 or cache_read is None or cache_read > prompt:
+        # 2026-12-15 事故口径：prompt 合法但 cache_read 字段缺失的事件不得整条丢弃。
+        # 此前走 invalid_usage 跳过（当日 load_measured_hits skipped.invalid_usage=89），
+        # 命中率只对「愿意报 cache_read 字段」的事件子集计算 → 系统性高估；且缺字段
+        # 本身无缓存证据，应按 0 命中上账（对应全价 input 计费，与 ranker cost_line
+        # 的 miss=全价口径一致）。cache_read>prompt 仍是真脏数据，照旧整条跳过。
+        if prompt is None or prompt <= 0 or (cache_read is not None and cache_read > prompt):
             skipped["invalid_usage"] += 1
             continue
+        missing_cache_read = cache_read is None
+        if missing_cache_read:
+            cache_read = 0
         charge = packet.get("charge")
         identity = (_event_text(charge.get("identity")) if isinstance(charge, dict)
                     else None) or _event_text(packet.get("event_id"))
@@ -207,12 +248,15 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
                                {"model": model, "channel_id": cid,
                                 "model_scope": "channel" if cid else "no_channel",
                                 "events": 0, "prompt_tokens": 0,
-                                "cache_read_tokens": 0})
+                                "cache_read_tokens": 0, "missing_cache_read": 0})
         group["events"] += 1
         group["prompt_tokens"] += prompt
         group["cache_read_tokens"] += cache_read
+        if missing_cache_read:
+            group["missing_cache_read"] += 1
     groups: list[dict] = []
     hits: dict[str, dict[int, float]] = {}
+    missing: dict[str, dict[int, float]] = {}
     for key in sorted(agg):
         group = agg[key]
         prompt = group["prompt_tokens"]
@@ -224,10 +268,15 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
             why = "no_prompt_tokens"
         else:
             hit = group["cache_read_tokens"] / prompt
-        groups.append({**group, "hit": hit, "why": why})
+        group = {**group, "hit": hit, "why": why,
+                 "missing_rate": (group["missing_cache_read"] / group["events"]
+                                  if group["events"] else 0.0)}
+        groups.append(group)
         if hit is not None:
             hits.setdefault(group["model"], {})[group["channel_id"]] = hit
-    return {"hits": hits, "groups": groups, "skipped": skipped,
+        if group["events"] >= min_events:
+            missing.setdefault(group["model"], {})[group["channel_id"]] = group["missing_rate"]
+    return {"hits": hits, "missing": missing, "groups": groups, "skipped": skipped,
             "min_events": int(min_events), "protocol": protocol, "station": station,
             "window_s": window, "since_ts": since_ts, "now_ts": now_ts}
 
@@ -239,7 +288,7 @@ def load_measured_hits(models=None, *, state_dir=None, routing_dir=None,
     """本地事件账本 → 实测命中证据（只读：零网络、零写盘、零探针）。"""
     now_ts = time.time() if now is None else float(now)
     since = now_ts - float(window_s)
-    report: dict = {"hits": {}, "groups": [], "skipped": {}, "notes": [],
+    report: dict = {"hits": {}, "missing": {}, "groups": [], "skipped": {}, "notes": [],
                     "window_s": float(window_s), "since_ts": since,
                     "min_events": int(min_events),
                     "protocol": MEASURED_HIT_PROTOCOL,
