@@ -38,18 +38,20 @@ def find_optional_repo_root(
 ) -> Path | None:
     """查找包含 profiles/components.json 的工作区根目录；独立运行找不到时返回 None。
 
-    优先级（当 `start is None` 时）：`MAGPIE_WORKSPACE` > `DOTAI_REPO` > 向上探测父目录。
-    当显式传入 `start` 时，仅从 `start` 向上探测以保持路径解析确定性。
+    优先级：`MAGPIE_WORKSPACE` > `DOTAI_REPO` > `start` 向上探测父目录。
+    环境变量显式指定（如独立部署契约）时**始终**优先于 start 探测：嵌套在宿主仓库内
+    的插件仓若探测会命中宿主根（含 scripts/setup.py），独立部署契约需要 DOTAI_REPO
+    直接指向插件仓根。生产宿主模式不设置该变量，行为不变。
     """
+    source = os.environ if env is None else env
+    for var in ("MAGPIE_WORKSPACE", "DOTAI_REPO"):
+        raw = (source.get(var) or "").strip()
+        if not raw:
+            continue
+        cand = Path(raw).expanduser().resolve()
+        if (cand / "profiles" / "components.json").is_file():
+            return cand
     if start is None:
-        source = os.environ if env is None else env
-        for var in ("MAGPIE_WORKSPACE", "DOTAI_REPO"):
-            raw = (source.get(var) or "").strip()
-            if not raw:
-                continue
-            cand = Path(raw).expanduser().resolve()
-            if (cand / "profiles" / "components.json").is_file():
-                return cand
         cur = Path(__file__).resolve()
     else:
         cur = Path(start).resolve()

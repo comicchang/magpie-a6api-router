@@ -40,12 +40,12 @@ DEFAULT_POLICY = {
 }
 
 ACTION_ORDER = ["alert", "rebuild_pool", "disable_channel", "supplier_block",
-                "role_swap", "station_swap", "breaker"]
+                "station_swap", "breaker"]
 
-EXECUTABLE_KINDS = ("rebuild_pool", "station_swap", "role_swap", "breaker")
+EXECUTABLE_KINDS = ("rebuild_pool", "station_swap", "breaker")
 FINDING_KINDS = ("alert", "disable_channel", "supplier_block")
 ACTION_KINDS = EXECUTABLE_KINDS + FINDING_KINDS
-SWITCH_KINDS = ("role_swap", "station_swap")     # 必须 locator + target
+SWITCH_KINDS = ("station_swap",)     # 必须 locator + target
 ACTION_SCOPES = ("channel", "supplier", "model", "station", "global")
 COST_BASES = ("settled", "estimated", "unknown")
 CHANNEL_SCOPES = ("channel", "supplier")         # 只允许 A6API 站内渠道/供货商
@@ -1572,12 +1572,6 @@ def validate_action(action, *, policy_revision=""):
             if not _self_hot_overlay_target(action, station_id=station_id,
                                             provider_id=provider_id, target=target):
                 raise ActionInvalid("switch_target_equals_source")
-    # 跨模型硬 deny（契约层兜底）：Oracle/reviewer/vision/private-code 绑定名永不换模型，
-    # 与是否被写进 policy.cross_model_allow 无关。
-    if kind == "role_swap" and model and _target(target) is not None \
-            and target["model"] != model \
-            and cross_model_block(_role_of(action.get("role"), locator)) is not None:
-        raise ActionInvalid("cross_model_role_denied")
     if kind == "breaker":
         if scope == "global":
             if "global" not in allowlist:
@@ -2299,82 +2293,6 @@ def _model_signal(verdicts, policy, context, model):
             return row
     return signals[0]
 
-def _ladder_models(verdicts, policy, context, now):
-    """L2 段：per-model role_swap；已执行且仍在冷却窗内 → 看 post_switch 双桶证据升级。"""
-    out = []
-    sw = _switches(verdicts)
-    models = sorted({e.get("model") for e in _all_entries(verdicts)
-                     if e.get("model") is not None})
-    for model in models:
-        picked = _model_signal(verdicts, policy, context, model)
-        if picked is None:
-            continue
-        station, reason, basis = picked
-        entries = _model_entries(verdicts, model, station)
-        key = "model:{0}".format(model)
-        rec = sw.get(key)
-        cursor = _model_cursor(verdicts, model, station)
-        provider = _action_provider(context, model, station, entries)
-        if _cooldown_active(rec, now, policy):
-            if rec.get("level") == "breaker":
-                continue  # 已跳闸且冷却窗内：不重复
-            node = _post_switch(context, rec.get("action_id"))
-            if _upgrade_ready(node, policy) and _model_evidence_ok(
-                    verdicts, policy, model, station):
-                action = _ladder_action(
-                    "breaker", "role_swap_ineffective", scope="model", model=model,
-                    station_id=station, provider_id=provider, cursor=cursor)
-                if action is not None:
-                    out.append(action)
-            else:
-                _mark_observation(rec, node)
-            continue
-        node = _target_node(context, policy, "model:{0}".format(model))
-        bindings = _bindings_table(context)
-        blocked_by = None
-        if bindings is None:
-            # 旧路径：locator 由 target 节点的 role 派生（未注入绑定真源时语义不变）
-            action = _ladder_action(
-                "role_swap", reason, scope="model", model=model, station_id=station,
-                provider_id=provider, basis=basis, cursor=cursor, target_node=node,
-                roles=policy.get("cross_model_roles") or ())
-            if action is None:
-                blocked_by = "no_legal_target"
-        else:
-            # 严格路径：role/locator **只能**取该模型的真实绑定（缺绑定先判，根因更准）；
-            # target 来自注入节点（只校验 provider/model）。role_swap 额外过硬 deny：
-            # 绑定名 oracle-/private-code-/reviewer/vision、订阅/未登记 provider 一律不出。
-            choice = select_binding(
-                bindings, model,
-                allow_roles=policy.get("cross_model_roles") or (),
-                prefer_roles=policy.get("cross_model_roles") or (),
-                cross_model=True,
-                provider_models=_ctx(context, "provider_models", default=None))
-            target = _target_only(node)
-            if choice is None:
-                # 有绑定但被硬 deny（cross_model_denied）≠ 根本没有绑定，blocked_by 分开
-                action = None
-                blocked_by = cross_denied_reason(
-                    bindings, model,
-                    provider_models=_ctx(context, "provider_models", default=None))
-            elif target is None:
-                action, blocked_by = None, "no_legal_target"
-            else:
-                action = _ladder_action(
-                    "role_swap", reason, scope="model", model=model, station_id=station,
-                    provider_id=provider, basis=basis, cursor=cursor,
-                    target=target, locator=choice["locator"], role=choice["role"])
-                if action is None:
-                    blocked_by = "action_invalid"
-        if action is None:
-            # 缺已登记替代 / 无真实绑定 / 动作非法：只告警，绝不编造 target/locator
-            out.append(_swap_unavailable(scope="model", sid=station, model=model,
-                                         provider=provider, cursor=cursor,
-                                         blocked_by=blocked_by))
-            continue
-        out.append(action)
-    return out
-
 def _ladder_stations(verdicts, policy, context, now):
     """L3 段：**按模型展开**的 station_swap（每受影响模型一条动作）。"""
     out = []
@@ -2480,11 +2398,10 @@ def _ladder_global_breaker(verdicts, policy, context, now):
                            cursor=cursor, allowlist=allow, refs=["global"])]
 
 def _ladder_actions(verdicts, policy, context, now):
-    """L2+L3+L4 阶梯动作汇总（context=None → 空列表：旧行为不变）。"""
+    """L2+L4 阶梯动作汇总（context=None → 空列表：旧行为不变）。"""
     if context is None:
         return []
-    return (_ladder_models(verdicts, policy, context, now)
-            + _ladder_stations(verdicts, policy, context, now)
+    return (_ladder_stations(verdicts, policy, context, now)
             + _ladder_global_breaker(verdicts, policy, context, now))
 
 def sort_actions(actions):

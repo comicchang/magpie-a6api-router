@@ -643,8 +643,8 @@ def rotate_bare_auth_slot(
     """切换后把 Magpie 裸槽 `a6api` 同步到目标账号（网关流量面）。
 
     状态文件只切本插件注册表；Magpie 网关按 plugin-auth 裸槽凭据发请求，不轮换
-    裸槽时 failover 只切运维面、存量流量仍走旧账号（2026-12-15 实锤：状态已在
-    comicchang、流量仍全在 default）。隔离与 load_accounts 同规则：未显式允许读
+    裸槽时 failover 只切运维面、存量流量仍走旧账号。隔离与 load_accounts 同规则：
+    未显式允许读
     plugin-auth 时绝不落盘。首次离开 default 时把原裸槽保留到 `a6api#default`，
     切回时据此还原；裸槽归属由加载器按 console uid 判别。返回是否实际改写。
     """

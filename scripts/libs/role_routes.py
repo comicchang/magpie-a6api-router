@@ -3,15 +3,13 @@
 `profiles/omp/roles.yml` 是「角色/agent → 模型绑定」的唯一真源（模型选择限制修复
 计划 §6）：顶层仅 `common` 与 `envs`，绑定映射以完整 locator 为键——
 
-- `modelRoles.<name>`：12 个 modelRoles 键（default/task/smol/slow/plan/commit/
-  vision/designer/tiny/title/librarian/advisor）；
-- `task.agentModelOverrides.<name>`：已知 agent 名（oracle-*、private-code-*、
-  reviewer、scout、task、librarian）；
+- `modelRoles.<name>`：任意角色名（如 default/task/smol/slow/plan/commit/vision/
+  designer/tiny/title/librarian/advisor/judge 等）；
+- `task.agentModelOverrides.<name>`：任意 agent 名（oracle-*、private-code-* 等）；
 
 值为现有 `Provider/model[:effort]` 字面串。`common` 只存四环境（home/work/
 worklite/wfh）等值的绑定；`envs.<env>` 只存真正随环境不同的绑定，合并时**优先于
-common**（冷换路把同环境覆盖写进 envs.<env>，值回落到 common 时删除该覆盖）；仅
-Home 存在的 `task.agentModelOverrides.task` 只写在 `envs.home`。
+common**（冷换路把同环境覆盖写进 envs.<env>，值回落到 common 时删除该覆盖）。
 
 本模块纯读、零写入、零网络；只读 roles.yml，不读取价格、prompt 或账单策略。
 校验失败一律显式抛错、绝不默认回退：
@@ -34,10 +32,8 @@ from scripts.libs import yaml_compat
 from scripts.libs.env_names import LOCATIONS
 
 __all__ = [
-    "AGENT_NAMES",
     "EFFORT_SUFFIXES",
     "ENVS",
-    "MODEL_ROLE_NAMES",
     "ROLES_RELPATH",
     "RoleRoutesError",
     "load_role_routes",
@@ -48,20 +44,6 @@ ROLES_RELPATH = "profiles/omp/roles.yml"
 
 #: 合法环境键（envs 子键与 load_role_routes 的 env 参数共用，与 env_names.LOCATIONS 同一集合）。
 ENVS = frozenset(LOCATIONS)
-
-#: 12 个 modelRoles 键（迁移前 config.*.yml 的 modelRoles 键集）。
-MODEL_ROLE_NAMES = frozenset({
-    "default", "task", "smol", "slow", "plan", "commit",
-    "vision", "designer", "tiny", "title", "librarian", "advisor",
-})
-
-#: task.agentModelOverrides 的已知 agent 名（迁移前 17 名，含 private-code 三项与仅 Home 的 task）。
-AGENT_NAMES = frozenset({
-    "oracle-sol", "reviewer", "oracle-sol-codex", "oracle-astra", "oracle-opus",
-    "oracle-fable", "oracle-gemini", "oracle-deepseek", "oracle-glm", "oracle-grok",
-    "oracle-kimi", "oracle-minimax", "private-code-explore", "private-code-develop", "private-code-oracle",
-    "scout", "task", "librarian",
-})
 
 #: effort 后缀词表——**与 OMP 消费端 schema 同集**（thinking.efforts 只接受这六项）：
 #: 角色值最终以 `MP/...:effort` 交给 OMP，`:none`/`:max-high` 这类词会让 OMP 报
@@ -111,19 +93,24 @@ def _check_duplicate_keys(text: str) -> None:
 
 
 def _validate_locator(locator: Any, where: str) -> None:
-    """完整 locator 只认 modelRoles.<12 键> / task.agentModelOverrides.<已知 agent 名>。"""
-    if isinstance(locator, str) and locator.startswith(_ROLE_PREFIX):
-        name = locator[len(_ROLE_PREFIX):]
-        known: frozenset[str] | None = MODEL_ROLE_NAMES
-    elif isinstance(locator, str) and locator.startswith(_OVERRIDE_PREFIX):
-        name = locator[len(_OVERRIDE_PREFIX):]
-        known = AGENT_NAMES
-    else:
-        name = ""
-        known = None
-    if known is None or name not in known:
+    """locator 必须是 modelRoles.<name> 或 task.agentModelOverrides.<name>（name 非空）。"""
+    name = ""
+    matched = False
+    if isinstance(locator, str):
+        for prefix in (_ROLE_PREFIX, _OVERRIDE_PREFIX):
+            if locator.startswith(prefix):
+                name = locator[len(prefix):]
+                matched = True
+                break
+    if (
+        not matched
+        or not name
+        or name != name.strip()
+        or ":" in name
+        or any(ch.isspace() for ch in name)
+    ):
         raise RoleRoutesError(
-            "{0}: 未知 locator: {1!r}（仅 modelRoles.<12 键> / task.agentModelOverrides.<已知 agent 名>）"
+            "{0}: 非法 locator: {1!r}（须为 modelRoles.<name> 或 task.agentModelOverrides.<name>）"
             .format(where, locator)
         )
 

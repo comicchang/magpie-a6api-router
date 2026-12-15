@@ -49,8 +49,8 @@ def _two_account_env(monkeypatch) -> None:
 def _plugin_auth(tmp_path, monkeypatch) -> Path:
     auth = tmp_path / "plugin-auth.json"
     auth.write_text(json.dumps({
-        "a6api": {"type": "api", "key": "sk-test-default-key-0001"},
-        "a6api#comicchang": {"type": "api", "key": "sk-test-comic-key-0002"},
+        "a6api": {"type": "api", "key": "sk-test-default-key-0001", "consoleUid": "1111"},
+        "a6api#comicchang": {"type": "api", "key": "sk-test-comic-key-0002", "consoleUid": "2222"},
     }))
     monkeypatch.setenv("DOTAI_A6API_PLUGIN_AUTH_FILE", str(auth))
     return auth
@@ -94,7 +94,8 @@ def test_cut_marks_cooldown_and_disables_plugin_slot(tmp_path, monkeypatch) -> N
     assert entry["cooldown_until"] == 100 + 300
     assert st["active_account"] == "comicchang"  # 自动晋升健康备选
     doc = json.loads(auth.read_text())
-    assert doc["a6api"]["disabled"] is True
+    assert doc["a6api#default"]["disabled"] is True
+    assert "disabled" not in doc["a6api"]
     assert "disabled" not in doc["a6api#comicchang"]
 
 
@@ -136,7 +137,9 @@ def test_probe_failing_keeps_cut_and_extends_timer(tmp_path, monkeypatch) -> Non
     entry = st["accounts"]["default"]
     assert entry["reason"].startswith("test_guard.")
     assert entry["cooldown_until"] == 101 + 300
-    assert json.loads(auth.read_text())["a6api"]["disabled"] is True
+    doc = json.loads(auth.read_text())
+    assert doc["a6api#default"]["disabled"] is True
+    assert "disabled" not in doc["a6api"]
 
 
 def test_cli_entrypoint_healthy_when_no_phenomenon(tmp_path, monkeypatch) -> None:

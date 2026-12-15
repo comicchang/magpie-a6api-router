@@ -52,7 +52,9 @@ def test_scope_reads_a6api_models_env(monkeypatch) -> None:
     assert scope.our_models() == ["model-a", "model-b"]
 
 
-def test_routing_policy_default_is_safe() -> None:
+def test_routing_policy_default_is_safe(monkeypatch) -> None:
+    # 嵌套在宿主仓库内时默认探测会命中宿主策略文件；独立部署契约 = 插件仓根策略。
+    monkeypatch.setenv("A6API_ROUTING_POLICY", str(REPO / "routing-policy.json"))
     policy = routing_policy.load_routing_policy()
     assert policy["short_context_channels"] == {}
     assert policy["cache_floors"]["*"]["canonical_floor_bps"] == 3000
@@ -77,7 +79,10 @@ def test_accounts_are_isolated_and_masked() -> None:
     assert "console-primary" not in json.dumps(summary)
 
 
-def test_maintenance_only_ships_present_stages() -> None:
+def test_maintenance_only_ships_present_stages(monkeypatch) -> None:
+    # 嵌套在宿主仓库内时向上探测会命中宿主根（scripts/setup.py），
+    # 独立部署契约 = 插件仓根（DOTAI_REPO）→ 宿主专属阶段被裁剪。
+    monkeypatch.setenv("DOTAI_REPO", str(REPO))
     import scripts.a6api_maintenance as maintenance
 
     names = [stage["name"] for stage in maintenance.STAGES]

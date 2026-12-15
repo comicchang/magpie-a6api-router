@@ -237,7 +237,7 @@ RUNWAY_P1_H = 24.0        # runway < 24h → P1（一天内将耗尽）
 RUNWAY_P0_H = 6.0         # runway < 6h → P0（半天内将耗尽）
 RUNWAY_CRITICAL_H = 1.0   # runway < 1h → 满级（与 gate 的 breaker_runway_h 同口径）
 EXIT_BY_STATUS = {"healthy": 0, "findings": 1, "error": 2, "disabled": 0, "busy": 0}
-SWITCH_KINDS = ("role_swap", "station_swap", "breaker")  # gate 的 L2/L3/L4 动作
+SWITCH_KINDS = ("station_swap", "breaker")  # gate 的 L2/L4 动作
 CACHE_ALERT_STATES = ("collapse", "incident", "chronic", "firing", "degraded")
 
 # §4.4 电路恢复闭环：relay（circuits.mjs）在 <stateDir> 下追加的真实请求观察账本。
@@ -1212,10 +1212,10 @@ def _wire_index(fallback: dict) -> dict:
 
 
 def binding_roles(repo_root: Path, env: str | None, fallback: dict | None = None) -> dict:
-    """当前 env 可写 config 的真实绑定 → {model: [{role,parent,provider,locator}]}。
+    """当前 env roles.yml 的只读绑定投影 → {model: [{role,parent,provider,locator}]}。
 
     只读投影（roles.yml common + envs.<base>，不写文件不跑 setup）；键按已登记别名归一，
-    同一绑定只登记一次；gate/autopilot 只从这里选 locator。
+    同一绑定只登记一次；gate/autopilot 仅用于归属模型与选择热 overlay 定位。
     """
     from .. import billing_switch
 
@@ -1225,8 +1225,6 @@ def binding_roles(repo_root: Path, env: str | None, fallback: dict | None = None
     out: dict = {}
     seen: dict = {}
     for _path, _rel, binding in billing_switch._iter_bindings(Path(repo_root), str(env)):
-        if not binding.get("writable"):
-            continue
         model = binding.get("model")
         provider = binding.get("provider")
         if not isinstance(model, str) or not model.strip() or not isinstance(provider, str):
@@ -1523,9 +1521,9 @@ def execute_switches(actions: list[dict], switch_fn, journal,
 
 
 def make_switch_fn(state_dir=None):
-    """生产切换执行器（billing_switch.make_switch_fn：改 repo 模板 + setup --quick）。
+    """生产切换执行器（billing_switch.make_switch_fn：仅写 circuits.json / hot-route.json）。
 
-    state_dir 必须与 runner 解析的一致，否则电路写去默认 HOME 路径、relay 读不到。
+    state_dir 必须与 runner 解析的一致，否则电路/热 overlay 写去默认 HOME 路径、relay 读不到。
     """
     from .. import billing_switch as billing_switch
 
@@ -5610,7 +5608,7 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
             "msg": (f"{len(cost_ambiguities)} 个站有同名模型多块不同价（该模型按 unknown 不计价）："
                     f"{names}"),
         })
-    # §4.3 绑定真源：当前 env 可写 config 的真实绑定（只读投影）→ 动作 locator 唯一来源。
+    # §4.3 绑定真源：当前 env roles.yml 的只读绑定投影 → 动作 locator 唯一来源。
     # 读不到 = 无绑定：gate 只会发 swap_unavailable（绝不按「角色名 == 模型」猜绑定）。
     binding_env = env_name or base_env
     if binding_env:
@@ -6297,7 +6295,7 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
             f"名单门投影写失败（不执行新写面、游标不推进）：{mirror}: {mirror_err}")
 
     # 分派（只执行 plan["actions"]）：rebuild_pool/disable_channel → L1 腿；
-    # role_swap/station_swap/breaker → 校验后交切换腿；proposed/deferred/refusals 只进包。
+    # station_swap(hot_route)/breaker → 校验后交切换腿；proposed/deferred/refusals 只进包。
     plan_actions = [a for a in (plan.get("actions") or []) if isinstance(a, dict)]
     l1_kinds = tuple(getattr(autopilot, "L1_KINDS", ("rebuild_pool", "disable_channel")))
     switch_kinds = tuple(getattr(autopilot, "SWITCH_KINDS", SWITCH_KINDS))

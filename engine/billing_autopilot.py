@@ -266,12 +266,12 @@ def plan_l1(verdicts, policy, now, topk: int = PIN_TOPK, context=None):
 #   global_allow: [station_id]                              # global 电路 allowlist
 #   env / env_base / policy_revision / now
 
-# 层序（§3.3 固定）：L0 观察 → L1 池 → L2 异站 → L3 跨模型 → L4 精确电路 → L5 拒绝
-LAYERS = ("L0_observe", "L1_pool", "L2_station_swap", "L3_role_swap",
+# 层序（§3.3）：L0 观察 → L1 池 → L2 异站 → L4 精确电路 → L5 拒绝（L3 role_swap 已删除）
+LAYERS = ("L0_observe", "L1_pool", "L2_station_swap",
           "L4_circuit_open", "L5_refuse")
 LAYER_RANK = {name: idx for idx, name in enumerate(LAYERS)}
 KIND_LAYER = {"rebuild_pool": "L1_pool", "station_swap": "L2_station_swap",
-              "role_swap": "L3_role_swap", "breaker": "L4_circuit_open"}
+              "breaker": "L4_circuit_open"}
 
 
 def _executable_kinds() -> tuple:
@@ -282,7 +282,7 @@ def _executable_kinds() -> tuple:
     """
     from . import billing_guard
     return tuple(getattr(billing_guard, "EXECUTABLE_KINDS",
-                         ("rebuild_pool", "station_swap", "role_swap", "breaker")))
+                         ("rebuild_pool", "station_swap", "breaker")))
 
 
 def _state_kind(state) -> str:
@@ -2014,9 +2014,6 @@ def resolve_targets(fallback, policy=None, binding_roles=None, provider_models=N
         return {}
     allowed_roles = [str(r) for r in (pol.get("cross_model_roles")
                                       or DEFAULT_LAYER_POLICY["cross_model_roles"])]
-    allow_table = pol.get("cross_model_allow")
-    if not isinstance(allow_table, dict):
-        allow_table = DEFAULT_LAYER_POLICY["cross_model_allow"]
     models_tbl = fallback.get("models") or {}
     stations_tbl = fallback.get("stations") or {}
     roles_tbl = fallback.get("roles") or {}
@@ -2039,30 +2036,15 @@ def resolve_targets(fallback, policy=None, binding_roles=None, provider_models=N
             return None
         return {"provider_id": provider, "model": target_model, "role": role}
 
-    def _resolve(model, role, *, exclude_station, provider=None, provider_models=None,
-                 denied=False):
+    def _resolve(model, role, *, exclude_station, provider=None, provider_models=None):
         alts = [a for a in list((models_tbl.get(model) or {}).get("alternates") or [])
                 + list((roles_tbl.get(role) or {}).get("alternates") or [])
                 if isinstance(a, dict)]
-        # 跨模型硬 deny：oracle-/private-code-/reviewer/vision 绑定名，或订阅/未登记
-        # provider 的绑定面 → ② 档整段不产（同模型异站不受影响，另有 proposal-only 规则）。
-        allowed_models = set() if denied else {
-            str(m) for m in (allow_table.get(role) or [])}
-        # ① 同模型 wire 等价异站优先（L2 层，必须 equivalent）
+        # 仅保留同模型 wire 等价异站（L2 station_swap）；跨模型 role_swap 已删除。
         for alt in alts:
             if _text(alt.get("model")) != model:
                 continue
             if _text(alt.get("semantics")) != "equivalent":
-                continue
-            node = _node(alt, role, exclude_station=exclude_station)
-            if node is not None:
-                return node
-        # ② allowlist 内的跨模型（L3 层：cross_model_allow 即显式授权，variant 可用）
-        for alt in alts:
-            target_model = _text(alt.get("model"))
-            if target_model is None or target_model == model:
-                continue
-            if target_model not in allowed_models:
                 continue
             node = _node(alt, role, exclude_station=exclude_station)
             if node is not None:
@@ -2074,10 +2056,8 @@ def resolve_targets(fallback, policy=None, binding_roles=None, provider_models=N
     for role, model, locator, provider in _source_bindings(roles_tbl, allowed_roles,
                                                            binding_roles):
         station_id = _primary_station(model, fallback)
-        denied = _cross_model_block(role, provider=provider,
-                                    provider_models=provider_models) is not None
         node = _resolve(model, role, exclude_station=station_id, provider=provider,
-                        provider_models=provider_models, denied=denied)
+                        provider_models=provider_models)
         if node is None:
             continue
         if locator is not None:
@@ -4685,31 +4665,9 @@ def _urgent_has_target(st, slot, *, now) -> dict:
     chosen, proposal, _notes = _choose_candidate(view, same, intent=intent,
                                                 cost_before=current["cost_usd"])
     evaluated = list(same)
-    if chosen is None and proposal is None:
-        # 无同模型目标才解析跨模型（与 L3 的判据同源）；拒绝原因仍要保留下来归因
-        allow_tbl = pol["cross_model_allow"]
-        allow_tbl = allow_tbl if isinstance(allow_tbl, dict) else {}
-        provider_models = _provider_models(ctx)
-        face_provider = {face["role"]: face.get("provider") for face in faces}
-        cross = []
-        for role in sorted({face["role"] for face in faces}):
-            if _cross_model_block(role, provider=face_provider.get(role),
-                                  provider_models=provider_models) is not None:
-                continue
-            allowed = allow_tbl.get(role) or []
-            if not allowed:
-                continue
-            for alt in (((fallback.get("roles") or {}).get(role) or {})
-                        .get("alternates") or []):
-                if not isinstance(alt, dict) or _text(alt.get("model")) not in allowed:
-                    continue
-                cross.append(_target_candidate(
-                    view, alt, source_station=station, source_model=model,
-                    cross_model=True))
-        if cross:
-            evaluated = evaluated + cross
-            chosen, proposal, _notes = _choose_candidate(
-                view, cross, intent=intent, cost_before=current["cost_usd"])
+    if chosen is None:
+        # 无同模型目标：跨模型 role_swap 已删除，不再产跨模型目标。
+        pass
     if chosen is not None:
         # 预算只带诊断（`budget_note`），不改变「有没有合格目标」这个回答（2026-11-19 裁定）
         gate = _budget_gate(view, chosen)
@@ -5393,81 +5351,9 @@ def _plan_model(st, diag) -> dict:
         # 绝不自动跨模型（L3）、也绝不因缓存判据开 L4 电路（v5 实时闸是唯一锁）
         return _cache_deferred(None, "swap_unavailable")
 
-    # ---- L3：异模型（仅 policy.cross_model_allow 的普通 task）+ role allowlist
-    # 绑定名 = 跨模型的身份判据（agent 面不继承 parent）；硬 deny 先于 allowlist：
-    # oracle-/private-code-/reviewer/vision 与订阅/未登记 provider 面永不换模型。
-    cross = []
-    allow = pol["cross_model_allow"]
-    provider_models = _provider_models(ctx)
-    face_provider = {face["role"]: face.get("provider") for face in faces}
-    cross_roles = []
-    for role in roles:
-        if _cross_model_block(role, provider=face_provider.get(role),
-                              provider_models=provider_models) is not None:
-            decision["notes"].append("cross_model_denied:{0}".format(role))
-            continue
-        allowed = allow.get(role) or []
-        if not allowed:
-            continue
-        cross_roles.append(role)
-        for alt in (fallback.get("roles") or {}).get(role, {}).get("alternates") or []:
-            if not isinstance(alt, dict):
-                continue
-            if _text(alt.get("model")) not in allowed:
-                continue
-            cross.append(_target_candidate(st, alt, source_station=station,
-                                           source_model=model, cross_model=True))
-    chosen3, proposal3, notes3 = _choose_candidate(st, cross, intent=intent,
-                                                   cost_before=current["cost_usd"])
-    decision["notes"].extend(notes3)
-    if chosen3 is not None or proposal3 is not None:
-        cand = chosen3 or proposal3
-        budget = _budget_defers(cand)
-        target = {"provider_id": cand["provider_id"], "model": cand["model"]}
-        # 同 L2：不可比价格证据下跨模型换路同样只提案（追高/降质的依据不成立）；
-        # 预算不参与（2026-11-19 裁定），只随动作带 `budget_note`。
-        auto = (chosen3 is not None and not _auto_blocked_by_evidence(chosen3)
-                and traffic_ok)
-        if not traffic_ok and chosen3 is not None:
-            decision["notes"].append("overlay_paused_no_traffic")
-        acts, props = [], []
-        # 只对**同角色 allowlist 内**的绑定面产动议（跨模型身份判据；deny 名已在上段剔除）
-        cross_faces = [face for face in faces
-                       if face["role"] in cross_roles
-                       and _text(cand["model"]) in (allow.get(face["role"]) or [])]
-        selected, also = _select_faces(st, cross_faces)
-        for face in selected:
-            action = _make_action(
-                "role_swap", "model", station_id=station, provider_id=swap_provider,
-                model=model, role_locator=face["locator"], target=target,
-                reason=_layer_reason("role_swap", "rebuild_pool"),
-                evidence_refs=diag["evidence_refs"] + [cand["evidence_ref"]],
-                cost_before=current["cost_usd"], cost_after=cand["cost_usd"],
-                cost_basis="estimated", evidence_cursor=cursor,
-                policy_revision=st["revision"],
-                requires_human_confirm=not auto,
-                extra={"candidate": cand,
-                       "budget_reservation": budget["reservation"],
-                       "budget_note": budget.get("budget_note"),
-                       "also_locators": [f["locator"] for f in also]
-                       if face is selected[0] else []})
-            (acts if auto else props).append(action)
-        if acts:
-            decision["layer"] = "L3_role_swap"
-            decision["action"] = acts[0]
-            decision["extra_actions"] = acts[1:]
-            return decision
-        if props:
-            decision["layer"] = "L3_role_swap"
-            decision["proposal"] = props[0]
-            decision["extra_proposals"] = props[1:]
-            decision["notes"].append("proposal_only")
-            if incomparable_price is not None:
-                decision["notes"].append(
-                    "incomparable_price:{0}".format(incomparable_price))
-            return decision
+    # ---- L3：跨模型 role_swap 已删除（billing guard 不再改角色模型配置）
 
-    # ---- 紧急且预检已解析出合格目标：本 tick 的决定权在下游层（L1/L2/L3）。
+    # ---- 紧急且预检已解析出合格目标：本 tick 的决定权在下游层（L1/L2/L4）。
     # 正常路径不会停在这里（L2/L3 与预检同源，命中即产动作/提案并提前返回）；这是
     # **分叉保险**：一旦预检与层序的判据将来分叉，也绝不同 tick 又换路又熔断（一个路由
     # 每 tick 只有一个决定），更不把「已有合格目标」误读成「没有合格目标」去开电路。
@@ -5698,12 +5584,12 @@ def dedupe_request_reservations(ledger, items) -> dict:
 # 请求选择器对 `models` 内的**受管路由**拥有目标选择权。慢层 runner 只在**确认
 # enforce 读回**（mode="enforce" ∧ 文件新鲜）后跳过与该选择器重叠的自动
 # switch/overlay 动作，并把跳过显式记成 reason `request_selector_owned`（绝不静默）。
-# 慢层证据收集与电路动作**保持活跃**：本模块只摘 kind∈{station_swap, role_swap}
+# 慢层证据收集与电路动作**保持活跃**：本模块只摘 kind∈{station_swap}
 # （含它们携带的热 overlay 面），breaker/rebuild_pool 与全部 finding 原样保留。
 ROUTE_BALANCER_RUNTIME_NAME = "route-balancer-runtime.json"
 ROUTE_BALANCER_TTL_S = 600  # 契约：`started_at` 超 10min 视为 stale（不得据此跳过）
 ROUTE_BALANCER_MODES = ("off", "shadow", "enforce")
-REQUEST_SELECTOR_OWNED_KINDS = ("station_swap", "role_swap")
+REQUEST_SELECTOR_OWNED_KINDS = ("station_swap",)
 REQUEST_SELECTOR_OWNED_REASON = "request_selector_owned"
 
 def selector_state_dir(context=None):
@@ -6182,7 +6068,7 @@ def plan_layers(verdicts, policy=None, now=0, context=None, *,
     if not _capabilities_declared(ctx):
         screened = sorted({str(a.get("model")) for a in
                            plan["actions"] + plan["proposed"]
-                           if a.get("kind") in ("station_swap", "role_swap")})
+                           if a.get("kind") == "station_swap"})
         if screened:
             plan["findings"].append({
                 "layer": "L0_observe", "kind": "capability", "scope": "model",
@@ -6679,12 +6565,12 @@ def revert(entry, applier, journal=None, prune=True, now=None):
     return rec
 
 
-# L2/L3/L4（role_swap/station_swap/breaker）执行面：与 L1 同构的预算闸/幂等/
+# L2/L4（station_swap/breaker）执行面：与 L1 同构的预算闸/幂等/
 # 回滚/审计，只是执行器换成 switch_fn（生产 = billing_switch.make_switch_fn，
-# 零网络：改 repo 模板 + 调 setup + 读回）。决策面仍是 gate（本模块不产判据）。
+# 零网络：电路/热 overlay）。决策面仍是 gate（本模块不产判据）。
 
 # switch 下放面（自动执行）；其余 kind 一律原样进 journal 待人工
-SWITCH_KINDS = ("role_swap", "station_swap", "breaker")
+SWITCH_KINDS = ("station_swap", "breaker")
 
 # 热 overlay 面（契约 §3.3）：`surface="hot_route"` 的动作改的是 hot-route.json（relay 请求
 # seam），不是模板/电路。journal 用**独立的动作名**记录真实尝试与生效（审计能分辨

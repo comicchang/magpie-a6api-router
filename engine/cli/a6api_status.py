@@ -1382,8 +1382,10 @@ def usage_card(doc: dict, log_rows: list[dict] | None, *,
     - `(None, None)` 结构性不可查（缺 console 会话）或没有任何可用读数 → 不改档。
 
     `log_error` 非空且无 `today_usd_override` 时「今日消耗」置未知：半截分页求和会低报今日
-    （漏掉 <3h 告警证据）；`today_usd_override`（stat 当日全量）优先，`today_error` 非空时
-    同样置未知。余额/keys 面照旧可写。余额只取钱包/token 面（credits），绝不把账单 settled 混进来。
+    （漏掉 <3h 告警证据）；`today_usd_override`（stat 当日全量）优先，stat 失败
+    （`today_error`）时回落本次完整的 log_rows 求和——行完整时它仍是当日证据，
+    只有日志抓取本身半截（`log_error`）才置未知。余额/keys 面照旧可写。余额只取
+    钱包/token 面（credits），绝不把账单 settled 混进来。
     """
     wallet = doc.get("wallet") if isinstance(doc.get("wallet"), dict) else {}
     account = doc.get("account") if isinstance(doc.get("account"), dict) else {}
@@ -1391,7 +1393,7 @@ def usage_card(doc: dict, log_rows: list[dict] | None, *,
     tokens = account.get("tokens") if isinstance(account.get("tokens"), list) else None
     if today_usd_override is not None:
         today = today_usd_override
-    elif log_error or today_error:
+    elif log_error:
         today = None
     else:
         today = today_spend_usd(log_rows, now=now)
@@ -1572,7 +1574,7 @@ def main(argv: list[str] | None = None) -> int:
             except (RuntimeError, OSError, ValueError, TypeError) as exc:
                 today_error = str(exc)[:160]
                 print(
-                    f"[warn] 当日 stat 全量合计读取失败（卡片今日消耗置未知，不回落截断行求和）: {today_error}",
+                    f"[warn] 当日 stat 全量合计读取失败（回落本次完整控制台日志行求和）: {today_error}",
                     file=sys.stderr,
                 )
     print(json.dumps(doc, ensure_ascii=False))

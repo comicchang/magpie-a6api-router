@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """billing_switch — BILLGUARD 分层账单防护执行器（零网络）。
 
-switch_fn 把动作落到三种落地面之一（绝不混写）：模板面（roles.yml 集中覆盖键）、
-电路面（`circuits.json`）、热 overlay 面（`hot-route.json`）。慢层状态目录解析：
+switch_fn 把动作落到两种落地面之一（绝不混写）：电路面（`circuits.json`）、
+热 overlay 面（`hot-route.json`）。慢层状态目录解析：
 `MAGPIE_BILLING_STATE_DIR`（relay 同源）> `~/.local/share/dotai/billing-guard`。
 
-- 只改 `role_locator` 精确匹配的单个绑定，绝不按 model 扫全表自选角色或重挑替代。
+- billing guard 不再写 roles.yml / 模板面，也不再支持跨模型 role_swap。
 - `applied = ok ∧ changed ∧ readback_ok`；零编辑/dry_run 不算生效，不占冷却、不进台账。
-- 发布前全量校验、任何一条不合法即零写入；模板面失败全量回滚，热 overlay 面前向补偿。
-- 删除只走系统废纸篓（禁 unlink/rm）；外部写者已推进到更晚状态时绝不覆盖。
+- 热 overlay 面前向补偿；删除只走系统废纸篓（禁 unlink/rm）；外部写者已推进到更晚状态时绝不覆盖。
 """
 from __future__ import annotations
 
@@ -43,7 +42,7 @@ ROLE_EFFORT_SUFFIXES = _get_role_effort_suffixes()
 FALLBACK_REL = "profiles/omp/billing-route-fallback.json"
 MODELS_REL = "profiles/omp/models.yml"
 
-SWITCH_KINDS = ("role_swap", "station_swap", "breaker")
+SWITCH_KINDS = ("station_swap", "breaker")
 # 第三落地面：热 overlay（`surface="hot_route"` → 只写 state_dir/hot-route.json）
 OVERLAY_SURFACE = "hot_route"
 OVERLAY_MODE = "overlay"
@@ -67,7 +66,7 @@ DEFAULT_POLICY = {
 }
 # 候选语义：equivalent=wire 等价（同 id 或已登记别名）；variant=异模型/带日期变体
 CANDIDATE_SEMANTICS = ("equivalent", "variant")
-# 绑定定位、模板扫描与 roles.yml 行级结构化更新已抽离至 switch_roles.py。
+# 绑定定位辅助仅保留只读别名/解析工具；roles.yml 模板写入已删除。
 from . import switch_roles as _switch_roles
 from .switch_roles import (
     EFFORT_SUFFIXES,
@@ -93,11 +92,6 @@ from .switch_roles import (
     _split_ref,
     _split_value,
 )
-
-def _roles_update_binding(text: str, env_base: str, locator: str, new_value: str):
-    return _switch_roles._roles_update_binding(
-        text, env_base, locator, new_value, roles_apply_fn=_roles_apply
-    )
 
 def _norm_policy(raw) -> dict:
     """policy 缺项回默认（计划 §4.1）：只认已登记键，类型错 → 明示失败不猜值。"""
@@ -538,7 +532,7 @@ def _env_base(env: str) -> str:
     return str(env).split("-")[0].split("[")[0]
 
 def _config_files(repo_root: Path, env: str) -> list[Path]:
-    """**唯一可写面** = roles.yml 集中表（只写 `envs.<base>.<locator>` 覆盖键）。"""
+    """只读定位 roles.yml 集中表（billing guard 不再写此文件）。"""
     from ._host_bridge import get_roles_relpath
 
     ROLES_RELPATH = get_roles_relpath()
@@ -550,7 +544,7 @@ def _config_files(repo_root: Path, env: str) -> list[Path]:
     return [path]
 
 def _effective_bindings(repo_root: Path, env: str) -> dict:
-    """有效角色绑定（**唯一读取真源**）：load_role_routes 合并 common + envs.<base>，"""
+    """有效角色绑定（**只读**）：load_role_routes 合并 common + envs.<base>。"""
     from ._host_bridge import get_role_routes_error_type, load_role_routes
 
     RoleRoutesError = get_role_routes_error_type()
@@ -583,9 +577,16 @@ def _iter_bindings(repo_root: Path, env: str):
             "kind": kind, "name": name, "parent": parent,
             "value": value, "comment": "",
             "provider": provider, "model": model, "effort": effort,
-            "path": path, "rel": rel, "writable": True,
+            "path": path, "rel": rel, "writable": False,
             "env_base": base, "inherited": inherited,
         }
+
+def _default_live_config_dir(home: Path | None = None, xdg: str | None = None) -> Path:
+    """Magpie live 配置目录（与 `magpie_service.prepare_service_home` 同口径）。"""
+    base_home = Path(home) if home is not None else Path(os.path.expanduser("~"))
+    token = xdg if xdg is not None else (os.environ.get("XDG_CONFIG_HOME") or "")
+    base = Path(token) if token and os.path.isabs(token) else base_home / ".config"
+    return base / "magpie"
 
 def _resolve_env(env) -> str:
     """env 缺省 → 上次 setup 记录的 env（不得猜测；**完整模式**原样返回）。"""
@@ -702,162 +703,6 @@ def _wire_equivalent(provider: str, model: str, current_model: str, stations: di
         return False
     aliases = stations[sid].get("aliases") or {}
     return str(model) in {str(a) for a in (aliases.get(str(current_model)) or [])}
-
-def _compose_ref(alt: dict, effort: str) -> str:
-    provider = alt.get("provider_id") or alt.get("station")
-    model = alt.get("model")
-    if not provider or not model:
-        raise SwitchError("换路目标缺 provider_id/model: {0!r}".format(alt))
-    return "{0}/{1}{2}".format(provider, model, effort or "")
-
-def _spec_target(spec: dict, label: str, provider_models: dict, stations: dict) -> dict:
-    """spec.target → {provider_id, model[, semantics]}（**原样使用**，绝不重跑替代挑选）。"""
-    raw = spec.get("target")
-    if raw is None:
-        raise SwitchError(
-            "{0} 需 spec.target（{{provider_id,model}}）：执行面原样落 target，不重新挑选"
-            "替代（回退表 alternates 只供决策面）".format(label))
-    if not isinstance(raw, dict):
-        raise SwitchError("{0}: target 形态错误: {1!r}".format(label, raw))
-    provider_raw = str(raw.get("provider_id") or "").strip()
-    model = str(raw.get("model") or "").strip()
-    if not provider_raw or not model:
-        raise SwitchError("{0}: target 缺 provider_id/model: {1!r}".format(label, raw))
-    provider = _resolve_provider_id(provider_raw, stations, provider_models)
-    if model not in provider_models[provider]:
-        raise SwitchError("{0}: target 未登记——models.yml 的 {1} 不提供模型 {2!r}"
-                          "（禁止编造目标）".format(label, provider, model))
-    out = {"provider_id": provider, "model": model}
-    declared = raw.get("semantics")
-    if declared is not None:
-        semantics = str(declared).strip()
-        if semantics not in CANDIDATE_SEMANTICS:
-            raise SwitchError("{0}: target.semantics 非法 {1!r}（{2}）".format(
-                label, declared, list(CANDIDATE_SEMANTICS)))
-        out["semantics"] = semantics
-    return out
-
-def _row_semantics(entry, provider: str, model: str):
-    """回退表条目里 (provider, model) 行的语义；无此行 → None。"""
-    if not isinstance(entry, dict):
-        return None
-    for alt in entry.get("alternates") or []:
-        if not isinstance(alt, dict):
-            continue
-        if str(alt.get("provider_id") or alt.get("station") or "") != provider:
-            continue
-        if str(alt.get("model")) != model:
-            continue
-        found = str(alt.get("semantics") or "").strip()
-        if found:
-            return found
-    return None
-
-def _target_semantics(target: dict, fallback: dict, role=None):
-    """target 的候选语义（解释字段，不参与写入）：显式声明 > 本角色行 > 该模型行 >"""
-    declared = target.get("semantics")
-    if isinstance(declared, str) and declared.strip():
-        return declared.strip()
-    provider = str(target.get("provider_id"))
-    model = str(target.get("model"))
-    roles = fallback.get("roles") or {}
-    models = fallback.get("models") or {}
-    if role is not None:
-        found = _row_semantics(roles.get(str(role)), provider, model)
-        if found:
-            return found
-    found = _row_semantics(models.get(model), provider, model)
-    if found:
-        return found
-    seen = set()
-    for group in (roles, models):
-        for entry in group.values():
-            semantics = _row_semantics(entry, provider, model)
-            if semantics:
-                seen.add(semantics)
-    return seen.pop() if len(seen) == 1 else None
-
-def _target_out(target: dict, fallback: dict, role=None) -> dict:
-    """计划里的 target 描述（provider/model + 语义；语义只解释来源）。"""
-    return {"provider_id": target["provider_id"], "model": target["model"],
-            "semantics": _target_semantics(target, fallback, role)}
-
-def _edit(path: Path, rel: str, binding: dict, new_value: str) -> dict:
-    return {"path": path, "rel": rel, "locator": _locator(binding),
-            "old": binding["value"], "new": new_value, "line": binding["line"] + 1,
-            "env_base": binding.get("env_base")}
-
-def _binding_matches_model(binding: dict, model: str, stations: dict) -> bool:
-    """绑定是否引用请求模型：同 id，或该站已登记 `aliases[请求模型]` 含绑定的 wire 名。"""
-    if str(binding.get("model")) == str(model):
-        return True
-    return _wire_equivalent(str(binding.get("provider")), str(binding.get("model")),
-                            str(model), stations)
-
-def _locator_binding(repo_root: Path, env: str, locator: dict, label: str):
-    """locator → 唯一有效绑定（集中表合并面）；返回 (binding, [])。"""
-    hits = [b for _p, _rel, b in _iter_bindings(repo_root, env) if _locator_match(b, locator)]
-    where = _describe(locator)
-    if not hits:
-        raise SwitchError("{0}: config 中找不到绑定 {1}（env={2}）".format(label, where, env))
-    if len(hits) > 1:
-        raise SwitchError("{0}: 绑定 {1} 不唯一（{2} 处），拒绝盲改".format(
-            label, where, len(hits)))
-    return hits[0], []
-
-def _locator_swap(repo_root: Path, env: str, locator: dict, target: dict, model: str,
-                  label: str, fallback: dict, stations: dict):
-    """locator 命中的单绑定 → (edits, notes, target 描述)；绑定校验/幂等都在这里。"""
-    binding, _shadowed = _locator_binding(repo_root, env, locator, label)
-    where = _describe(locator)
-    if not _binding_matches_model(binding, model, stations):
-        raise SwitchError("{0}: 绑定 {1} 现为 {2!r}，不引用动作源模型 {3!r}"
-                          "（locator 与 model 不一致，拒绝改错绑定）".format(
-                              label, where, binding["value"], model))
-    notes: list[str] = []
-    if binding.get("inherited"):
-        notes.append("{0}: 继承自 common，写 envs.{1} 覆盖（不改 common）".format(
-            where, binding.get("env_base")))
-    out_target = _target_out(target, fallback, locator["name"])
-    new_value = _compose_ref(target, binding["effort"])
-    if new_value == binding["value"]:
-        notes.append("{0}: 已是目标路由 {1}（零写入）".format(where, new_value))
-        return [], notes, out_target
-    notes.append("{0}: {1} → {2}".format(where, binding["value"], new_value))
-    return [_edit(binding["path"], binding["rel"], binding, new_value)], notes, out_target
-
-def _plan_role_swap(repo_root: Path, env: str, spec: dict, fallback: dict):
-    """role_swap：只改 `role_locator` 精确匹配的单个绑定，**原样**落到 `target`。"""
-    label = "role_swap"
-    model = str(spec.get("model") or "").strip()
-    if not model:
-        raise SwitchError("{0} 需 spec.model（动作源模型；scope=model 的动作必须带 model）"
-                          .format(label))
-    locator = _spec_locator(spec, label)
-    provider_models = _provider_models(repo_root)
-    stations = _station_registry(repo_root, fallback, provider_models)
-    target = _spec_target(spec, label, provider_models, stations)
-    return _locator_swap(repo_root, env, locator, target, model, label, fallback, stations)
-
-def _plan_station_swap(repo_root: Path, env: str, spec: dict, fallback: dict):
-    """station_swap：同模型跨站，只改 `role_locator` 匹配的单个绑定，原样落 `target`。"""
-    label = "station_swap"
-    scope = str(spec.get("scope") or "model").strip() or "model"
-    station = (_nz(spec.get("station_id")) or _nz(spec.get("supplier"))
-               or _nz(spec.get("provider_id")) or "-")
-    model = str(spec.get("model") or "").strip()
-    if not model:
-        raise SwitchError("{0} 需 spec.model（scope={1} station={2}）：站点动作必须按模型"
-                          "定位/计账/回滚，缺 model 拒绝执行".format(label, scope, station))
-    locator = _spec_locator(spec, label)
-    provider_models = _provider_models(repo_root)
-    stations = _station_registry(repo_root, fallback, provider_models)
-    target = _spec_target(spec, label, provider_models, stations)
-    if not _wire_equivalent(target["provider_id"], target["model"], model, stations):
-        raise SwitchError("{0}: target {1}/{2} 与源模型 {3!r} 不是已登记 wire 等价"
-                          "（跨模型/带日期变体只能走 role_swap 的角色授权）".format(
-                              label, target["provider_id"], target["model"], model))
-    return _locator_swap(repo_root, env, locator, target, model, label, fallback, stations)
 
 def _breaker_target(spec: dict, stations: dict, provider_models: dict) -> dict:
     """breaker spec → 精确电路目标；缺字段/身份不可证 → SwitchError（零写入）。"""
@@ -1439,129 +1284,46 @@ def _plan_overlay(spec: dict, fallback: dict, *, repo_root: Path, env: str,
             "edits": [], "circuit_targets": [], "circuits": None, "notes": notes,
             "before": before, "after": after}
 
-def _resolve_revert_path(repo_root: Path, rel: str) -> Path:
-    """revert 目标路径 → 仓库内 resolved 绝对路径；仓库外/`..`/绝对路径 → SwitchError。"""
-    raw = str(rel or "").strip()
-    if not raw:
-        raise SwitchError("回滚目标缺 path")
-    candidate = Path(raw)
-    if candidate.is_absolute():
-        raise SwitchError("回滚目标必须是仓库相对路径: {0}".format(raw))
-    if ".." in candidate.parts:
-        raise SwitchError("回滚目标含 `..`（拒绝越界路径）: {0}".format(raw))
-    root = repo_root.resolve()
-    resolved = (root / candidate).resolve()
-    if resolved != root and root not in resolved.parents:
-        raise SwitchError("回滚目标解析到仓库外: {0}".format(raw))
-    return resolved
-
 def _plan_revert(repo_root: Path, env_in, spec: dict, *, state_dir=None, now_ts: float):
-    """回滚面：电路条目 → released；模板条目 → 白名单内改回前态（零写入计划）。"""
+    """回滚面：仅 circuit revert（roles.yml 模板回滚已删除）。"""
     entries = spec.get("revert")
     if not isinstance(entries, list) or not entries:
         raise SwitchError("revert spec 缺 revert 编辑清单（无可回滚目标）")
     circuits: list[dict] = []
-    templates: list[dict] = []
     for entry in entries:
         if not isinstance(entry, dict):
             raise SwitchError("revert 编辑项形态错误: {0!r}".format(entry))
-        if str(entry.get("kind") or "") == "circuit":
-            circuits.append(entry)
-        else:
-            templates.append(entry)
-    if circuits and templates:
-        raise SwitchError("一次回滚只能作用于一种面（模板/电路）")
+        if str(entry.get("kind") or "") != "circuit":
+            raise SwitchError("roles.yml 模板面回滚已删除（只支持 circuit revert）")
+        circuits.append(entry)
     kind = str(spec.get("kind") or "revert")
-    if circuits:
-        plan = _plan_circuit_release(circuits_path(state_dir), circuits, now_ts=now_ts)
-        return _circuit_surface(kind, "revert", plan, circuits)
-
-    env = _resolve_env(env_in)
-    root_resolved = Path(repo_root).resolve()
-    allowed = {p.resolve() for p in _config_files(repo_root, env)}
-    allowed_names = sorted(p.relative_to(root_resolved).as_posix() for p in allowed)
-    env_base = _env_base(env)
-    effective: dict = {}
-    edits: list[dict] = []
-    notes: list[str] = []
-    for entry in templates:
-        locator = entry.get("locator")
-        if not isinstance(locator, dict):
-            raise SwitchError("revert 编辑项缺 locator: {0!r}".format(entry))
-        rel = str(entry.get("path") or "")
-        path = _resolve_revert_path(repo_root, rel)
-        if path not in allowed:
-            raise SwitchError("回滚目标不在当前 base-env 可写白名单（只允许 {0}）: {1}".format(
-                allowed_names, rel or "<空>"))
-        target = entry.get("value")
-        if target is None:
-            raise SwitchError("回滚目标缺 value: {0}".format(rel))
-        text = path.read_text(encoding="utf-8")
-        if locator.get("type") == "binding":
-            # 绑定回滚：现值取集中表有效值（唯一读取真源），键行号只作审计定位；
-            # 落地同走结构化键更新（目标值等于 common 声明值 → 删 env 覆盖）。
-            if not effective:
-                effective = _effective_bindings(repo_root, env)
-            key = _binding_locator_path(locator, "revert")
-            if key not in effective:
-                raise SwitchError("集中表中找不到绑定 {0}（env={1}）".format(key, env))
-            current = effective[key]
-            line_no = _roles_effective_line(text, env_base, key)
-        else:
-            line_no, current = _get_locator(text, locator)
-        if current == str(target):
-            notes.append("{0}: 已处于回滚目标态 {1}（跳过）".format(_describe(locator), target))
-            continue
-        notes.append("{0}: {1} → {2}".format(_describe(locator), current, target))
-        edits.append({"path": path, "rel": rel, "locator": locator,
-                      "old": current, "new": str(target), "line": line_no,
-                      "env_base": env_base})
-    before = {"kind": kind, "env": env, "scope": None, "mode": "revert", "surface": "template",
-              "target": None,
-              "edits": [{"path": e["rel"], "locator": e["locator"], "value": e["old"],
-                         "line": e["line"]} for e in edits]}
-    after = {"kind": kind, "env": env, "scope": None, "mode": "revert", "surface": "template",
-             "target": None,
-             "edits": [{"path": e["rel"], "locator": e["locator"], "value": e["new"],
-                        "line": e["line"]} for e in edits]}
-    return {"kind": kind, "env": env, "scope": None, "mode": "revert", "surface": "template",
-            "edits": edits, "circuit_targets": [], "circuits": None,
-            "notes": notes, "before": before, "after": after}
+    plan = _plan_circuit_release(circuits_path(state_dir), circuits, now_ts=now_ts)
+    return _circuit_surface(kind, "revert", plan, circuits)
 
 def _plan_switch(repo_root: Path, env_in, spec: dict, *, state_dir=None, now_ts: float):
-    """spec → 计划（**不写任何文件**）；surface ∈ {template, circuits, hot_route}。"""
+    """spec → 计划（**不写任何文件**）；仅支持 circuits / hot_route 落地面。
+
+    模板面（roles.yml）与 role_swap 已删除：billing guard 不再修改角色模型配置。
+    """
     spec = spec or {}
     kind = str(spec.get("kind") or "")
     if spec.get("revert"):
         return _plan_revert(repo_root, env_in, spec, state_dir=state_dir, now_ts=now_ts)
     if str(spec.get("surface") or "") == OVERLAY_SURFACE:
         # 热 overlay 面在 kind 分派**之前**收口：它不是模板动作（kind 只作审计标签），
-        # 绝不落到 station_swap/role_swap/breaker 的任何写入路径。
+        # 绝不落到任何角色配置写入路径。
         return _plan_overlay(spec, load_fallback(repo_root / FALLBACK_REL),
                              repo_root=repo_root,
                              env=_resolve_env(str(env_in) if env_in else None),
                              state_dir=state_dir, now_ts=now_ts)
+    if kind == "role_swap":
+        raise SwitchError("role_swap 已删除：billing guard 不再修改角色模型配置")
     if kind not in SWITCH_KINDS:
         raise SwitchError("未知 switch kind {0!r}（支持 {1}）".format(kind, list(SWITCH_KINDS)))
     fallback = load_fallback(repo_root / FALLBACK_REL)
     if kind == "breaker":
         return _plan_breaker(repo_root, spec, fallback, state_dir=state_dir, now_ts=now_ts)
-    env = _resolve_env(env_in)
-    if kind == "role_swap":
-        edits, notes, target = _plan_role_swap(repo_root, env, spec, fallback)
-    else:
-        edits, notes, target = _plan_station_swap(repo_root, env, spec, fallback)
-    before = {"kind": kind, "env": env, "scope": None, "mode": "switch", "surface": "template",
-              "target": None,
-              "edits": [{"path": e["rel"], "locator": e["locator"], "value": e["old"],
-                         "line": e["line"]} for e in edits]}
-    after = {"kind": kind, "env": env, "scope": None, "mode": "switch", "surface": "template",
-             "target": target,
-             "edits": [{"path": e["rel"], "locator": e["locator"], "value": e["new"],
-                        "line": e["line"]} for e in edits]}
-    return {"kind": kind, "env": env, "scope": None, "mode": "switch", "surface": "template",
-            "edits": edits, "circuit_targets": [], "circuits": None,
-            "notes": notes, "before": before, "after": after}
+    raise SwitchError("station_swap 模板面已删除：只支持 surface=hot_route 热 overlay")
 
 def _load_json(path: Path):
     try:
@@ -1576,21 +1338,6 @@ def _generated_dir(repo_root: Path, env: str) -> list[Path]:
     if base and base != env:
         bases.append(base)
     return [repo_root / "magpie" / "generated" / b for b in bases]
-
-def _route_pointer_matches(route: dict, locator: dict) -> bool:
-    source = str(route.get("source") or "")
-    pointer = source.split("#", 1)[1] if "#" in source else ""
-    if locator.get("kind") == "role":
-        return pointer == "modelRoles.{0}".format(locator.get("name"))
-    want = "{0}.agentModelOverrides.{1}".format(locator.get("parent"), locator.get("name"))
-    return pointer == want
-
-def _default_live_config_dir(home: Path | None = None, xdg: str | None = None) -> Path:
-    """Magpie live 配置目录（与 `magpie_service.prepare_service_home` 同口径）。"""
-    base_home = Path(home) if home is not None else Path(os.path.expanduser("~"))
-    token = xdg if xdg is not None else (os.environ.get("XDG_CONFIG_HOME") or "")
-    base = Path(token) if token and os.path.isabs(token) else base_home / ".config"
-    return base / "magpie"
 
 def _generated_plugin_uids(gen_dir: Path) -> set[str]:
     """generated 目录里**已投影为 relay 插件**的 carrier uid 集合。"""
@@ -1618,230 +1365,6 @@ def _generated_plugin_uids(gen_dir: Path) -> set[str]:
             if child.is_dir():
                 uids.add(child.name)
     return uids
-
-def _readback_manifests(gen_dir: Path, targets: list[tuple[str, str]],
-                        projected: set[str] | None = None) -> tuple[list[str], list[str]]:
-    """断言 2：目标 carrier 的 generated manifest 存在且含该模型（relay 暴露名口径）。"""
-    problems: list[str] = []
-    steps: list[str] = []
-    if projected is None:
-        projected = _generated_plugin_uids(gen_dir)
-    for provider, model in targets:
-        uid = _operator_uid(provider)
-        if uid not in projected:
-            steps.append("读回不适用：{0} 未按 relay 插件投影（manifest 断言跳过）".format(provider))
-            continue
-        path = gen_dir / "plugins" / uid / "manifest.json"
-        doc = _load_json(path)
-        if not isinstance(doc, dict):
-            problems.append("{0}: generated manifest 缺失/坏档（{1}）".format(provider, path))
-            continue
-        models = doc.get("models") if isinstance(doc.get("models"), dict) else {}
-        tail = str(model).rsplit("/", 1)[-1]
-        if model not in models and tail not in models:
-            problems.append("{0}: manifest 不含模型 {1}（实得 {2}）".format(
-                provider, model, sorted(models)[:6]))
-            continue
-        steps.append("读回 OK：manifest {0} 含 {1}".format(uid, model))
-    return steps, problems
-
-def _readback_live_links(gen_dir: Path, live_dir: Path | None) -> tuple[list[str], list[str]]:
-    """断言 3：live 投影软链必须指向**本次** generated 目录（指向别的 env = 不符）。"""
-    steps: list[str] = []
-    live = Path(live_dir) if live_dir is not None else _default_live_config_dir()
-    if not live.is_dir():
-        steps.append("读回不适用：live 配置目录不存在（{0}）".format(live))
-        return steps, []
-    names = ("providers.json", "settings.json", "plugins.json")
-    links = [live / name for name in names if (live / name).is_symlink()]
-    if not links:
-        steps.append("读回不适用：live 目录未采用软链投影（{0}）".format(live))
-        return steps, []
-    problems: list[str] = []
-    want_dir = gen_dir.resolve()
-    for path in links:
-        real = Path(os.path.realpath(path))
-        if real.parent != want_dir:
-            problems.append("{0}: live 软链指向 {1}，期望 {2}".format(
-                path.name, real, want_dir / path.name))
-            continue
-        steps.append("读回 OK：live 软链 {0} → {1}".format(path.name, real))
-    return steps, problems
-
-def _readback_consumer_models(models_path: Path | None,
-                              targets: list[tuple[str, str, str]]) -> tuple[list[str], list[str]]:
-    """断言 5：OMP catalog 实际键——consumer 的 MP 模型表含该绑定**实际使用**的键。"""
-    from ._host_bridge import yaml_safe_load as safe_load
-
-    steps: list[str] = []
-    path = Path(models_path) if models_path is not None else None
-    if path is None or not path.is_file():
-        steps.append("读回不适用：consumer models.yml 不存在（{0}）".format(path))
-        return steps, []
-    try:
-        doc = safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, ValueError) as exc:
-        steps.append("读回不适用：consumer models.yml 不可解析（{0}: {1}）".format(path, exc))
-        return steps, []
-    providers = doc.get("providers") if isinstance(doc, dict) else None
-    block = providers.get("MP") if isinstance(providers, dict) else None
-    if not isinstance(block, dict):
-        steps.append("读回不适用：consumer 未配置 MP 网关（{0}）".format(path))
-        return steps, []
-    keys: set[str] = set()
-    overrides = block.get("modelOverrides")
-    if isinstance(overrides, dict):
-        keys.update(str(k) for k in overrides)
-    models = block.get("models")
-    for item in models if isinstance(models, list) else []:
-        if isinstance(item, str):
-            keys.add(item)
-        elif isinstance(item, dict):
-            value = item.get("id") or item.get("model") or item.get("name")
-            if value:
-                keys.add(str(value))
-    problems: list[str] = []
-    for _provider, _model, catalog_key in targets:
-        catalog_key = str(catalog_key)
-        if catalog_key in keys:
-            steps.append("读回 OK：consumer MP 表含 {0}".format(catalog_key))
-            continue
-        problems.append("consumer MP 模型表不含 {0}（provider={1}）".format(
-            catalog_key, _provider))
-    return steps, problems
-
-def _readback(repo_root: Path, env: str, plan: dict, *, live_config_dir=None,
-              consumer_models_path=None, skip=()) -> list[str]:
-    """setup 产物读回断言（模板面）：routes/具体模型引用/manifest/live 软链/OMP catalog 同断言。"""
-    skip = {str(s) for s in (skip or ())}
-    steps: list[str] = []
-    binding_edits = [e for e in plan["after"]["edits"] if e["locator"]["type"] == "binding"]
-    if not binding_edits:
-        steps.append("读回：无可断言编辑（已是目标态）")
-        return steps
-
-    dirs = [d for d in _generated_dir(repo_root, env) if (d / "routes.json").is_file()]
-    if not dirs:
-        raise SwitchError("读回失败：找不到 setup 产物 routes.json（magpie/generated/{0}/）".format(env))
-    gen_dir = dirs[0]
-    routes = _load_json(gen_dir / "routes.json")
-    if not isinstance(routes, list):
-        raise SwitchError("读回失败：routes.json 形态异常（{0}）".format(gen_dir))
-
-    problems: list[str] = []
-    targets: list[tuple[str, str, str]] = []
-    projected = _generated_plugin_uids(gen_dir)
-    for e in binding_edits:
-        want = e["value"]
-        provider, model, effort = _split_ref(want)
-        want_ref = "{0}/{1}".format(provider, model)
-        want_effort = _norm_effort(effort)
-        hits = [r for r in routes if isinstance(r, dict)
-                and _route_pointer_matches(r, e["locator"])]
-        if not hits:
-            problems.append("{0}: 路由表无对应 source（{1}）".format(
-                _describe(e["locator"]), e["path"]))
-            continue
-        # `_split_ref` 拆 effort 后分别比对 `source_ref`（不带 effort）与 `effort`
-        matched = [r for r in hits
-                   if str(r.get("source_ref")) == want_ref
-                   and _norm_effort(r.get("effort")) == want_effort]
-        if not matched:
-            got = sorted({(str(r.get("source_ref")), _norm_effort(r.get("effort")))
-                          for r in hits})
-            problems.append("{0}: 期望 source_ref={1} effort={2}，实得 {3}".format(
-                _describe(e["locator"]), want_ref, want_effort or "<无>", got))
-            continue
-        if not any(str(r.get("model")) == model for r in matched):
-            problems.append("{0}: 路由 model 未落到 {1}".format(_describe(e["locator"]), model))
-            continue
-        # provider/model 连接：relay carrier 的路由表带 `upstream`=运营商 uid，必须与目标
-        # provider 的投影一致（模板值对、落地面却连着别的 carrier）。订阅/私有 provider 的
-        # upstream 是订阅宿主名（openai-codex → codex），不是运营商 uid → 不在此断言。
-        uid = _operator_uid(provider)
-        if uid in projected:
-            upstreams = {str(r.get("upstream")) for r in matched if _nz(r.get("upstream"))}
-            if upstreams and uid not in upstreams:
-                problems.append("{0}: 路由 upstream={1}，期望 {2}".format(
-                    _describe(e["locator"]), sorted(upstreams), uid))
-                continue
-        member_key = _gateway_model_key(provider, model)
-        catalog_key = member_key
-        bad_row = False
-        for r in matched:
-            gw = str(r.get("gateway_ref") or "")
-            if gw != "MP/{0}".format(member_key):
-                problems.append("{0}: gateway_ref={1}，期望具体引用 MP/{2}".format(
-                    _describe(e["locator"]), gw, member_key))
-                bad_row = True
-        if bad_row:
-            continue
-        steps.append("读回 OK：具体引用 MP/{0}（{1}）".format(
-            member_key, _describe(e["locator"])))
-        targets.append((provider, model, catalog_key))
-        steps.append("读回 OK：{0} → {1}".format(_describe(e["locator"]), want))
-
-    if targets:
-        if "manifest" in skip:
-            steps.append("读回跳过：generated manifest（调用方显式注入 readback_skip）")
-        else:
-            extra_steps, extra_problems = _readback_manifests(
-                gen_dir, [(p, m) for p, m, _k in targets], projected)
-            steps.extend(extra_steps)
-            problems.extend(extra_problems)
-        if "live_link" in skip:
-            steps.append("读回跳过：live 投影软链（调用方显式注入 readback_skip）")
-        else:
-            extra_steps, extra_problems = _readback_live_links(
-                gen_dir, live_config_dir if live_config_dir is not None else
-                _default_live_config_dir())
-            steps.extend(extra_steps)
-            problems.extend(extra_problems)
-        if "consumer_models" in skip:
-            steps.append("读回跳过：consumer MP 模型表（调用方显式注入 readback_skip）")
-        else:
-            extra_steps, extra_problems = _readback_consumer_models(
-                consumer_models_path, targets)
-            steps.extend(extra_steps)
-            problems.extend(extra_problems)
-    if problems:
-        raise SwitchError("读回断言失败：" + "; ".join(problems))
-    return steps
-
-def _backup(path: Path, stamp: str) -> Path:
-    bak = path.with_name("{0}.bak.{1}".format(path.name, stamp))
-    shutil.copy2(path, bak)
-    return bak
-
-def _atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_name("{0}.tmp.{1}".format(path.name, os.getpid()))
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
-
-def _render(repo_root: Path, edits) -> dict:
-    """全量内存渲染（任一冲突 → SwitchError，此时零写入）。返回 {Path: (rel, old, new)}。"""
-    texts: dict[Path, str] = {}
-    meta: dict[Path, dict] = {}
-    for e in edits:
-        path = Path(e["path"])
-        cur = texts.get(path)
-        if cur is None:
-            cur = path.read_text(encoding="utf-8")
-            meta[path] = {"rel": e["rel"], "old": cur}
-        if str((e.get("locator") or {}).get("type") or "") == "binding":
-            new_text, old_now = _roles_update_binding(
-                cur, str(e.get("env_base") or ""),
-                _binding_locator_path(e["locator"], "render"), e["new"])
-        else:
-            new_text, _line, old_now = _set_locator(cur, e["locator"], e["new"])
-        if old_now != e["old"]:
-            raise SwitchError("{0}: {1} 现值 {2!r} 与计划 {3!r} 不符（拒绝半途写入）".format(
-                e["rel"], _describe(e["locator"]), old_now, e["old"]))
-        texts[path] = new_text
-    out = {}
-    for path, text in texts.items():
-        out[path] = {"rel": meta[path]["rel"], "old": meta[path]["old"], "new": text}
-    return out
 
 def _trash_command() -> str | None:
     """可用废纸篓命令（与 `billing_autopilot.TRASH_COMMANDS` **同一候选序**）。"""
@@ -2006,184 +1529,7 @@ def make_switch_fn(repo_root=None, env=None, run_setup=True, dry_run=False, *,
             return _run_circuits(plan, steps, before, after, now_ts, dry_run)
         if plan["surface"] == OVERLAY_SURFACE:
             return _run_overlay(plan, steps, before, after, now_ts, dry_run)
-        if not plan["edits"]:
-            steps.append("已是目标态：零写入（未发生切换，不记 applied）")
-            return _result(True, steps, None, before, after)
-        if dry_run:
-            steps.append("dry_run：仅计划（{0} 处编辑，零写入、零 setup）".format(len(plan["edits"])))
-            return _result(True, steps, None, before, after)
-
-        try:
-            rendered = _render(root, plan["edits"])
-        except SwitchError as exc:
-            return _result(False, steps, str(exc), before, after)
-
-        stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
-        backups: list[tuple[Path, Path]] = []
-        readback_ok = False
-        try:
-            for path in sorted(rendered):
-                rel = rendered[path]["rel"]
-                backups.append((path, _backup(path, stamp)))
-                _atomic_write(path, rendered[path]["new"])
-                steps.append("模板已改：{0}（备份 {1}）".format(rel, backups[-1][1].name))
-            if run_setup:
-                cmd = [py, "scripts/setup.py", plan["env"]]
-                proc = subprocess.run(cmd, cwd=str(root), env={**os.environ, **child_env},
-                                      capture_output=True, text=True, timeout=timeout)
-                steps.append("setup: scripts/setup.py {0} rc={1}".format(
-                    plan["env"], proc.returncode))
-                if proc.returncode != 0:
-                    tail = ((proc.stderr or "") or (proc.stdout or "")).strip()[-400:]
-                    raise SwitchError("setup 失败 rc={0}: {1}".format(proc.returncode, tail))
-                steps.extend(_readback(root, plan["env"], plan,
-                                       live_config_dir=live_dir,
-                                       consumer_models_path=consumer_models,
-                                       skip=skip_readback))
-                readback_ok = True
-            else:
-                steps.append("run_setup=False：跳过 setup 与读回断言（不记 applied）")
-        except Exception as exc:  # noqa: BLE001 — 失败一律回滚模板，落 ok=False
-            errors = []
-            for path, bak in backups:
-                try:
-                    shutil.copy2(bak, path)
-                    errors.append(path.relative_to(root).as_posix())
-                except OSError:
-                    continue
-            if errors:
-                steps.append("已回滚模板: {0}".format(", ".join(errors)))
-            msg = str(exc) if isinstance(exc, SwitchError) else "{0}: {1}".format(
-                type(exc).__name__, exc)
-            restore_failed = None
-            if errors and run_setup:
-                # 只回滚模板不够：live 投影仍是坏配置。补跑一次原 env setup 恢复运行面；
-                # 恢复再失败必须外显（调用方据此保留精确电路 + error，不全局停机）。
-                try:
-                    proc2 = subprocess.run(
-                        [py, "scripts/setup.py", plan["env"]],
-                        cwd=str(root), env={**os.environ, **child_env},
-                        capture_output=True, text=True, timeout=timeout)
-                    steps.append("恢复 setup: scripts/setup.py {0} rc={1}".format(
-                        plan["env"], proc2.returncode))
-                    if proc2.returncode != 0:
-                        restore_failed = "恢复 setup 失败 rc={0}".format(proc2.returncode)
-                except (OSError, subprocess.SubprocessError) as exc2:  # noqa: BLE001
-                    restore_failed = "恢复 setup 异常: {0}: {1}".format(
-                        type(exc2).__name__, exc2)
-                if restore_failed:
-                    steps.append(restore_failed)
-            error_text = "{0}（模板已回滚）".format(msg) if errors else msg
-            if restore_failed:
-                published, skipped_sides = _publish_restore_circuit(
-                    spec, sdir, now_ts, before, after)
-                if skipped_sides:
-                    steps.append("无法构成合法电路身份的一侧已跳过：{0}".format(
-                        ", ".join(sorted(set(skipped_sides)))))
-                if published is None:
-                    error_text = "{0}；{1}（live 可能仍是坏配置，且无法发布精确电路）".format(
-                        error_text, restore_failed)
-                else:
-                    labels = "；".join(published)
-                    steps.append("已发布精确保护电路：{0}".format(labels))
-                    error_text = "{0}；{1}（已开精确电路 {2}，live 待人工核对）".format(
-                        error_text, restore_failed, labels)
-            return _result(False, steps, error_text, before, after, changed=bool(backups))
-
-        return _result(True, steps, None, before, after,
-                       changed=True, readback_ok=readback_ok)
-
-    def _restore_identities(spec: dict, before, after):
-        """恢复失败时 live 可能残留的两侧身份（源模板态 / 半切换的新目标）。"""
-        target = spec.get("target") if isinstance(spec.get("target"), dict) else {}
-        try:
-            stations = _station_registry(root, load_fallback(root / FALLBACK_REL))
-        except (SwitchError, OSError):
-            stations = {}
-        candidates: list[dict] = []
-        skipped: list[str] = []
-
-        def _refs(edits) -> list[tuple[str, str]]:
-            out: list[tuple[str, str]] = []
-            for edit in edits if isinstance(edits, list) else []:
-                value = edit.get("value") if isinstance(edit, dict) else None
-                if not isinstance(value, str) or not value.strip():
-                    continue
-                try:
-                    provider, model, _effort = _split_ref(value)
-                except SwitchError:
-                    continue
-                if provider and model:
-                    out.append((provider, model))
-            return out
-
-        def _add(station, provider, model, side):
-            station, provider, model = _nz(station), _nz(provider), _nz(model)
-            if station is None and provider is not None:
-                station = _station_of(provider, stations)
-            if not model or (provider is None and station is None):
-                skipped.append(side)
-                return
-            candidates.append({"scope": "model", "station_id": station,
-                               "provider_id": provider, "model": model,
-                               "supplier_id": None, "channel_ids": [], "allow": [],
-                               "side": side})
-
-        src_station = _nz(spec.get("station_id")) or _nz(spec.get("supplier_id"))
-        src_provider = _nz(spec.get("provider_id"))
-        src_model = _nz(spec.get("model")) or _nz(target.get("model"))
-        src_refs = _refs((before or {}).get("edits"))
-        if src_provider is not None:
-            _add(src_station, src_provider, src_model, "source")
-        elif not src_refs:
-            _add(src_station, None, src_model, "source")
-        for provider, model in src_refs:
-            _add(src_station, provider, model, "source")
-        tgt_provider = _nz(target.get("provider_id"))
-        tgt_model = _nz(target.get("model"))
-        tgt_refs = _refs((after or {}).get("edits")) if tgt_provider is None else []
-        if tgt_provider is not None:
-            _add(None, tgt_provider, tgt_model, "target")
-        for provider, model in tgt_refs:
-            _add(None, provider, model, "target")
-        if tgt_provider is None and not tgt_refs:
-            _add(None, None, tgt_model, "target")
-        unique: list[dict] = []
-        seen: set[tuple] = set()
-        for cand in candidates:
-            key = (cand["station_id"], cand["provider_id"], cand["model"])
-            if key in seen:
-                continue
-            seen.add(key)
-            unique.append(cand)
-        return unique, skipped
-
-    def _publish_restore_circuit(spec: dict, sdir, now_ts: float, before, after):
-        """恢复 setup 失败后的精确电路：**源与目标各一条**最小 model 级（能证几条出几条）。"""
-        candidates, skipped = _restore_identities(spec, before, after)
-        entries: list[dict] = []
-        for cand in candidates:
-            feed = {k: cand[k] for k in ("scope", "station_id", "provider_id", "model",
-                                         "supplier_id", "channel_ids", "allow")}
-            evidence = "switch:restore_failed:{0}:{1}:{2}:{3}".format(
-                _nz(spec.get("action_id")) or str(spec.get("kind") or "switch"),
-                cand["model"], cand["provider_id"] or cand["station_id"] or "-",
-                cand["side"])
-            try:
-                entries.append(_circuit_entry(
-                    feed, {"reason": "route_restore_failed", "evidence_ref": evidence},
-                    {}, now_ts))
-            except SwitchError:
-                skipped.append(cand["side"])
-        if not entries:
-            return None, skipped
-        try:
-            circ = _plan_circuits(circuits_path(sdir), entries, now_ts=now_ts)
-            if circ["changed"]:
-                _apply_circuits(circ, now_ts)
-        except (SwitchError, OSError):
-            return None, skipped
-        return [_circuit_label(entry) for entry in entries], skipped
+        return _result(False, steps, "模板写入已删除：billing guard 不再改 roles.yml", before, after)
 
     def _run_circuits(plan, steps, before, after, now_ts, dry_run):
         """电路面：只写 circuits.json（零模板写、零 setup、零网络）。"""
