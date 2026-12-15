@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -21,7 +22,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -285,20 +286,43 @@ def load_magpie_plugin_auth_accounts(
 
     fallback_token_name = default_token_name(source)
 
-    entries: list[tuple[str, Mapping[str, object]]] = []
-    if isinstance(doc.get("a6api"), dict):
-        entries.append((DEFAULT_ACCOUNT_ID, doc["a6api"]))
-    seen_ids: set[str] = {DEFAULT_ACCOUNT_ID} if entries else set()
+    named_slots: list[tuple[str, Mapping[str, object]]] = []
     for key, val in doc.items():
         if not isinstance(key, str) or not key.startswith("a6api#"):
             continue
         if not isinstance(val, dict):
             continue
         slot_id = _sanitize_plugin_slot_id(key[len("a6api#"):])
-        if not slot_id or slot_id in seen_ids:
-            continue
-        seen_ids.add(slot_id)
-        entries.append((slot_id, val))
+        if slot_id and slot_id not in {sid for sid, _ in named_slots}:
+            named_slots.append((slot_id, val))
+    bare_slot = doc.get("a6api") if isinstance(doc.get("a6api"), dict) else None
+    # 裸槽归属：切换轮换后裸槽=活跃账号凭据（见 rotate_bare_auth_slot），按 console uid
+    # 判别归属账号；判别不出回落 default（未轮换的常规形态）。
+    bare_id = DEFAULT_ACCOUNT_ID
+    if bare_slot is not None:
+        bare_uid = _parse_plugin_console_auth(bare_slot)[1]
+        if bare_uid:
+            for sid, sslot in named_slots:
+                if _parse_plugin_console_auth(sslot)[1] == bare_uid:
+                    bare_id = sid
+                    break
+    entries: list[tuple[str, Mapping[str, object]]] = []
+    seen_ids: set[str] = set()
+
+    def _add(aid: str, slot: Mapping[str, object]) -> None:
+        if aid not in seen_ids:
+            seen_ids.add(aid)
+            entries.append((aid, slot))
+
+    for sid, sslot in named_slots:
+        if sid == DEFAULT_ACCOUNT_ID:
+            _add(sid, sslot)
+    if bare_slot is not None and bare_id == DEFAULT_ACCOUNT_ID:
+        _add(DEFAULT_ACCOUNT_ID, bare_slot)
+    for sid, sslot in named_slots:
+        _add(sid, sslot)
+    if bare_slot is not None:
+        _add(bare_id, bare_slot)
 
     parsed: list[A6ApiAccount] = []
     for aid, slot in entries:
@@ -609,6 +633,113 @@ def save_account_state(
     return path
 
 
+def rotate_bare_auth_slot(
+    account: A6ApiAccount,
+    *,
+    env: Mapping[str, str] | None = None,
+    plugin_auth_path: str | Path | None = None,
+    include_plugin_auth: bool | None = None,
+) -> bool:
+    """切换后把 Magpie 裸槽 `a6api` 同步到目标账号（网关流量面）。
+
+    状态文件只切本插件注册表；Magpie 网关按 plugin-auth 裸槽凭据发请求，不轮换
+    裸槽时 failover 只切运维面、存量流量仍走旧账号（2026-12-15 实锤：状态已在
+    comicchang、流量仍全在 default）。隔离与 load_accounts 同规则：未显式允许读
+    plugin-auth 时绝不落盘。首次离开 default 时把原裸槽保留到 `a6api#default`，
+    切回时据此还原；裸槽归属由加载器按 console uid 判别。返回是否实际改写。
+    """
+    source = os.environ if env is None else env
+    if include_plugin_auth is False:
+        return False
+    if (source.get("DOTAI_A6API_DISABLE_PLUGIN_AUTH") or "").strip() == "1":
+        return False
+    if env is not None and plugin_auth_path is None and include_plugin_auth is not True:
+        return False
+    path = (
+        Path(plugin_auth_path).expanduser()
+        if plugin_auth_path is not None
+        else default_plugin_auth_path(source)
+    )
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict) or not isinstance(doc.get("a6api"), dict):
+        return False
+    bare = doc["a6api"]
+    target_id = normalize_account_id(account.id)
+    preserved = False
+    if target_id == DEFAULT_ACCOUNT_ID:
+        src = doc.get(f"a6api#{DEFAULT_ACCOUNT_ID}")
+        if not isinstance(src, dict):
+            return False
+        new_bare = copy.deepcopy(src)
+    else:
+        src = doc.get(f"a6api#{target_id}")
+        if isinstance(src, dict):
+            new_bare = copy.deepcopy(src)
+        elif account.model_token or account.console_api_key:
+            new_bare = {
+                k: v
+                for k, v in {
+                    "type": "api",
+                    "accountId": account.label,
+                    "key": account.model_token,
+                    "access": account.model_token,
+                    "consoleKey": account.console_api_key,
+                    "consoleUid": account.console_uid,
+                }.items()
+                if v
+            }
+        else:
+            return False
+        if not isinstance(doc.get("a6api#default"), dict):
+            bare_uid = _parse_plugin_console_auth(bare)[1]
+            named_uids = {
+                _parse_plugin_console_auth(v)[1]
+                for k, v in doc.items()
+                if isinstance(k, str) and k.startswith("a6api#") and isinstance(v, dict)
+            }
+            if bare_uid and bare_uid not in named_uids:
+                doc["a6api#default"] = copy.deepcopy(bare)
+                preserved = True
+    # 网关 loader 账号池按槽位 disabled 摘流：切换后只保留目标账号启用，
+    # 其余 a6api#* 槽位 disabled（状态机晋升时轮换会重新启用新目标）。
+    changed = preserved
+    for k, v in doc.items():
+        if isinstance(k, str) and k.startswith("a6api#") and isinstance(v, dict):
+            if normalize_account_id(k[len("a6api#"):]) == target_id:
+                if "disabled" in v:
+                    del v["disabled"]
+                    changed = True
+            elif v.get("disabled") is not True:
+                v["disabled"] = True
+                changed = True
+    new_bare.pop("disabled", None)
+    if not changed and doc.get("a6api") == new_bare:
+        return False
+    doc["a6api"] = new_bare
+    payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    return True
+
+
 def is_in_cooldown(state: Mapping[str, object], account_id: str, now: float) -> bool:
     """账号当前是否处于冷却期（status ∈ {exhausted, auth_failed} 且 cooldown_until > now）。"""
     accounts_map = state.get("accounts")
@@ -656,6 +787,45 @@ def _is_hard_cooldown(state: Mapping[str, object], account_id: str) -> bool:
     if not isinstance(entry, Mapping):
         return False
     return entry.get("reason") in _HARD_COOLDOWN_REASONS
+
+
+def _env_account_disabled(source: Mapping[str, str], account_id: str) -> bool:
+    """ENV 侧是否显式禁用该账号（`A6API_ACCOUNT_<ID>_DISABLED`，与 `_load_env_accounts`
+    同一取值规则）。单看此变量而非合并后的 `enabled`：合并结果还混入 plugin-auth
+    槽位 `disabled`，而后者多为 `rotate_bare_auth_slot` 切换后给非目标槽位打的
+    摘流标记，并非运维禁用意图（切回/晋升时轮换会重新启用目标）。"""
+    prefix = account_env_prefix(normalize_account_id(account_id))
+    return _clean_env_value(source.get(f"{prefix}DISABLED")).lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _override_slot_disabled(
+    accounts: tuple[A6ApiAccount, ...],
+    source: Mapping[str, str],
+    *,
+    only_id: str | None = None,
+) -> tuple[A6ApiAccount, ...]:
+    """在本地构造有效账号集时把「仅 plugin 槽位 disabled」的账号视为 enabled。
+
+    仅供显式切换（`only_id` 定向）与故障晋升（全集）使用，不改变 `load_accounts` /
+    `_resolve_from_state` 的通用语义：ENV 本身禁用的仍保持禁用，ENV 无此账号
+    变量（absent）按未禁用对待。纯 ENV 模式下为恒等变换（disabled 必来自 ENV），
+    故不会改变 env 模式行为。
+    """
+    out: list[A6ApiAccount] = []
+    for a in accounts:
+        if (
+            not a.enabled
+            and (only_id is None or a.id == only_id)
+            and not _env_account_disabled(source, a.id)
+        ):
+            out.append(replace(a, enabled=True))
+        else:
+            out.append(a)
+    return tuple(out)
 
 
 def _eligible_accounts(accounts: tuple[A6ApiAccount, ...]) -> list[A6ApiAccount]:
@@ -878,8 +1048,12 @@ def switch_active_account(
     if aid not in by_id:
         configured = ", ".join(a.id for a in accounts)
         raise LookupError(f"未知 A6API 账号: {aid!r}（已配置: {configured or '无'}）")
-    if not by_id[aid].enabled:
+    if not by_id[aid].enabled and _env_account_disabled(source, aid):
         raise ValueError(f"A6API 账号 {aid!r} 已被禁用（DISABLED），无法切换")
+    # 显式切换覆盖轮换留下的 plugin 槽位 disabled（ENV 未禁用或 ENV 无此账号时）：
+    # effective 仅供本次 rotate 与最终解析，load_accounts 通用语义不变。
+    effective_accounts = _override_slot_disabled(accounts, source, only_id=aid)
+    effective_by_id = {a.id: a for a in effective_accounts}
 
     path = _resolve_state_path(state_file, source)
     iso_now = _iso_utc(now_ts)
@@ -907,10 +1081,14 @@ def switch_active_account(
             }
         state["updated_at"] = iso_now
         save_account_state(state, path)
+        rotate_bare_auth_slot(
+            effective_by_id[aid], env=env, plugin_auth_path=plugin_auth_path,
+            include_plugin_auth=include_plugin_auth,
+        )
 
     env_active = normalize_account_id(_clean_env_value(source.get("A6API_ACTIVE_ACCOUNT")))
     return _resolve_from_state(
-        accounts,
+        effective_accounts,
         state,
         env_active=env_active,
         now_ts=now_ts,
@@ -945,6 +1123,11 @@ def record_account_failure(
         plugin_auth_path=plugin_auth_path,
         include_plugin_auth=include_plugin_auth,
     )
+    # 晋升专用有效账号集：plugin 模式下轮换把非活跃槽位 disabled，_eligible_accounts
+    # 只剩当前账号，故障后会 fail-safe 选回故障账号而非备选。把仅槽位 disabled
+    # （ENV 未禁用/无 ENV 账号）的备选视为 enabled 供本函数选晋升（rotate 会重新
+    # 启用被晋升槽位）；不改 _resolve_from_state，ENV 模式下此变换恒等、语义不变。
+    effective_accounts = _override_slot_disabled(accounts, source)
     path = _resolve_state_path(state_file, source)
     iso_now = _iso_utc(now_ts)
     cooldown_until = int(now_ts + max(0.0, float(cooldown_s)))
@@ -971,7 +1154,7 @@ def record_account_failure(
             _clean_env_value(source.get("A6API_ACTIVE_ACCOUNT"))
         )
         next_res = _resolve_from_state(
-            accounts,
+            effective_accounts,
             state,
             env_active=env_active,
             now_ts=now_ts,
@@ -989,9 +1172,14 @@ def record_account_failure(
                 }
         state["updated_at"] = iso_now
         save_account_state(state, path)
+        if next_res.account is not None and next_res.account.id != aid:
+            rotate_bare_auth_slot(
+                next_res.account, env=env, plugin_auth_path=plugin_auth_path,
+                include_plugin_auth=include_plugin_auth,
+            )
 
     return _resolve_from_state(
-        accounts,
+        effective_accounts,
         state,
         env_active=env_active,
         now_ts=now_ts,

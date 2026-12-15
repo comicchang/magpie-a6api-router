@@ -106,9 +106,30 @@ def detect_retry_due(state: dict, now: float,
     return out
 
 
-def _slot_key(account_id: str) -> str:
-    """plugin-auth 槽位键：default → "a6api"，其余 → "a6api#<id>"。"""
-    return "a6api" if account_id == "default" else f"a6api#{account_id}"
+def _slots_for_account(doc: dict, account_id: str) -> list[str]:
+    """目标账号在 plugin-auth 中的槽位键：命名槽 + 按 uid 归属的裸槽。
+
+    裸槽轮换后归属活跃账号（a6api_accounts.rotate_bare_auth_slot），按约定键
+    `a6api` 写 disabled 会误伤另一账号的裸槽，故裸槽只在 console uid 与目标
+    账号一致时才写；账号不在注册表且目标为 default 时回落旧约定（裸槽）。
+    """
+    keys: list[str] = []
+    named = f"a6api#{account_id}"
+    if isinstance(doc.get(named), dict):
+        keys.append(named)
+    bare = doc.get("a6api")
+    if isinstance(bare, dict) and "a6api" not in keys:
+        try:
+            accts = _ACCOUNTS.load_accounts(os.environ, include_plugin_auth=True)
+        except Exception:
+            accts = ()
+        acct = next((a for a in accts if a.id == account_id), None)
+        if acct is not None and acct.console_uid:
+            if _ACCOUNTS._parse_plugin_console_auth(bare)[1] == acct.console_uid:
+                keys.append("a6api")
+        elif acct is None and account_id == "default":
+            keys.append("a6api")
+    return keys
 
 
 def mark_disabled(account_id: str, disabled: bool, *, path: str | Path | None = None) -> None:
@@ -122,14 +143,15 @@ def mark_disabled(account_id: str, disabled: bool, *, path: str | Path | None = 
         doc = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    key = _slot_key(account_id)
-    if key not in doc or not isinstance(doc[key], dict):
+    _keys = _slots_for_account(doc, account_id)
+    if not _keys:
         return
-    slot = doc[key]
-    if disabled:
-        slot["disabled"] = True
-    else:
-        slot.pop("disabled", None)
+    for key in _keys:
+        slot = doc[key]
+        if disabled:
+            slot["disabled"] = True
+        else:
+            slot.pop("disabled", None)
     tmp = p.with_name(p.name + ".guard.tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, ensure_ascii=False, indent=2)
@@ -148,6 +170,7 @@ def perform_cut(account_id: str, reason: str, *, retry_s: float = DEFAULT_RETRY_
         status="cooldown",
         cooldown_s=float(retry_s),
         state_file=state_file,
+        plugin_auth_path=plugin_auth,
         now=now,
     )
     try:
@@ -244,7 +267,8 @@ def run_test_guard(state_file: str | Path | None = None, *, retry_s: float = DEF
         else:
             extend = _ACCOUNTS.record_account_failure(
                 aid, reason=f"{MARK_PREFIX}retry", status="cooldown",
-                cooldown_s=float(retry_s), state_file=state_file, now=now_ts,
+                cooldown_s=float(retry_s), state_file=state_file,
+                plugin_auth_path=plugin_auth, now=now_ts,
             )
             summary.append({"account": aid, "retry": True, "error": err,
                             "active": extend.account.id if extend.account else None})

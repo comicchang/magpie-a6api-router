@@ -873,7 +873,7 @@ class PoolSelection:
     `target` —— 按分数升序的渠道 id（目标集合，不是平台的调度顺序）。
     `truncated_at` —— 因代差/上沿/容量丢弃合格候选时保留的条数；全部保留 → None。
     `near_group` —— 与上沿那名近分（≤×1.05）的完整连续组（含被 capacity 挡下的）。
-    `degradations` —— `候选不足:n` / `单成员降级`；健康目标成立时为空。
+    `degradations` —— `候选不足:n` / `单成员降级` / `单成员降级补足:2`（截断后池底补足至 2 条）；健康目标成立时为空。
     """
     target: tuple[int, ...]
     truncated_at: int | None
@@ -1318,6 +1318,19 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
                     break
                 quality.append(cand)
                 prev_score = cand.score
+    # 池底兜底（POOL FLOOR=2）：代差/累计带宽截断或备援价差超限后仍只剩 1 条时，
+    # 按分数序补入下一名合格候选凑满 `POOL_MIN_KEEP`，避免单点池无备援。
+    degradations: tuple[str, ...] = ()
+    if len(quality) < POOL_MIN_KEEP and total >= POOL_MIN_KEEP:
+        quality_ids = {c.channel_id for c in quality}
+        for cand in ordered:
+            if len(quality) >= POOL_MIN_KEEP:
+                break
+            if cand.channel_id not in quality_ids:
+                quality.append(cand)
+                quality_ids.add(cand.channel_id)
+        if len(quality) >= POOL_MIN_KEEP:
+            degradations = ("单成员降级补足:2",)
 
     # 若调用方显式指定有限 capacity，按近分组 + 多样性截断；默认 capacity=None 时不封顶，
     # 仅应用软供应商去重，让所有优质同价好渠道全部入池。
@@ -1344,7 +1357,7 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
                                      c.channel_id))
         target = tuple(c.channel_id for c in kept)
         return PoolSelection(target, len(target) if total > len(target) else None,
-                             band_ids, ())
+                             band_ids, degradations)
 
     kept = _apply_supplier_diversity(
         quality, max_per_supplier=max_per_supplier, tolerance=replace_gain
@@ -1352,7 +1365,7 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
     band_ids = tuple(c.channel_id for c in kept[target_max:]) if len(kept) > target_max else ()
     target = tuple(c.channel_id for c in kept)
     return PoolSelection(target, len(target) if total > len(target) else None,
-                         band_ids, ())
+                         band_ids, degradations)
 
 def break_even(row_a: dict, row_b: dict, w: Workload | None = None,
                hit_a: float | None = None, hit_b: float | None = None,
