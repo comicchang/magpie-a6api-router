@@ -146,6 +146,8 @@ APPLY_ENV = "DOTAI_A6_ROUTE_APPLY"
 
 # ---- 节奏常量（纯函数用；单测直接断言这些数字） ----
 NORMAL_ROUND_S = 3600        # 普通轮：每台机每小时一次
+DAILY_FULL_INTERVAL_S = 86400  # 冷盘全量刷新：每日一次（到期后的首个成员写轮放大全量）
+DAILY_FULL_STATE_KEY = "route-members-full"  # 每日全量轮最近成功时刻台账（state.json）
 STAGGER_MINUTES = 60         # 起点按 hostname 哈希错开到 0–59 分
 DEGRADED_CHECK_S = 900       # 降级检查间隔（计划口径 600–900s）
 EVIDENCE_TTL_S = 1800        # 模式/成员证据的有效期（2×降级检查；过期按 unknown 处理）
@@ -996,6 +998,19 @@ def note_deferral(members_state: dict, now_ts: float, reason: str) -> tuple[bool
     reports[reason] = int(now_ts)
     st["last_deferred"] = reports
     return True, st
+
+
+def _daily_full_due(state: dict, now_ts: float) -> bool:
+    """每日全量轮是否到期：state 无成功记录或距上次成功 ≥ DAILY_FULL_INTERVAL_S。"""
+    rec = (state or {}).get(DAILY_FULL_STATE_KEY)
+    if not isinstance(rec, dict):
+        return True
+    last = rec.get("last_ok_ts") or rec.get("last_run_ts") or 0
+    try:
+        last = float(last)
+    except (TypeError, ValueError):
+        return True
+    return now_ts - last >= DAILY_FULL_INTERVAL_S
 
 
 def members_decision(state: dict, now_ts: float, *, apply_enabled: bool, due: bool,
@@ -1871,6 +1886,9 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
     # 显式 DOTAI_A6_ROUTE_APPLY=0 关写）：只决定成员写阶段 `route-members` 能否执行。
     apply_enabled = (os.environ.get(APPLY_ENV) != "0") if apply_routes is None else apply_routes
     state = load_state()
+    # 每日全量轮到期判定（2026-12-15 用户裁定）：冷盘模型不再只靠活跃集轮转，
+    # 每日一次全量刷新兜底；只改变本轮成员写范围，不绕过模式门/退避状态机。
+    daily_full_due = _daily_full_due(state, now_ts) if (not only or only == APPLY_STATE_KEY) else False
     stages: dict[str, dict] = {}
     alerts: list[dict] = []
     host = _owner_host() if host is None else host
@@ -1960,7 +1978,7 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
                 stages[APPLY_STATE_KEY] = _skipped_active_models_error_entry(
                     APPLY_STATE_KEY, active_models_error
                 )
-        elif no_active_models and (not only or only == APPLY_STATE_KEY):
+        elif no_active_models and not daily_full_due and (not only or only == APPLY_STATE_KEY):
             decision["reason"] = "no_active_models"
             if write_due or only == APPLY_STATE_KEY:
                 stages[APPLY_STATE_KEY] = _skipped_no_active_models_entry(APPLY_STATE_KEY)
@@ -1977,7 +1995,7 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
                 plan_entry=_evidence_entry("route-plan"),
                 health_entry=_evidence_entry("route-health"),
             )
-            if decision["run"] and active_only_mode and active_models_list:
+            if decision["run"] and active_only_mode and active_models_list and not daily_full_due:
                 active_set = set(active_models_list)
                 if decision["models"]:
                     narrowed = [m for m in decision["models"] if m in active_set]
@@ -1990,12 +2008,18 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
                             stages[APPLY_STATE_KEY] = _skipped_no_active_models_entry(APPLY_STATE_KEY)
                 else:
                     decision["models"] = list(active_models_list)
+            scope_daily_full = bool(decision["run"] and daily_full_due)
+            if scope_daily_full:
+                # 每日全量轮（2026-12-15 用户裁定）：不收窄到活跃集——空 models 即
+                # route_pin 默认全量 our_models；demand-window 下方同步放开为 0。
+                # 只改本轮范围、不覆写 decision reason（scheduled/fast_repair 语义保留）。
+                decision["models"] = []
             state[APPLY_STATE_KEY] = decision["state"]
 
         members_stage = next((s for s in STAGES if s["name"] == APPLY_STATE_KEY), None)
         if decision["run"] and members_stage is not None:
             args = list(members_stage["args"])
-            if decision.get("reason") == "fast_repair":
+            if decision.get("reason") == "fast_repair" or scope_daily_full:
                 # 已由 route-health 实证降级（<2）/空池的快速修复不得被 demand-window 判成 idle_floor_ok 吞掉。
                 if "--demand-window" in args:
                     dw_idx = args.index("--demand-window")
@@ -2030,6 +2054,8 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
                 "last_error": write_meta["last_error"],
                 "last_ok_ts": write_meta["last_ok_ts"],
             }
+            if scope_daily_full and entry.get("status") != "error":
+                state[DAILY_FULL_STATE_KEY] = {"last_ok_ts": int(now_ts), "last_run_ts": int(now_ts)}
             for alert in entry["summary"].get("alerts") or []:
                 alerts.append({"stage": APPLY_STATE_KEY, **alert})
             if entry["status"] == "error":
