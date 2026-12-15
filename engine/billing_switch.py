@@ -69,29 +69,13 @@ CANDIDATE_SEMANTICS = ("equivalent", "variant")
 # 绑定定位辅助仅保留只读别名/解析工具；roles.yml 模板写入已删除。
 from . import switch_roles as _switch_roles
 from .switch_roles import (
-    EFFORT_SUFFIXES,
-    LOCATOR_KINDS,
-    SwitchError,
-    _KEY_RE,
-    _VALUE_RE,
-    _binding_locator_path,
-    _bindings_of,
-    _describe,
-    _get_locator,
-    _locator,
-    _locator_match,
-    _locator_parts,
-    _locator_path,
-    _norm_effort,
-    _roles_apply,
-    _roles_effective_line,
-    _roles_scan,
-    _set_locator,
-    _significant,
-    _spec_locator,
-    _split_ref,
     _split_value,
+    _split_ref,
+    _norm_effort,
+    _locator_parts,
+    _roles_scan,
 )
+
 
 def _norm_policy(raw) -> dict:
     """policy 缺项回默认（计划 §4.1）：只认已登记键，类型错 → 明示失败不猜值。"""
