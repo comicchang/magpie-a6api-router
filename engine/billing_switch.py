@@ -69,6 +69,9 @@ CANDIDATE_SEMANTICS = ("equivalent", "variant")
 # 绑定定位辅助仅保留只读别名/解析工具；roles.yml 模板写入已删除。
 from . import switch_roles as _switch_roles
 from .switch_roles import (
+    EFFORT_SUFFIXES,
+    LOCATOR_KINDS,
+    SwitchError,
     _split_value,
     _split_ref,
     _norm_effort,
