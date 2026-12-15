@@ -688,8 +688,10 @@ def _is_cache_collapsed(row: dict, *, floor_bps: int | None = None) -> bool:
         return has_enough_samples or _cr.no_cache_description(row.get("description"))
     # cache_read 缺失率坍缩（2026-12-15）：实测事件 ≥20（盖章门槛，见
     # a6api_measured_hits.overlay_cache_rates）且过半缺 cache_read 字段 →
-    # 无可验证缓存，按结构性坍缩剔除出成员候选。无章行（主路径 hits-only
-    # 调用方）不受影响，其缺失已按 0 命中计入实测 hit 走上方 hit 地板。
+    # 无可验证缓存，按结构性坍缩剔除出成员候选。盖章与 hit 覆盖解耦：
+    # 即便该行已有实测 hit（缺字段事件按 0 命中计入），missing_rate ≥0.5
+    # 仍独立触发坍缩；无章行（hits-only 旧调用方）不受影响，其缺失已按
+    # 0 命中计入实测 hit 走上方 hit 地板。
     missing_rate = row.get("measured_cache_missing_rate")
     if isinstance(missing_rate, (int, float)) and not isinstance(missing_rate, bool) \
             and float(missing_rate) >= 0.5:

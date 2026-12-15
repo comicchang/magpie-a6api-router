@@ -281,6 +281,11 @@ _ALL_STAGES: tuple[dict, ...] = (
     # 漂移巡检按天跑即可，高频只会重复出同一条提案。
     {"name": "pricing-drift", "script": "scripts/pricing_sync.py",
      "args": ["--check"], "interval_s": 86400, "timeout_s": 300},
+    # 池价新鲜度哨兵（纯本地只读，检查 billing-guard/pool-prices.json 的价龄与完整性）：
+    # 缺文件/无可检模型 = error（exit 2），条目过期/缺价 = findings（exit 1）。
+    # 脚本只在宿主仓（scripts/pool_price_sentinel.py），独立仓 STAGES 自动裁剪。
+    {"name": "pool-price-sentinel", "script": "scripts/pool_price_sentinel.py",
+     "args": ["--json"], "interval_s": 3600, "timeout_s": 60},
     # 远程 skill 仓库拉取（2026-11-20 裁定）：只 `pull --ff-only` **已存在**的仓库，
     # 新 skill 的安装/接线仍走 setup（本阶段绝不 clone、不新建链接）。
     {"name": "skills-refresh", "script": "scripts/sync_remote_skills.py",
@@ -301,7 +306,7 @@ _ALL_STAGES: tuple[dict, ...] = (
     {"name": "station-models", "script": "scripts/station_models_sync.py",
      "args": [], "interval_s": 86400, "timeout_s": 180},
 )
-# 独立仓库模式自动裁剪宿主专属脚本（pricing-drift / skills-refresh / station-models），
+# 独立仓库模式自动裁剪宿主专属脚本（pricing-drift / skills-refresh / station-models / pool-price-sentinel），
 # 宿主模式（脚本在位）保持全量阶段。
 STAGES: tuple[dict, ...] = tuple(
     _s for _s in _ALL_STAGES if (REPO_ROOT / _s["script"]).is_file()
@@ -1206,11 +1211,22 @@ def _summary_of(stage: str, stdout: str) -> dict:
     if stage == "spend-watch":
         # msg/severity 必须保留（2026-12-15）：此前只留 key/kind，数值证据在编排层被剥掉，
         # 完成包与用户可见面只剩 key、看不到「实际值 vs 阈值」——对齐 billing-guard 分支口径。
+        # 无 `alerts` 键 = 证据缺失（错误包/非 JSON 输出），绝不编造空数组冒充
+        # 「本轮无 critical」；摘要层如实缺键，终局由 spend_watch_critical_alerts 回落。
+        if not isinstance(payload, dict) or "alerts" not in payload:
+            return {"tail": tail, "balance_usd": (payload.get("balance_usd") if isinstance(payload, dict) else None)}
         alerts = payload.get("alerts") or []
         return {"alerts": [{"key": a.get("key"), "kind": a.get("kind"),
                             "severity": a.get("severity"), "msg": a.get("msg")}
                            for a in alerts if isinstance(a, dict)][:20],
                 "balance_usd": payload.get("balance_usd")}
+    if stage == "pool-price-sentinel":
+        return {"status": payload.get("status"), "ok": payload.get("ok"),
+                "checkedModels": payload.get("checkedModels"),
+                "freshModels": payload.get("freshModels"),
+                "alertCount": payload.get("alertCount"),
+                **({"alerts": payload.get("alerts")} if isinstance(payload.get("alerts"), list) else {}),
+                **({"error": payload.get("error")} if payload.get("error") else {})}
     if stage == "peak-profile":
         return {"models": len((payload.get("models") or {})),
                 "generated_at": payload.get("generated_at")}
@@ -1278,7 +1294,8 @@ def _prompt_inject_summary(text: str, tail: str) -> dict[str, Any]:
 STAGE_AREA = {"billing-guard": "A6API-GUARD", "spend-watch": "A6API-SPEND",
               "peak-profile": "A6API-PEAK", "route-plan": "A6API-ROUTE",
               "route-members": "A6API-ROUTE", "route-latency": "A6API-ROUTE",
-              "route-bait": "A6API-ROUTE", "route-prompt-inject": "A6API-ROUTE"}
+              "route-bait": "A6API-ROUTE", "route-prompt-inject": "A6API-ROUTE",
+              "pool-price-sentinel": "A6API-POOL-PRICE"}
 STATUS_KIND = {"findings": "FINDINGS", "disabled": "DISABLED", "degraded": "DEGRADED",
                "busy": "BUSY", "error": "ERROR"}
 
@@ -1622,12 +1639,21 @@ def _stage_state_record(prev: Any, entry: Mapping[str, Any], now_ts: float) -> d
     last_ok_ts = prev_map.get("last_ok_ts")
     if not is_error and not entry.get("skipped"):
         last_ok_ts = int(now_ts)
+    cur_summary = entry.get("summary") if isinstance(entry.get("summary"), dict) else {}
+    cur_alerts = cur_summary.get("alerts")
+    prev_alerts = prev_summary.get("alerts") if isinstance(prev_summary, dict) else None
+    # skipped 沿用旧口径保留上次摘要；error 时若本轮摘要无告警证据而上次有
+    # 非空 alerts，不得用空摘要覆盖last_summary（spend-watch 假清空根因）。
+    preserve_prev = bool(prev_summary) and (
+        bool(entry.get("skipped"))
+        or (is_error and bool(prev_alerts) and not cur_alerts)
+    )
     rec: dict[str, Any] = {
         "last_run_ts": int(now_ts),
         "status": status,
         # 保留阶段结果（含 billing-guard 整包）：宿主 60s 空轮会覆盖 last-success 包，
         # 健康检查需要从这里读取「最近一次真正运行」的覆盖/降级证据。
-        "last_summary": prev_summary if entry.get("skipped") and prev_summary else (entry.get("summary") or {}),
+        "last_summary": prev_summary if preserve_prev else cur_summary,
         "error_code": entry.get("error_code"),
         "fail_streak": fail_streak,
         "last_error": last_error,
@@ -1694,25 +1720,11 @@ def _notify_user(title: str, message: str) -> bool:
 # spend-watch critical 口径（2026-12-15）：坍缩/缓存/余额/欠费 + served 漂移/池价过期。
 # 此前 spend-watch 告警只进完成包 alerts 且 msg 被 _summary_of 剥掉，无人类可见面；
 # 现在固定进 packet["spend_watch_critical"]、render_table 专节与 billing-guard/alerts-latest.json。
-SPEND_WATCH_CRITICAL_KINDS = ("collapse", "cache", "balance", "debt", "served-drift", "stale-price")
+SPEND_WATCH_CRITICAL_KINDS = ("collapse", "cache", "balance", "debt", "served-drift", "stale-price", "stage-error")
 SPEND_ALERTS_LATEST_PATH = Path.home() / ".local" / "share" / "dotai" / "billing-guard" / "alerts-latest.json"
 
 
-def spend_watch_critical_alerts(stages: Mapping[str, Mapping[str, Any]],
-                                state: Mapping[str, Any] | None = None) -> list[dict]:
-    """spend-watch critical 告警抽取：本轮阶段摘要优先，缺席时回落 state 上次摘要。"""
-    raw: Any = None
-    entry = stages.get("spend-watch") if isinstance(stages, Mapping) else None
-    if isinstance(entry, Mapping):
-        summary = entry.get("summary")
-        if isinstance(summary, Mapping):
-            raw = summary.get("alerts")
-    if raw is None and isinstance(state, Mapping):
-        prev = state.get("spend-watch")
-        if isinstance(prev, Mapping):
-            last = prev.get("last_summary")
-            if isinstance(last, Mapping):
-                raw = last.get("alerts")
+def _critical_alerts_from(raw: Any) -> list[dict]:
     out: list[dict] = []
     for alert in raw or []:
         if not isinstance(alert, Mapping):
@@ -1724,11 +1736,74 @@ def spend_watch_critical_alerts(stages: Mapping[str, Mapping[str, Any]],
     return out
 
 
+def _prev_spend_alerts(state: Mapping[str, Any] | None) -> Any:
+    if not isinstance(state, Mapping):
+        return None
+    prev = state.get("spend-watch")
+    if isinstance(prev, Mapping):
+        last = prev.get("last_summary")
+        if isinstance(last, Mapping):
+            return last.get("alerts")
+    return None
+
+
+def _spend_watch_snapshot(stages: Mapping[str, Mapping[str, Any]],
+                          state: Mapping[str, Any] | None = None) -> tuple[list[dict], bool, str | None]:
+    """spend-watch critical 三态快照 → (alerts, fresh, fault)。
+
+    - fresh=True：本轮确有 spend-watch 结果（非 skipped/error 且摘要带
+      `alerts` 列表；`alerts=[]` 在此是真实「无 critical」）；
+    - fault 非空：本轮条目存在但 skipped/error/证据缺失——回落 state 上次
+      非空 critical 并附加一条 stage-error 故障项，绝不用空数组冒充无告警；
+    - 两者皆否：本轮未跑 spend-watch（如 60s 空轮），仅回落上次摘要外显，
+      不算故障、也不更新 alerts-latest.json。
+    """
+    entry = stages.get("spend-watch") if isinstance(stages, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return _critical_alerts_from(_prev_spend_alerts(state)), False, None
+    status = str(entry.get("status") or "")
+    summary = entry.get("summary")
+    has_alerts = isinstance(summary, Mapping) and isinstance(summary.get("alerts"), list)
+    if has_alerts and not entry.get("skipped") and status in ("ok", "findings", "healthy"):
+        return _critical_alerts_from(summary.get("alerts")), True, None
+    detail = str(entry.get("error") or entry.get("error_code")
+                 or entry.get("skip_reason") or status or "missing_evidence")[:200]
+    fault = f"spend-watch:{status or 'missing'}:{detail}"
+    out = _critical_alerts_from(_prev_spend_alerts(state))
+    out.append({"key": f"spend-watch:{status or 'missing'}", "kind": "stage-error",
+                "severity": "P1",
+                "msg": f"spend-watch 本轮无有效结果（{detail}），critical 回落最近一次有效摘要"})
+    return out, False, fault
+
+
+def spend_watch_critical_alerts(stages: Mapping[str, Mapping[str, Any]],
+                                state: Mapping[str, Any] | None = None) -> list[dict]:
+    """spend-watch critical 告警抽取：本轮真实结果优先，故障/缺席时回落 state 上次摘要（故障时附 stage-error 项）。"""
+    alerts, _fresh, _fault = _spend_watch_snapshot(stages, state)
+    return alerts
+
+
 def persist_spend_alerts_latest(alerts: list[dict], now_ts: float,
-                                path: Path | None = None) -> Path | None:
-    """billing-guard/alerts-latest.json：时间戳 + critical 条目（原子替换；写失败返回 None 不拖垮轮次）。"""
+                                path: Path | None = None, *, degraded: bool = False,
+                                error: str | None = None) -> Path | None:
+    """billing-guard/alerts-latest.json：时间戳 + critical 条目（原子替换；写失败返回 None 不拖垮轮次）。
+
+    正常（degraded=False）：`updated_at` = 本轮时刻，alerts 即本轮真实结果
+    （空数组亦为真实清空）。降级（degraded=True）：保留传入的最近非空
+    critical 与既有文件的 `updated_at`（证据时刻不刷新），另写
+    `degraded_at`/`degraded`/`error`——绝不用新时间戳把旧告警冒充成新鲜无告警。
+    """
     target = path if path is not None else SPEND_ALERTS_LATEST_PATH
-    payload = {"updated_at": _iso(now_ts), "alerts": alerts}
+    payload: dict[str, Any] = {"updated_at": _iso(now_ts), "alerts": alerts, "degraded": bool(degraded)}
+    if degraded:
+        payload["degraded_at"] = _iso(now_ts)
+        payload["error"] = error
+        try:
+            prev_doc = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prev_doc = {}
+        if isinstance(prev_doc, dict) and isinstance(prev_doc.get("updated_at"), str):
+            payload["updated_at"] = prev_doc["updated_at"]
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".json.tmp")
@@ -2164,9 +2239,17 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
         if status == "healthy" and (failed_stages or active_models_error):
             status = "degraded"
     # spend-watch critical 固定区块 + alerts-latest.json（2026-12-15 可见面）：
-    # 本轮没跑 spend-watch 时回落 state 上次摘要，文件仍刷新时间戳（无人看的问题在此收口）。
-    spend_critical = spend_watch_critical_alerts(stages, state)
-    spend_latest_path = persist_spend_alerts_latest(spend_critical, now_ts)
+    # 只有本轮确有 spend-watch 真实结果才刷新文件；阶段缺席（空轮）不写、
+    # 故障时保留最近非空 critical 并以 degraded/error 外显（不写空数组冒充无告警）。
+    spend_critical, spend_fresh, spend_fault = _spend_watch_snapshot(stages, state)
+    if spend_fresh:
+        spend_latest_path = persist_spend_alerts_latest(spend_critical, now_ts)
+    elif spend_fault is not None:
+        preserved = [a for a in spend_critical if a.get("kind") != "stage-error"]
+        spend_latest_path = persist_spend_alerts_latest(
+            preserved, now_ts, degraded=True, error=spend_fault)
+    else:
+        spend_latest_path = SPEND_ALERTS_LATEST_PATH if SPEND_ALERTS_LATEST_PATH.is_file() else None
     packet = build_packet(
         run_id=run_id, started_at=started_at, status=status, stages=stages,
         alerts=alerts, apply_enabled=apply_enabled,
@@ -2182,6 +2265,8 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
             "skipped_inactive_models": ctx["skipped_inactive_models"],
             "shared_cache": ctx["shared_cache"],
             "spend_watch_critical": spend_critical,
+            "spend_watch_degraded": spend_fault is not None,
+            "spend_watch_error": spend_fault,
             "spend_alerts_latest": str(spend_latest_path) if spend_latest_path else None,
         },
     )

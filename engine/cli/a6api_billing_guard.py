@@ -6012,7 +6012,7 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
     # 声明值编造。
     channel_hits = route_pin.measured_hit_evidence(
         station_events, now=now, window_s=route_pin.MEASURED_HIT_WINDOW_S)
-    context["channel_cache_hits"] = channel_hits.get("hits") or {}
+    context["channel_cache_hits"] = channel_hits
     # 审计面：两个窗必须分开读。`window` = 本轮**加载/应用**的事件窗（账本保留 24h、
     # replay 48h——事件应用口径不变）；`selection_*` = 渠道证据真正的选择窗（与 CLI 同一
     # 24h 口径，过期/未来行在 skipped 里按 stale/future/no_timestamp 外显）。绝不拿应用窗

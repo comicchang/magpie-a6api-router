@@ -801,16 +801,14 @@ def _run_apply_with_auth(
             return 0
         models = empty_models
         rows = rp.load_channels(rp._read_channels_path(args.channels))
-        measured = {"hits": {}}
+        measured = {"hits": {}, "missing": {}, "groups": [], "min_events": 20}
         peak_ctx = None
-        hits = None
         demand_window = 0
         _demand = None
     else:
         rows = rp.load_channels(rp._read_channels_path(args.channels))
         measured = rp._measured_for_command(args, models)
         peak_ctx = None
-        hits = measured.get("hits") or None
         demand_window = 0 if seed_empty else int(getattr(args, "demand_window", rp.DEMAND_WINDOW_DEFAULT) or 0)
         with ThreadPoolExecutor(max_workers=2) as prefetch:
             subs_future = prefetch.submit(
@@ -830,7 +828,7 @@ def _run_apply_with_auth(
     live_rows = _pool_ops.overlay_live_member_stats(rows, subs_by_model)
     # 公平打分（2026-11-24）：去除拉黑与 pin，所有供应商按统一综合分 S 公平竞争（denylist=None）。
     _unused_suggested, display_gates = rp.evaluate_pool_inputs(
-        live_rows, models, denylist=None, measured_hit=hits
+        live_rows, models, denylist=None, measured_hit=measured
     )
     perf_evidence = rp.recent_perf_evidence()
     overcharge_denied = rp.overcharge_denied_by_model(models)
@@ -857,7 +855,7 @@ def _run_apply_with_auth(
         excluded_peers_by_model=excluded_bleed_peers,
     )
     targets = rp.member_targets(
-        live_rows, models, denylist=None, measured_hit=hits,
+        live_rows, models, denylist=None, measured_hit=measured,
         recent_multipliers_by_model=rp.recent_multipliers_by_model(
             models, evidence=perf_evidence),
         overcharge_denied_by_model=overcharge_denied,

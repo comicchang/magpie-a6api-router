@@ -334,10 +334,9 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
         measured_raw = _measured_hits.load_measured_hits()
     except Exception:  # noqa: BLE001
         measured_raw = None
-    if isinstance(measured_raw, dict) and isinstance(measured_raw.get("hits"), dict):
-        measured = measured_raw.get("hits") or None
-    else:
-        measured = measured_raw
+    # 保留完整 measured 报告（hits+missing）：只传 hits 会剥掉 cache_read
+    # 缺失率证据，member_target 的 overlay 盖章随之失效。
+    measured = measured_raw
     try:
         recent = _recent_perf.load_recent_perf()
     except Exception:  # noqa: BLE001

@@ -428,14 +428,17 @@ def _balance_map(doc) -> dict:
     return out
 
 
-def _measured(report) -> tuple[dict, dict]:
-    """实测命中报告（measured_hit_evidence 形态）→ (hits, samples)。
+def _measured(report) -> tuple[dict, dict, dict]:
+    """实测命中报告（measured_hit_evidence 形态）→ (hits, samples, missing)。
 
     只认 (model, channel) 级同渠道 24h 实测；扁平 floats/面板声明值/跨渠道聚合一律不算。
+    `missing` = {model: {channel_id: cache_read 缺失率}}（完整报告才有，旧裸
+    hits dict 无此面 → {}）；与 hits 解耦透传，诊断面据此盖缺失率章。
     """
     if not isinstance(report, dict):
-        return {}, {}
+        return {}, {}, {}
     hits = report.get("hits") if isinstance(report.get("hits"), dict) else {}
+    missing = report.get("missing") if isinstance(report.get("missing"), dict) else {}
     groups = report.get("groups") if isinstance(report.get("groups"), list) else []
     samples: dict[tuple[str, int], int] = {}
     for group in groups:
@@ -446,7 +449,7 @@ def _measured(report) -> tuple[dict, dict]:
         if model is None or isinstance(cid, bool) or not isinstance(cid, int):
             continue
         samples[(model, cid)] = int(_num(group.get("events")) or 0)
-    return hits, samples
+    return hits, samples, missing
 
 
 def _price_observations(events) -> dict:
@@ -765,7 +768,11 @@ def collect_inputs(*, now=None, env: str | None = None, models_doc: dict | None 
         else:
             notes.append("generated_routes_missing:{0}".format(env))
     balance_map = _balance_map(balances)
-    hits, samples = _measured(measured_hits)
+    hits, samples, missing = _measured(measured_hits)
+    diag_measured = measured_hits if isinstance(measured_hits, dict) \
+        and isinstance(measured_hits.get("hits"), dict) else \
+        ({"hits": hits, "missing": missing, "groups": [], "skipped": {},
+          "min_events": 20} if (hits or missing) else hits)
     observations = _price_observations(events)
     route_events = [e for e in (events or ()) if isinstance(e, dict)
                     and e.get("source") == "route_event"]
@@ -857,7 +864,7 @@ def collect_inputs(*, now=None, env: str | None = None, models_doc: dict | None 
 
     # 诊断面（推荐/平台合格/计费上限）只吃有渠道身份的行：挂牌行会让 rank_channels 抛
     # KeyError（见 `_identity_channel_rows`）。漂移面照旧看全量（挂牌行也带 official_price）。
-    a6api_diag = _a6api_diagnostics(rankable_rows, doc, fb, hits, denylist, peak_profile,
+    a6api_diag = _a6api_diagnostics(rankable_rows, doc, fb, diag_measured, denylist, peak_profile,
                                     notes)
     rows.extend(_a6api_rows(a6api_diag, doc, fb, quality_for, balance_map, relay_state,
                             denylist))
@@ -920,7 +927,7 @@ def _drift_archive(models_doc, root) -> list[dict]:
 
 
 
-def _a6api_diagnostics(channel_rows, models_doc, fallback, hits, denylist,
+def _a6api_diagnostics(channel_rows, models_doc, fallback, measured_hit, denylist,
                        peak_profile, notes) -> dict:
     """A6API 逐模型三宽度诊断：推荐（我方 ≤10 ID）/ 平台合格（derive_pool_gates）。
 
@@ -945,11 +952,11 @@ def _a6api_diagnostics(channel_rows, models_doc, fallback, hits, denylist,
     for model in models:
         banned = short_context_excluded(model)
         selection = route_pin.rank_pin_candidates(channel_rows, model,
-                                                  measured_hit=hits or None,
+                                                  measured_hit=measured_hit or None,
                                                   denylist=denylist)
         candidates = [c for c in (selection.get("candidates") or [])
                       if c.get("channel_id") not in banned]
-        gate = route_pin.derive_pool_gates(channel_rows, model, measured_hit=hits or None)
+        gate = route_pin.derive_pool_gates(channel_rows, model, measured_hit=measured_hit or None)
         platform = [int(c) for c in (gate or {}).get("channels") or []]
         ceiling = _a6api_ceiling(channel_rows, model, candidates=candidates,
                                  platform_eligible=platform, peak_profile=profile,

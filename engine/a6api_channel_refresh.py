@@ -266,13 +266,12 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
 
     with ctx:
         measured = rp._measured_for_command(args, models)
-        hits = measured.get("hits") or None
         started = time.time()
         rows = rp.fetch_market_channels(
             args.base, sess, uid, models,
             pages_per_model=args.pages_per_model,
             price_cap_ratio=args.price_cap_ratio,
-            measured_hit=hits,
+            measured_hit=measured,
         )
         rows = _stamp_observed_at(rows, started)
         fetched_deduped = dedupe_market_rows(rows)
@@ -335,7 +334,7 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
         rp._print_measured_hits(measured)
         for model in models:
             try:
-                anchor = rp.price_anchor(deduped, model, measured_hit=hits)
+                anchor = rp.price_anchor(deduped, model, measured_hit=measured)
             except LookupError:
                 print(f"  锚 {model}: 无可评行（价格不可评，未参与停页判定）")
                 continue

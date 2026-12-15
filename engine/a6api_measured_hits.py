@@ -79,12 +79,15 @@ def overlay_cache_rates(rows: list[dict[str, Any]], model: str, measured) -> tup
 
     `measured` 可为 hits dict、{model:{cid:hit}}，也可为 load_measured_hits /
     measured_hit_evidence 的完整报告（自动解包 hits+missing）。完整报告下，
-    未获命中覆盖但有渠道级 cache_read 缺失率的成员行盖
-    `measured_cache_missing_rate` 章，供 ranker
-    有效成本惩罚与 channel_health 坍缩判定消费；已获命中覆盖的行不盖章
-    （缺失事件已按 0 命中计入 hit，避免双计）。model 级键 `0` 的缺失率
-    （平台聚合面，如 2026-12-15 served=plain 且 channel_id=None 的流量）
-    绝不盖到成员行——那不是任何成员渠道的证据。
+    每行独立按渠道级 `missing[model][cid]` 盖 `measured_cache_missing_rate`
+    章——与该行是否已有实测命中覆盖解耦：缺 `cache_read` 字段的事件在
+    hit 里按 0 命中上账只是其一，缺字段占比本身是独立证据面（ranker
+    有效成本惩罚与 channel_health 坍缩判定各消费一次，见
+    `channel_ranker.CACHE_MISSING_RATE_PENALTY` 与 `_is_cache_collapsed`
+    的 missing_rate 分支）。此前「有 hit 永不盖章」使同时有命中与高缺失
+    的渠道完全逃逸这两道惩罚。model 级键 `0` 的缺失率（平台聚合面，如
+    2026-12-15 served=plain 且 channel_id=None 的流量）绝不盖到成员行
+    ——那不是任何成员渠道的证据。
     """
     if measured is None:
         return rows, set()
@@ -114,6 +117,9 @@ def overlay_cache_rates(rows: list[dict[str, Any]], model: str, measured) -> tup
             if not isinstance(count, (int, float)) or isinstance(count, bool)
             else max(int(count), MEASURED_HIT_MIN_EVENTS)
         )
+        stamped_item = _stamp_missing_rate(item, model, missing_map)
+        if stamped_item is not None:
+            item = stamped_item
         cid = row.get("channel_id")
         if isinstance(cid, int) and not isinstance(cid, bool):
             measured_cids.add(cid)

@@ -1337,13 +1337,19 @@ def _approved_pins(model, *, current_pins=None):
     return sorted(set(live)), "current_pins", False
 
 
-def _channel_cache_hits(context, fallback, model) -> dict:
-    """context["channel_cache_hits"] → 该目标模型的 {channel_id: 实测命中}。
+def _channel_cache_slot(context, fallback, model, field: str) -> dict:
+    """context["channel_cache_hits"] 的单字段面（hits/missing）→ 该目标模型的 {channel_id: 值}。
 
-    规划面零 IO、零窗口过滤（口径由生产者定）；模型身份只走显式别名，歧义渠道丢弃。
+    上游可存完整 measured 报告（hits+missing+groups…，见 billing_guard
+    context 投影）也可存旧式裸 hits dict；完整报告按字段解包，裸 dict 只认
+    hits 面（missing 恒空）。模型身份只走显式别名，歧义渠道丢弃。
     """
     raw = _pick(context, "channel_cache_hits", default=None)
     if not isinstance(raw, dict) or not raw:
+        return {}
+    if isinstance(raw.get("hits"), dict) and any(k in raw for k in ("groups", "skipped", "min_events")):
+        raw = raw.get(field) if isinstance(raw.get(field), dict) else {}
+    elif field != "hits":
         return {}
     fallback = fallback if isinstance(fallback, dict) else {}
     canonical = _text(canonical_model(fallback, model))
@@ -1369,6 +1375,30 @@ def _channel_cache_hits(context, fallback, model) -> dict:
     for cid in conflicting:
         merged.pop(cid, None)
     return merged
+
+
+def _channel_cache_hits(context, fallback, model) -> dict:
+    """context["channel_cache_hits"] → 该目标模型的 {channel_id: 实测命中}（兼容完整报告与旧裸 dict）。"""
+    return _channel_cache_slot(context, fallback, model, "hits")
+
+
+def _channel_cache_missing(context, fallback, model) -> dict:
+    """context["channel_cache_hits"]（完整报告）→ 该目标模型的 {channel_id: cache_read 缺失率}。"""
+    return _channel_cache_slot(context, fallback, model, "missing")
+
+
+def _channel_cache_measured(context, fallback, model) -> dict:
+    """该目标模型的完整 measured 面（hits+missing）→ rank_pin_candidates 的 measured_hit。
+
+    键恒为入参 `model`（rank_pin_candidates 按行 model_name 查）；空证据 → {}。
+    """
+    hits = _channel_cache_hits(context, fallback, model)
+    missing = _channel_cache_missing(context, fallback, model)
+    if not hits and not missing:
+        return {}
+    return {"hits": ({model: hits} if hits else {}),
+            "missing": ({model: missing} if missing else {}),
+            "groups": [], "skipped": {}, "min_events": 20}
 
 
 def layer1_pool(verdicts, model, context=None, *, topk: int = PIN_TOPK,
@@ -1474,7 +1504,7 @@ def layer1_pool(verdicts, model, context=None, *, topk: int = PIN_TOPK,
     selection = route_pin.rank_pin_candidates(
         _ranker_rows(_market_rows(ctx), model, station=adapters.A6API_STATION, now=now_ts),
         model, workload=workload,
-        measured_hit=_channel_cache_hits(ctx, ctx.get("fallback"), model)
+        measured_hit=_channel_cache_measured(ctx, ctx.get("fallback"), model)
         or None, topk=topk)
     ranked_ids = [c["channel_id"] for c in selection.get("candidates") or []]
     for item in selection.get("excluded") or []:

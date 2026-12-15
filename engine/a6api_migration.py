@@ -305,7 +305,6 @@ def run_migrate_command(args: Any, rp: Any) -> int:
     models = rp.resolve_models(args)
     rows = rp.load_channels(rp._read_channels_path(args.channels))
     measured = rp._measured_for_command(args, models)
-    hits = measured.get("hits") or None
     token_id = rp.find_token_id(args.base, sess, uid, args.token_name)
     writer = ba.ManualPoolWriter(base=args.base, sess=sess, uid=uid,
                                  token_name=args.token_name)
@@ -318,7 +317,7 @@ def run_migrate_command(args: Any, rp: Any) -> int:
     stage = getattr(args, "stage", "audit")
     mode_target = "manual-only" if stage == "manual-only" or getattr(args, "manual_only", False) else "strict-gate"
     close_fallback = stage in ("close-fallback", "all") or bool(getattr(args, "close_fallback", False))
-    targets = rp.member_targets(rows, models, denylist=None, measured_hit=hits)
+    targets = rp.member_targets(rows, models, denylist=None, measured_hit=measured)
     plan = build_phase_minus_one_plan(
         models, subs_by_model, pins, rows,
         targets_by_model=targets,

@@ -818,8 +818,10 @@ CACHE_PRIOR_FALLBACK = 0.5
 # route_event 缺 cache_read（7.0%）且无任何成员行能被剔除——成员侧同类信号在
 # 本地账本 openai 事件里同样存在（当日 measured skipped.invalid_usage=89，此前
 # 整条丢弃）。0.5 系数：missing=1.0 → score ×1.5；missing=0.5 → ×1.25。
-# 与 measured hit 并存不双计：已按 0 命中计入实测 hit 的行不盖此章（见
-# a6api_measured_hits.overlay_cache_rates），盖章行是没有命中覆盖的成员。
+# 盖章与 hit 覆盖解耦（2026-12-15 复核更正）：有实测 hit 的行同样按渠道级
+# missing_rate 盖章（见 a6api_measured_hits.overlay_cache_rates）。hit 已含
+# 「缺字段按 0 命中」的成本折算，本因子是独立的证据缺失惩罚项（字段缺失
+# 占比本身），两者并存消费，不得因已有 hit 就豁免缺失率。
 CACHE_MISSING_RATE_PENALTY = 0.5
 
 

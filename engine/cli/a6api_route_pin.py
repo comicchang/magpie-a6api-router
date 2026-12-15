@@ -2218,9 +2218,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             return 0
         rows = load_channels(_read_channels_path(args.channels))
         measured = _measured_for_command(args, models)
-        hits = measured.get("hits") or None
-        # 早期校验：override/门槛非法值必须在任何网络取数前 exit 2（错误可读性契约）。
-        evaluate_pool_inputs(rows, models, denylist=None, measured_hit=hits)
+        evaluate_pool_inputs(rows, models, denylist=None, measured_hit=measured)
         token_id = find_token_id(args.base, sess, uid, token_name)
         subs = fetch_subscriptions(args.base, sess, uid, token_id)
         subs_by_model: dict[str, list[dict]] = {}
@@ -2230,7 +2228,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         # 否则 plan 展示的目标集可能不是 apply 实际写入的目标集。
         live_rows = _pool_ops_mod.overlay_live_member_stats(rows, subs_by_model)
         suggested, display_gates = evaluate_pool_inputs(
-            live_rows, models, denylist=None, measured_hit=hits)
+            live_rows, models, denylist=None, measured_hit=measured)
         perf_evidence = recent_perf_evidence()
         overcharge_denied = overcharge_denied_by_model(models)
         slow_denied = slow_denied_by_model(models, evidence=perf_evidence)
@@ -2256,7 +2254,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             excluded_peers_by_model=excluded_bleed_peers,
         )
         targets = member_targets(
-            live_rows, models, denylist=None, measured_hit=hits,
+            live_rows, models, denylist=None, measured_hit=measured,
             recent_multipliers_by_model=recent_multipliers_by_model(
                 models, evidence=perf_evidence),
             overcharge_denied_by_model=overcharge_denied,
