@@ -4430,7 +4430,7 @@ def _plan_optimization(st, diag) -> dict:
     refs = [_text(primary.get("evidence_ref")) or canonical]
     actions, proposals = [], []
     for face in selected:
-        face_auto = auto and not _proposal_only(
+        face_auto = auto and overlay is not None and not _proposal_only(
             face["role"], provider=face.get("provider"), provider_models=provider_models)
         extra = {"candidate": primary, "semantics": primary["semantics"],
                  "budget_reservation": (gate or {}).get("reservation"),
