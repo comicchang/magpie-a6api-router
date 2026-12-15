@@ -5300,7 +5300,7 @@ def _plan_model(st, diag) -> dict:
             return decision
         for face in selected:
             # 私有代码面 / 订阅面：同模型异站也只提案（契约 §4.2：私有不跨域、订阅不迁付费）。
-            face_auto = auto and not _proposal_only(
+            face_auto = auto and overlay is not None and not _proposal_only(
                 face["role"], provider=face.get("provider"),
                 provider_models=provider_models)
             extra = {"candidate": cand, "semantics": cand["semantics"],
