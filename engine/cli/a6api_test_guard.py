@@ -19,6 +19,16 @@ exit 0/1/2 与宿主 EXIT_BY_STATUS 同口径（findings=有断流/恢复事件=
 """
 from __future__ import annotations
 
+if not __package__:
+    import importlib as _importlib
+    import sys as _sys
+    from pathlib import Path as _BootstrapPath
+    _plugin_root = str(_BootstrapPath(__file__).resolve().parents[2])
+    if _plugin_root not in _sys.path:
+        _sys.path.insert(0, _plugin_root)
+    _importlib.import_module("engine.cli")
+    __package__ = "engine.cli"
+
 import argparse
 import json
 import os
@@ -26,14 +36,10 @@ import sys
 import time
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+from .. import load_engine_module as _load_engine_module
+from . import a6api_spend_watch as _SPEND
 
-from scripts.routing._plugin_engine import load_cli_module, load_engine_module
-
-_ACCOUNTS = load_engine_module("a6api_accounts")
-_SPEND = load_cli_module("a6api_spend_watch")
+_ACCOUNTS = _load_engine_module("a6api_accounts")
 
 JOB_NAME = "a6api-test-guard"
 KILL_SWITCH_PATH = Path.home() / ".cache" / "dotai" / "test-guard.disabled"
