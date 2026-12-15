@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""switch_roles — 模板与 roles.yml 的行级扫描、locator 校验与结构化绑定改写（从 billing_switch 拆分）。
+"""switch_roles — 角色绑定只读解析（从 billing_switch 拆分）。
 
 职责：
-- 模板中 `modelRoles.<name>` 与 `<parent>.agentModelOverrides.<name>` 的行级定位与精确改写；
-- `roles.yml` 的 `envs.<env>.<locator>` 结构化键增删改（保留注释与格式，写前自校验）；
+- `modelRoles.<name>` / `<parent>.agentModelOverrides.<name>` locator 的只读解析；
+- roles.yml 行级扫描（`_roles_scan`）与绑定投影；模板写入面已删除；
 - 统一 `SwitchError` 异常与 locator 形态校验（绝不按 model 盲扫自选角色）。
 """
 

@@ -66,8 +66,7 @@ DEFAULT_POLICY = {
 }
 # 候选语义：equivalent=wire 等价（同 id 或已登记别名）；variant=异模型/带日期变体
 CANDIDATE_SEMANTICS = ("equivalent", "variant")
-# 绑定定位辅助仅保留只读别名/解析工具；roles.yml 模板写入已删除。
-from . import switch_roles as _switch_roles
+# 绑定定位辅助仅保留只读解析工具；roles.yml 模板写入已删除。
 from .switch_roles import (
     EFFORT_SUFFIXES,
     LOCATOR_KINDS,
@@ -477,7 +476,7 @@ def _plan_circuit_release(path: Path, targets: list[dict], *, now_ts: float):
         "released": released,
     }
 
-# 模板扫描与 roles.yml 行级更新函数已抽离至 switch_roles.py 并于顶部 re-export。
+# roles.yml 模板写入已删除：billing guard 只保留只读绑定定位（switch_roles 解析）。
 
 def _provider_models(repo_root: Path) -> dict:
     """models.yml + magpie/providers.json → {provider: {model_id}}（缺文件 → SwitchError）。"""
