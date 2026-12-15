@@ -28,10 +28,11 @@ console-auth-required；网络/解析失败 → 对应面 error 字段，不中�
   listing 行无 type 不产生 settled。
 - 写失败 exit 2，原快照不变（先校验后原子替换）；按 station 合并，保留其它站条目
   （provider_status 共用同一 state_dir，整文件覆盖会互相抹掉读数）。
-- usage-snapshots.json（§5.1，relay 账号卡的本地读数面）：同一次刷新已取到的钱包余额 /
-  token 数与当日 type=2 扣费行折算成 `plan/user/balance/windows/nums` 标准卡面，**零额外
-  HTTP**；日志面失败时今日消耗置未知（半截分页不当完整日），本次读数失败则保留上次成功
-  卡面并标 last_error/stale（不把旧值冒充新鲜，首次失败落失败卡面报因）。
+- usage-snapshots.json（§5.1，relay 账号卡的本地读数面）：钱包余额/token 数复用同一次刷新
+  已取到的读数；「今日消耗」额外调 1 次 `/api/log/self/stat` 取当日全量合计（日志行分页
+  默认仅 300 行，行求和在高流量日会低报一个数量级）；stat 失败时今日消耗置未知（禁回落
+  截断行求和），本次读数失败则保留上次成功卡面并标 last_error/stale（不把旧值冒充新鲜，
+  首次失败落失败卡面报因）。
 """
 
 from __future__ import annotations
@@ -98,6 +99,7 @@ _pool_gates = _load_engine_module("a6api_pool_gates")
 _pool_ops = _load_engine_module("a6api_pool_ops")
 _measured_hits = _load_engine_module("a6api_measured_hits")
 _recent_perf = _load_engine_module("a6api_recent_perf")
+_scope_mod = _load_engine_module("a6api_scope")
 
 UA = "curl/8.7.1"
 DEFAULT_BASE = "https://cf.a6api.net"
@@ -1354,23 +1356,45 @@ def today_spend_usd(log_rows: list[dict] | None, *, now: object = None) -> float
             total += amount
     return total / QUOTA_PER_USD
 
+def fetch_today_spend_usd(base: str, token: str, uid: str | None, *, now: object = None) -> float:
+    """当日全量扣费（USD）：`/api/log/self/stat` 自北京零点起的 quota 合计（÷50 万）。
+
+    与 a6api_spend_watch 的账户全量口径同源：日志行分页（默认 300 行）在高流量日
+    只覆盖最近一小段窗口，行求和会把今日消耗低报一个数量级，故卡面今日值只能走
+    本接口。失败抛错由调用方转未知——禁回落截断行求和冒充全量。
+    """
+    since = int(usage_snap.bj_day_start(now=now))
+    totals = _scope_mod.fetch_usage_totals(base, token, uid or "", since, console_token=token)
+    charge = totals.get("charge_usd") if isinstance(totals, dict) else None
+    if isinstance(charge, bool) or not isinstance(charge, (int, float)) or not math.isfinite(float(charge)):
+        raise RuntimeError(f"stat 当日合计缺失或非数字: {charge!r}（禁回落 0 伪造今日消耗）")
+    return float(charge)
+
 
 def usage_card(doc: dict, log_rows: list[dict] | None, *,
-               log_error: str | None = None, now: object = None) -> tuple[dict | None, str | None]:
+               log_error: str | None = None, now: object = None,
+               today_usd_override: float | None = None,
+               today_error: str | None = None) -> tuple[dict | None, str | None]:
     """本次刷新已取到的三面 → (relay 账号卡 payload, 失败原因)。
 
     - `(card, None)` 拿到可用读数（余额或今日至少一项）→ 成功刷新；
     - `(None, 原因)` 读数失败（网络/HTTP/解析）→ 写者保留上次成功卡面并标 `stale`；
     - `(None, None)` 结构性不可查（缺 console 会话）或没有任何可用读数 → 不改档。
 
-    `log_error` 非空时「今日消耗」置未知：半截分页求和会低报今日（漏掉 <3h 告警证据），
-    余额/keys 面照旧可写。余额只取钱包/token 面（credits），绝不把账单 settled 混进来。
+    `log_error` 非空且无 `today_usd_override` 时「今日消耗」置未知：半截分页求和会低报今日
+    （漏掉 <3h 告警证据）；`today_usd_override`（stat 当日全量）优先，`today_error` 非空时
+    同样置未知。余额/keys 面照旧可写。余额只取钱包/token 面（credits），绝不把账单 settled 混进来。
     """
     wallet = doc.get("wallet") if isinstance(doc.get("wallet"), dict) else {}
     account = doc.get("account") if isinstance(doc.get("account"), dict) else {}
     balance = _balance_usd(account, wallet)
     tokens = account.get("tokens") if isinstance(account.get("tokens"), list) else None
-    today = None if log_error else today_spend_usd(log_rows, now=now)
+    if today_usd_override is not None:
+        today = today_usd_override
+    elif log_error or today_error:
+        today = None
+    else:
+        today = today_spend_usd(log_rows, now=now)
     if balance is None and today is None:
         reasons = [
             str(face.get("error"))
@@ -1398,7 +1422,9 @@ def write_usage_snapshot(doc: dict, log_rows: list[dict] | None, *,
                          snapshot_dir_override: str | Path | None = None,
                          now: object = None,
                          account_id: str | None = None,
-                         key_tail: str | None = None) -> tuple[Path, bool]:
+                         key_tail: str | None = None,
+                         today_usd_override: float | None = None,
+                         today_error: str | None = None) -> tuple[Path, bool]:
     """写 a6api 站的 relay 账号卡快照；返回 (档案路径, 本次是否真的写了)。
 
     多账号隔离（严禁不同账号互相覆写余额）：
@@ -1407,7 +1433,8 @@ def write_usage_snapshot(doc: dict, log_rows: list[dict] | None, *,
       `a6api#key-<tail>`），绝不覆盖 `a6api` 主槽快照——relay 的默认账号卡不会把
       别的账号余额当成自己的。
     """
-    card, error = usage_card(doc, log_rows, log_error=log_error, now=now)
+    card, error = usage_card(doc, log_rows, log_error=log_error, now=now,
+                             today_usd_override=today_usd_override, today_error=today_error)
     path = usage_snap.snapshot_path(snapshot_dir(snapshot_dir_override))
     if card is None and error is None:
         return path, False
@@ -1478,8 +1505,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "刷新成功后把白名单余额/账单快照原子写入 billing-guard 状态目录（默认关；"
-            "写失败 exit 2 且原快照不变），并用同一次已取到的读数写 relay 账号卡本地快照 "
-            "usage-snapshots.json（零额外 HTTP）。自动链绝不隐式启用该模式。"
+            "写失败 exit 2 且原快照不变），并写 relay 账号卡本地快照 usage-snapshots.json"
+            "（今日消耗额外 1 次 stat 全量合计）。自动链绝不隐式启用该模式。"
         ),
     )
     ap.add_argument(
@@ -1513,8 +1540,8 @@ def main(argv: list[str] | None = None) -> int:
         metavar="N",
         help=(
             f"仅 --write-snapshot 生效：控制台日志（/api/log/self）抓取页数，每页 {LOG_PAGE_SIZE} 行，"
-            "默认 %(default)s；0 表示不抓（快照只剩 listing 行，不产生 settled，"
-            "账号卡「今日消耗」也置未知）"
+            "默认 %(default)s；0 表示不抓（快照只剩 listing 行，不产生 settled；"
+            "账号卡「今日消耗」仍走 stat 全量合计，与日志分页无关）"
         ),
     )
     args = ap.parse_args(argv)
@@ -1527,6 +1554,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     log_rows: list[dict] = []
     log_error: str | None = None
+    today_usd_override: float | None = None
+    today_error: str | None = None
     if args.write_snapshot:
         _, sess, token, uid = _creds(args.account)
         log_rows, log_error = collect_log_rows(base, sess, token, uid, args.log_pages)
@@ -1536,6 +1565,16 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         doc["usage"] = usage_face(log_rows, error=log_error)
+        eff_token = token or sess
+        if eff_token:
+            try:
+                today_usd_override = fetch_today_spend_usd(base, eff_token, uid)
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                today_error = str(exc)[:160]
+                print(
+                    f"[warn] 当日 stat 全量合计读取失败（卡片今日消耗置未知，不回落截断行求和）: {today_error}",
+                    file=sys.stderr,
+                )
     print(json.dumps(doc, ensure_ascii=False))
     if args.write_status_snapshot:
         try:
@@ -1557,8 +1596,8 @@ def main(argv: list[str] | None = None) -> int:
             "[snapshot] " + " ".join(f"{name}->{path}" for name, path in paths.items()),
             file=sys.stderr,
         )
-        # 账号卡用量快照：同一次刷新、同一 state_dir、零额外 HTTP；失败只影响卡片读数，
-        # 已写成的 balance/charge 不回滚（账本证据优先）。
+        # 账号卡用量快照：同一次刷新、同一 state_dir；今日消耗走 stat 全量合计（见上），
+        # 失败只影响卡片读数，已写成的 balance/charge 不回滚（账本证据优先）。
         try:
             acct_key, _, _, _ = _creds(args.account)
             usage_path, usage_written = write_usage_snapshot(
@@ -1568,6 +1607,8 @@ def main(argv: list[str] | None = None) -> int:
                 snapshot_dir_override=args.snapshot_dir,
                 account_id=doc.get("accountId") or args.account,
                 key_tail=(acct_key[-4:] if isinstance(acct_key, str) and len(acct_key) >= 4 else None),
+                today_usd_override=today_usd_override,
+                today_error=today_error,
             )
         except (OSError, usage_snap.UsageSnapshotError) as exc:
             print(f"[error] usage 快照写入失败（balance/charge 已写入）: {exc}", file=sys.stderr)

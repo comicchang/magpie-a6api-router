@@ -47,6 +47,7 @@ from .channel_ranker import (DEFAULT_WEIGHTS, DuplicateChannelRows, Workload,  #
                                          load_channel_rows, prices, rank_channels,
                                          short_context_excluded)
 from ._host_bridge import get_yaml_compat as _get_yaml_compat  # noqa: E402
+from .a6api_measured_hits import MEASURED_HIT_MIN_EVENTS  # noqa: E402
 
 yaml = _get_yaml_compat()
 
@@ -772,7 +773,7 @@ def collect_inputs(*, now=None, env: str | None = None, models_doc: dict | None 
     diag_measured = measured_hits if isinstance(measured_hits, dict) \
         and isinstance(measured_hits.get("hits"), dict) else \
         ({"hits": hits, "missing": missing, "groups": [], "skipped": {},
-          "min_events": 20} if (hits or missing) else hits)
+          "min_events": MEASURED_HIT_MIN_EVENTS} if (hits or missing) else hits)
     observations = _price_observations(events)
     route_events = [e for e in (events or ()) if isinstance(e, dict)
                     and e.get("source") == "route_event"]

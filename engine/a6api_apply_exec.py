@@ -26,6 +26,7 @@ from .a6api_apply_helpers import (
     _switch_same,
     preview_gate_plan,
 )
+from .a6api_measured_hits import MEASURED_HIT_MIN_EVENTS
 
 ApiError = a6api_http.ApiError
 DEMAND_WINDOW_DEFAULT = 30 * 60
@@ -801,7 +802,7 @@ def _run_apply_with_auth(
             return 0
         models = empty_models
         rows = rp.load_channels(rp._read_channels_path(args.channels))
-        measured = {"hits": {}, "missing": {}, "groups": [], "min_events": 20}
+        measured = {"hits": {}, "missing": {}, "groups": [], "min_events": MEASURED_HIT_MIN_EVENTS}
         peak_ctx = None
         demand_window = 0
         _demand = None

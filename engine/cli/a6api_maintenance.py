@@ -1193,6 +1193,16 @@ def _stage_status(exit_code: int, stage: str, stdout: str) -> str:
     return base
 
 
+def _spend_watch_alerts_well_formed(raw: Any) -> bool:
+    """spend-watch alerts 是否结构完整：list 且每条为 dict 并带非空 str `kind`。
+
+    非 list / 含非 dict 条目 / 缺 kind（critical 分类结构）一律畸形——绝不滤剩空数组
+    冒充 fresh「无 critical」；合法空 list 返回 True（真实无告警）。
+    """
+    return isinstance(raw, list) and all(
+        isinstance(a, Mapping) and isinstance(a.get("kind"), str) and bool(a.get("kind"))
+        for a in raw)
+
 def _summary_of(stage: str, stdout: str) -> dict:
     """从阶段 stdout 抽摘要（容忍非 JSON / 多行）。"""
     text = stdout.strip()
@@ -1215,7 +1225,11 @@ def _summary_of(stage: str, stdout: str) -> dict:
         # 「本轮无 critical」；摘要层如实缺键，终局由 spend_watch_critical_alerts 回落。
         if not isinstance(payload, dict) or "alerts" not in payload:
             return {"tail": tail, "balance_usd": (payload.get("balance_usd") if isinstance(payload, dict) else None)}
-        alerts = payload.get("alerts") or []
+        alerts = payload.get("alerts")
+        # 畸形摘要（alerts 非 list / 含非 dict 条目 / 条目缺 kind critical 结构）不得
+        # 滤剩空数组冒充 fresh「无 critical」：与无键同口径不写 alerts 键，终局回落 prev。
+        if not _spend_watch_alerts_well_formed(alerts):
+            return {"tail": tail, "balance_usd": payload.get("balance_usd")}
         return {"alerts": [{"key": a.get("key"), "kind": a.get("kind"),
                             "severity": a.get("severity"), "msg": a.get("msg")}
                            for a in alerts if isinstance(a, dict)][:20],
@@ -1647,6 +1661,9 @@ def _stage_state_record(prev: Any, entry: Mapping[str, Any], now_ts: float) -> d
     preserve_prev = bool(prev_summary) and (
         bool(entry.get("skipped"))
         or (is_error and bool(prev_alerts) and not cur_alerts)
+        # 摘要缺 alerts 键 = 无证据（错误包/畸形摘要），不得用缺键摘要覆盖上次非空
+        # critical；合法空 list（genuine alerts=[]）不在此列，仍正常清空。
+        or (bool(prev_alerts) and "alerts" not in cur_summary)
     )
     rec: dict[str, Any] = {
         "last_run_ts": int(now_ts),
@@ -1725,8 +1742,10 @@ SPEND_ALERTS_LATEST_PATH = Path.home() / ".local" / "share" / "dotai" / "billing
 
 
 def _critical_alerts_from(raw: Any) -> list[dict]:
+    if not isinstance(raw, (list, tuple)):
+        return []
     out: list[dict] = []
-    for alert in raw or []:
+    for alert in raw:
         if not isinstance(alert, Mapping):
             continue
         if str(alert.get("kind") or "") not in SPEND_WATCH_CRITICAL_KINDS:
@@ -1763,7 +1782,9 @@ def _spend_watch_snapshot(stages: Mapping[str, Mapping[str, Any]],
         return _critical_alerts_from(_prev_spend_alerts(state)), False, None
     status = str(entry.get("status") or "")
     summary = entry.get("summary")
-    has_alerts = isinstance(summary, Mapping) and isinstance(summary.get("alerts"), list)
+    # 畸形 alerts（非 list/含非 dict/缺 kind）不是 fresh 证据，与缺键同口径走回落；
+    # 合法空 list 仍是真实「无 critical」。
+    has_alerts = isinstance(summary, Mapping) and _spend_watch_alerts_well_formed(summary.get("alerts"))
     if has_alerts and not entry.get("skipped") and status in ("ok", "findings", "healthy"):
         return _critical_alerts_from(summary.get("alerts")), True, None
     detail = str(entry.get("error") or entry.get("error_code")

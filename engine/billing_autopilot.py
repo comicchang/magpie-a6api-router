@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 from . import billing_adapters as adapters
+from .a6api_measured_hits import MEASURED_HIT_MIN_EVENTS
 
 JOURNAL_PATH = Path.home() / ".cache" / "dotai" / "billing-guard" / "actions.jsonl"
 # 审计台账 append-only；每轮复算预算/冷却/退避只需要「最近」部分：
@@ -1398,7 +1399,7 @@ def _channel_cache_measured(context, fallback, model) -> dict:
         return {}
     return {"hits": ({model: hits} if hits else {}),
             "missing": ({model: missing} if missing else {}),
-            "groups": [], "skipped": {}, "min_events": 20}
+            "groups": [], "skipped": {}, "min_events": MEASURED_HIT_MIN_EVENTS}
 
 
 def layer1_pool(verdicts, model, context=None, *, topk: int = PIN_TOPK,
