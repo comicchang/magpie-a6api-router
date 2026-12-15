@@ -106,7 +106,12 @@ def detect_retry_due(state: dict, now: float,
     return out
 
 
-def _slots_for_account(doc: dict, account_id: str) -> list[str]:
+def _slots_for_account(
+    doc: dict,
+    account_id: str,
+    *,
+    plugin_auth_path: str | Path | None = None,
+) -> list[str]:
     """目标账号在 plugin-auth 中的槽位键：命名槽 + 按 uid 归属的裸槽。
 
     裸槽轮换后归属活跃账号（a6api_accounts.rotate_bare_auth_slot），按约定键
@@ -115,20 +120,35 @@ def _slots_for_account(doc: dict, account_id: str) -> list[str]:
     """
     keys: list[str] = []
     named = f"a6api#{account_id}"
-    if isinstance(doc.get(named), dict):
+    named_slot = doc.get(named)
+    if isinstance(named_slot, dict):
         keys.append(named)
     bare = doc.get("a6api")
     if isinstance(bare, dict) and "a6api" not in keys:
-        try:
-            accts = _ACCOUNTS.load_accounts(os.environ, include_plugin_auth=True)
-        except Exception:
-            accts = ()
-        acct = next((a for a in accts if a.id == account_id), None)
-        if acct is not None and acct.console_uid:
-            if _ACCOUNTS._parse_plugin_console_auth(bare)[1] == acct.console_uid:
+        bare_uid = _ACCOUNTS._parse_plugin_console_auth(bare)[1]
+        named_uid = (
+            _ACCOUNTS._parse_plugin_console_auth(named_slot)[1]
+            if isinstance(named_slot, dict)
+            else ""
+        )
+        if named_uid:
+            if bare_uid == named_uid:
                 keys.append("a6api")
-        elif acct is None and account_id == "default":
-            keys.append("a6api")
+        else:
+            try:
+                accts = _ACCOUNTS.load_accounts(
+                    os.environ,
+                    plugin_auth_path=plugin_auth_path,
+                    include_plugin_auth=True,
+                )
+            except Exception:
+                accts = ()
+            acct = next((a for a in accts if a.id == account_id), None)
+            if acct is not None and acct.console_uid:
+                if bare_uid == acct.console_uid:
+                    keys.append("a6api")
+            elif acct is None and account_id == "default":
+                keys.append("a6api")
     return keys
 
 
@@ -143,7 +163,7 @@ def mark_disabled(account_id: str, disabled: bool, *, path: str | Path | None = 
         doc = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    _keys = _slots_for_account(doc, account_id)
+    _keys = _slots_for_account(doc, account_id, plugin_auth_path=p)
     if not _keys:
         return
     for key in _keys:

@@ -168,3 +168,82 @@ def test_compat_help_entrypoint() -> None:
     )
     assert proc.returncode == 0
     assert "usage:" in proc.stdout.lower()
+
+
+def test_resolve_active_account_keeps_rotated_standby_and_failovers_on_depletion(
+    tmp_path, monkeypatch
+) -> None:
+    """轮换给非活跃槽位打 disabled=True 后，resolve_active_account 仍应看见备选并能自动 failover。"""
+    _two_account_env(monkeypatch)
+    auth = _plugin_auth(tmp_path, monkeypatch)
+    state_file = tmp_path / "accounts-state.json"
+
+    sw = accounts.switch_active_account(
+        "comicchang", state_file=state_file, plugin_auth_path=auth, include_plugin_auth=True, now=100
+    )
+    assert sw.account is not None and sw.account.id == "comicchang"
+    assert json.loads(auth.read_text())["a6api#default"]["disabled"] is True
+
+    res = accounts.resolve_active_account(
+        state_file=state_file, plugin_auth_path=auth, include_plugin_auth=True, now=101
+    )
+    assert res.account is not None and res.account.id == "comicchang"
+    assert res.standby_accounts == ("default",)
+
+    # 活跃账号余额归零后，只读解析应 failover 到 default（而非因槽位 disabled 判无备选）
+    accounts.update_account_balance("comicchang", 0.0, state_file=state_file, now=102)
+    res2 = accounts.resolve_active_account(
+        state_file=state_file, plugin_auth_path=auth, include_plugin_auth=True, now=103
+    )
+    assert res2.account is not None and res2.account.id == "default"
+    assert res2.reason == "failover_healthy"
+
+    # ENV 显式禁用仍严格生效
+    monkeypatch.setenv("A6API_ACCOUNT_DEFAULT_DISABLED", "1")
+    res3 = accounts.resolve_active_account(
+        state_file=state_file, plugin_auth_path=auth, include_plugin_auth=True, now=104
+    )
+    assert res3.account is not None and res3.account.id == "comicchang"
+    assert res3.standby_accounts == ()
+
+
+def test_usage_card_does_not_fallback_to_truncated_logs_when_stat_errors() -> None:
+    """stat 全量合计失败（today_error 非空）时，禁止回落截断 log_rows 求和冒充全天消耗。"""
+    status_mod = load_cli_module("a6api_status")
+    now = 1797336000.0
+    doc = {"wallet": {"balanceUsd": 3.5}, "account": {"tokens": [{}]}}
+    rows = [{"type": 2, "created_at": now - 10, "quota": 500_000}]
+    card, err = status_mod.usage_card(doc, rows, today_error="HTTP 502", now=now)
+    assert err is None and card is not None
+    assert "todayUsd" not in (card.get("nums") or {})
+    assert card["nums"]["balanceUsd"] == 3.5
+
+
+def test_mark_disabled_respects_explicit_path_uid(tmp_path, monkeypatch) -> None:
+    """mark_disabled 显式传 path 时按该文件槽位 UID 匹配裸槽，不读宿主 plugin-auth。"""
+    monkeypatch.delenv("A6API_ACCOUNTS", raising=False)
+    monkeypatch.delenv("DOTAI_A6API_PLUGIN_AUTH_FILE", raising=False)
+    auth = tmp_path / "isolated-auth.json"
+    auth.write_text(json.dumps({
+        "a6api": {"type": "api", "key": "sk-comic", "consoleUid": "9999"},
+        "a6api#comicchang": {"type": "api", "key": "sk-comic", "consoleUid": "9999"},
+        "a6api#default": {"type": "api", "key": "sk-def", "consoleUid": "8888"},
+    }))
+    guard.mark_disabled("default", True, path=auth)
+    doc = json.loads(auth.read_text())
+    assert doc["a6api#default"]["disabled"] is True
+    assert "disabled" not in doc["a6api"]
+
+
+def test_billing_switch_error_symbols_present(tmp_path) -> None:
+    """switch_roles 瘦身后 billing_switch 仍导出 SwitchError/LOCATOR_KINDS/EFFORT_SUFFIXES。"""
+    import pytest
+
+    bs = load_engine_module("billing_switch")
+    assert hasattr(bs, "EFFORT_SUFFIXES") and len(bs.EFFORT_SUFFIXES) > 0
+    assert hasattr(bs, "LOCATOR_KINDS") and "role" in bs.LOCATOR_KINDS
+    assert hasattr(bs, "SwitchError")
+    with pytest.raises(bs.SwitchError):
+        bs.load_fallback(tmp_path / "missing.json")
+    with pytest.raises(bs.SwitchError):
+        bs._cli_locator("invalid-locator")

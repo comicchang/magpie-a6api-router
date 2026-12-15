@@ -670,12 +670,32 @@ def rotate_bare_auth_slot(
     target_id = normalize_account_id(account.id)
     preserved = False
     if target_id == DEFAULT_ACCOUNT_ID:
-        src = doc.get(f"a6api#{DEFAULT_ACCOUNT_ID}")
+        src = next(
+            (
+                v
+                for k, v in doc.items()
+                if isinstance(k, str)
+                and k.startswith("a6api#")
+                and isinstance(v, dict)
+                and normalize_account_id(k[len("a6api#"):]) == DEFAULT_ACCOUNT_ID
+            ),
+            None,
+        )
         if not isinstance(src, dict):
             return False
         new_bare = copy.deepcopy(src)
     else:
-        src = doc.get(f"a6api#{target_id}")
+        src = next(
+            (
+                v
+                for k, v in doc.items()
+                if isinstance(k, str)
+                and k.startswith("a6api#")
+                and isinstance(v, dict)
+                and normalize_account_id(k[len("a6api#"):]) == target_id
+            ),
+            None,
+        )
         if isinstance(src, dict):
             new_bare = copy.deepcopy(src)
         elif account.model_token or account.console_api_key:
@@ -700,7 +720,12 @@ def rotate_bare_auth_slot(
                 for k, v in doc.items()
                 if isinstance(k, str) and k.startswith("a6api#") and isinstance(v, dict)
             }
-            if bare_uid and bare_uid not in named_uids:
+            bare_key = _clean_env_value(str(bare.get("key") or bare.get("access") or ""))
+            new_key = _clean_env_value(str(new_bare.get("key") or new_bare.get("access") or ""))
+            should_preserve = (bool(bare_uid) and bare_uid not in named_uids) or (
+                not bare_uid and bool(bare_key) and bare_key != new_key
+            )
+            if should_preserve:
                 doc["a6api#default"] = copy.deepcopy(bare)
                 preserved = True
     # 网关 loader 账号池按槽位 disabled 摘流：切换后只保留目标账号启用，
@@ -1013,10 +1038,13 @@ def resolve_active_account(
         plugin_auth_path=plugin_auth_path,
         include_plugin_auth=include_plugin_auth,
     )
+    # 轮换会把非活跃槽位打 disabled=True 供 Magpie loader 摘流；只读解析与 failover
+    # 仍须看见这些备选账号（仅 ENV 显式 DISABLED=1 的才真正禁用）。
+    effective_accounts = _override_slot_disabled(accounts, source)
     state = load_account_state(path)
     env_active = normalize_account_id(_clean_env_value(source.get("A6API_ACTIVE_ACCOUNT")))
     return _resolve_from_state(
-        accounts,
+        effective_accounts,
         state,
         env_active=env_active,
         now_ts=now_ts,
