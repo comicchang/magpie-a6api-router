@@ -466,6 +466,26 @@ def cost_line(p: dict[str, float], w: Workload) -> tuple[float, float]:
             i * r * w.cache_discount * (p["write"]-p["read"]))
 
 
+def peak_multiplier(now_ts: float | None, model: str) -> float:
+    """当前计费高峰因子（用户裁定 2026-12-16：评分必须用当前价格，不是低谷公告价）。
+
+    平台对 deepseek 系在高峰时段按官方 ×2 计费（DeepSeek 官方高峰时段：
+    01:00–04:00 UTC 与 06:00–10:00 UTC）。评分发生在高峰时段时，渠道的「当前价格」
+    是低谷公告价的 2 倍——若仍按公告价评分，高峰 ×2 的低价渠道会被低估入池，
+    高峰时段实际成本翻倍且监控按低谷估算（上轮余额盲区同类）。其他模型族的平台
+    高峰时段未定义 → 因子恒 1.0。
+    """
+    if "deepseek" not in model.lower():
+        return 1.0
+    if now_ts is None or not isinstance(now_ts, (int, float)) or isinstance(now_ts, bool):
+        return 1.0
+    h = int(float(now_ts)) % 86400 // 3600
+    for start, end in ((1, 4), (6, 10)):
+        if start <= h < end:
+            return 2.0
+    return 1.0
+
+
 def effective_cost(p: dict[str, float], h: float, w: Workload) -> float:
     number(h, "hit_rate", maximum=1)
     a, b = cost_line(p, w)
@@ -1044,6 +1064,12 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
         p = h = None
         try:
             p, _price_flags = prices(row)
+            if p is not None:
+                pm = peak_multiplier(now_f if check_price_age else None, model)
+                if pm != 1.0:
+                    p = {k: (v * pm if isinstance(v, (int, float)) and not isinstance(v, bool)
+                             else v) for k, v in p.items()}
+                    reasons.append(f"peak_current_price_x{pm}" if False else f"peak_price_x{pm}")
         except (ValueError, TypeError) as exc:
             reasons.append(f"price_uncomparable:{exc}")
         if p is not None:

@@ -451,3 +451,35 @@ def test_channel_cache_model_circuit_is_released_by_scope_correction(tmp_path) -
     assert entries[2]["state"] == "released"
     assert entries[2]["released_by"] == "scope_correction"
     assert entries[3]["state"] == "open"
+
+
+def test_rank_uses_peak_current_price_during_deepseek_peak_hours() -> None:
+    """评分用当前价：deepseek 高峰时段（UTC 01-04/06-10）渠道价 ×2 参与排序（用户裁定 2026-12-16）。"""
+    import datetime
+    ranker = cr
+    peak = datetime.datetime(2026, 12, 16, 2, 30, tzinfo=datetime.timezone.utc).timestamp()
+    offpeak = datetime.datetime(2026, 12, 16, 12, 0, tzinfo=datetime.timezone.utc).timestamp()
+    assert ranker.peak_multiplier(peak, "deepseek-v4.1-flash-1214") == 2.0
+    assert ranker.peak_multiplier(offpeak, "deepseek-v4.1-flash-1214") == 1.0
+    assert ranker.peak_multiplier(peak, "glm-5.3-flash") == 1.0  # 其他模型族时段未定义
+
+    base = {
+        "model_name": "deepseek-v4.1-flash-1214",
+        "channel_id": 3869,
+        "pricing_currency": "USD",
+        "pricing_unit": "per_1m_tokens",
+        "charge_type": "per_token",
+        "input_price_micros": 2250,
+        "output_price_micros": 9000,
+        "cache_read_price_micros": 200,
+        "cache_write_price_micros": 100,
+        "cache_hit_rate_24h": 0.5,
+        "observed_at": 1797336000,
+        "description": "test",
+        "sample_count": 100,
+    }
+    off = ranker.rank_candidates([base], baseline=None, now=offpeak, price_max_age_s=86400)
+    pk = ranker.rank_candidates([base], baseline=None, now=peak, price_max_age_s=86400)
+    # 高峰时段：当前价 ×2 后 eff_cost 显著更高
+    assert off[0].score < pk[0].score
+    assert "peak_price_x2" in pk[0].reasons or any("peak_price" in r for r in pk[0].reasons)
