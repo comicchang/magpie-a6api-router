@@ -2155,11 +2155,10 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
                 else:
                     decision["models"] = list(active_models_list)
             scope_daily_full = bool(decision["run"] and daily_full_due)
-            if scope_daily_full:
-                # 每日全量轮（2026-12-15 用户裁定）：不收窄到活跃集——空 models 即
-                # route_pin 默认全量 our_models；demand-window 下方同步放开为 0。
-                # 只改本轮范围、不覆写 decision reason（scheduled/fast_repair 语义保留）。
-                decision["models"] = []
+            # 每日全量轮（2026-12-15 用户裁定）：成员写范围沿用 members_decision 的
+            # 门控授权面——gate 未收窄时 models 为空 = route_pin 默认全量 our_models
+            # （冷模型刷新意图）；manual_partial 等收窄场景保留授权列表，不得写入门控
+            # 阻止的模型（Round3 红队 P1-4）。demand-window 由 scope_daily_full 下方放开。
             state[APPLY_STATE_KEY] = decision["state"]
 
         members_stage = next((s for s in STAGES if s["name"] == APPLY_STATE_KEY), None)

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import pytest
 import sys
 import time
 from pathlib import Path
@@ -247,3 +248,35 @@ def test_billing_switch_error_symbols_present(tmp_path) -> None:
         bs.load_fallback(tmp_path / "missing.json")
     with pytest.raises(bs.SwitchError):
         bs._cli_locator("invalid-locator")
+
+
+def test_switch_active_account_rolls_back_when_plugin_auth_rotation_fails(tmp_path, monkeypatch) -> None:
+    """plugin-auth 坏档/缺失时切换必须回滚状态面并 fail-loud（Round3 红队 P1-3）。"""
+    _two_account_env(monkeypatch)
+    state_file = tmp_path / "accounts-state.json"
+    missing_auth = tmp_path / "missing" / "plugin-auth.json"  # 不存在的路径
+
+    with pytest.raises(RuntimeError, match="回滚"):
+        accounts.switch_active_account(
+            "comicchang", state_file=state_file,
+            plugin_auth_path=missing_auth, include_plugin_auth=True, now=100,
+        )
+    # 状态面无残留切换：active_account 回到未设置（None）
+    state = accounts.load_account_state(state_file)
+    assert state.get("active_account") is None
+
+
+def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_path, monkeypatch) -> None:
+    """裸槽已指向目标（无需改写）也视为同步成功，不误回滚（Round3 红队 P1-3）。"""
+    _two_account_env(monkeypatch)
+    auth = _plugin_auth(tmp_path, monkeypatch)
+    state_file = tmp_path / "accounts-state.json"
+    json.dump({"a6api": {"type": "api", "accountId": "comicchang", "key": "sk-comic"},
+              "a6api#comicchang": {"type": "api", "accountId": "comicchang", "key": "sk-comic"},
+              "a6api#default": {"type": "api", "accountId": "default", "key": "sk-default"}},
+             open(auth, "w"))
+    sw = accounts.switch_active_account(
+        "comicchang", state_file=state_file, plugin_auth_path=auth,
+        include_plugin_auth=True, now=100,
+    )
+    assert sw.account is not None and sw.account.id == "comicchang"
