@@ -220,6 +220,9 @@ _ALL_STAGES: tuple[dict, ...] = (
     # 停在几天前；`provider-status` 已跳过 a6api，避免用默认账号覆盖活跃账号读数。
     {"name": "a6api-status", "script": "scripts/a6api_status.py",
      "args": ["--json", "--write-snapshot", "--write-status-snapshot"], "interval_s": 600, "timeout_s": 180},
+    # 逐渠道每小时峰谷价画像刷新（供打分时刻实时换算 1214 等峰谷渠道当前价）：
+    {"name": "peak-profile", "script": "scripts/a6api_peak_price.py",
+     "args": ["--json", "--write", "--days", "3"], "interval_s": 3600, "timeout_s": 180},
     # 只读诊断（900s）：只报范围/自检/逐模型动作清单，**绝不触达写**。
     # 旧链路「plan 报 findings 就注入 route-apply」已删除（隐式写路径 = 本次改造要消掉的
     # 事故面：旧 desired 恒空，自动 apply 会把手动成员删光）。
@@ -1596,10 +1599,33 @@ def resolve_maintenance_context(now_ts: float | None = None) -> dict[str, Any]:
             "fingerprint": None,
         }
 
+    peer_console_accounts: list[str] = []
+    balance_strategy = (os.environ.get("A6API_ACCOUNT_BALANCE_STRATEGY") or "").strip().lower()
+    if (
+        active is not None
+        and not all_exhausted
+        and balance_strategy in ("balanced", "round_robin")
+        and acct_res is not None
+    ):
+        try:
+            acct_state = _accounts_mod.load_account_state(state_file=acct_res.state_path)
+        except Exception:  # noqa: BLE001
+            acct_state = {}
+        eff_now = time.time() if now_ts is None else float(now_ts)
+        for acc in acct_res.all_accounts:
+            if acc.id == active.id or not acc.enabled or not acc.has_console_auth:
+                continue
+            if _accounts_mod.is_in_cooldown(acct_state, acc.id, eff_now):
+                continue
+            if _accounts_mod._is_balance_depleted(acct_state, acc.id):
+                continue
+            peer_console_accounts.append(acc.id)
+
     return {
         "active_id": active.id if active is not None else None,
         "active_account": active_account_summary,
         "standby_accounts": standby_accounts,
+        "peer_console_accounts": peer_console_accounts,
         "account_gate_reason": account_gate_reason,
         "account_gate_error": account_gate_error,
         "active_models": list(act_models),
@@ -2187,6 +2213,44 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
             elif outcome == "ambiguous":
                 # 写结果不明（超时/读回异常）：下一轮先读回，别凭不完整证据继续写。
                 entry = mark_deferred(entry, "write_result_unknown")
+            peer_accounts = list(ctx.get("peer_console_accounts") or [])
+            if (
+                peer_accounts
+                and entry.get("status") != "error"
+                and not entry.get("deferred")
+                and time.time() < round_budget_end - 30
+            ):
+                peer_results: dict[str, dict[str, Any]] = {}
+                saved_env = _ACTIVE_RUN_ENV
+                for peer_id in peer_accounts:
+                    if time.time() >= round_budget_end - 30:
+                        peer_results[peer_id] = {"status": "deferred", "reason": "round_budget_low"}
+                        continue
+                    peer_args = [*args, "--account", peer_id]
+                    _ACTIVE_RUN_ENV = {"A6API_ACTIVE_ACCOUNT": peer_id}
+                    _ROUND_DEADLINE = round_budget_end
+                    try:
+                        p_entry = run_stage({**members_stage, "args": peer_args}, base)
+                    finally:
+                        _ROUND_DEADLINE = None
+                        _ACTIVE_RUN_ENV = saved_env
+                    peer_results[peer_id] = {
+                        "status": p_entry.get("status"),
+                        "ms": p_entry.get("ms"),
+                        "error_code": p_entry.get("error_code"),
+                        "error": p_entry.get("error"),
+                    }
+                    if p_entry.get("status") == "error":
+                        alerts.append({
+                            "stage": APPLY_STATE_KEY,
+                            "kind": "peer_account_error",
+                            "key": f"{APPLY_STATE_KEY}:{peer_id}",
+                            "account": peer_id,
+                            "error": p_entry.get("error"),
+                        })
+                summary = dict(entry.get("summary") or {})
+                summary["peer_accounts"] = peer_results
+                entry = {**entry, "summary": summary}
             stages[APPLY_STATE_KEY] = entry
             write_meta = _stage_state_record(decision["state"], entry, now_ts)
             state[APPLY_STATE_KEY] = {

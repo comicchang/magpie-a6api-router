@@ -2207,6 +2207,16 @@ def _print_scope(report: dict) -> None:
         print("findings 0 条（我方订阅池策略字段齐全，成员面可判定）")
 
 
+def _current_peak_ctx(now_ts: float | None = None) -> dict:
+    """加载本机峰谷画像并附带打分时刻 now/hour（画像缺失时优雅降级为 profile=None）。"""
+    ts = time.time() if now_ts is None else float(now_ts)
+    try:
+        prof = load_peak_profile()
+    except Exception:  # noqa: BLE001
+        prof = None
+    return {"profile": prof, "hour": int(ts + 8 * 3600) % 86400 // 3600, "now": ts}
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
     auth = resolve_account_auth(getattr(args, "account", None))
     sess, uid = auth.token, auth.uid
@@ -2218,7 +2228,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
             return 0
         rows = load_channels(_read_channels_path(args.channels))
         measured = _measured_for_command(args, models)
-        evaluate_pool_inputs(rows, models, denylist=None, measured_hit=measured)
+        peak_ctx = _current_peak_ctx()
+        evaluate_pool_inputs(rows, models, denylist=None, measured_hit=measured, peak_ctx=peak_ctx)
         token_id = find_token_id(args.base, sess, uid, token_name)
         subs = fetch_subscriptions(args.base, sess, uid, token_id)
         subs_by_model: dict[str, list[dict]] = {}
@@ -2228,7 +2239,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         # 否则 plan 展示的目标集可能不是 apply 实际写入的目标集。
         live_rows = _pool_ops_mod.overlay_live_member_stats(rows, subs_by_model)
         suggested, display_gates = evaluate_pool_inputs(
-            live_rows, models, denylist=None, measured_hit=measured)
+            live_rows, models, denylist=None, measured_hit=measured, peak_ctx=peak_ctx)
         perf_evidence = recent_perf_evidence()
         overcharge_denied = overcharge_denied_by_model(models)
         slow_denied = slow_denied_by_model(models, evidence=perf_evidence)
@@ -2255,6 +2266,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         )
         targets = member_targets(
             live_rows, models, denylist=None, measured_hit=measured,
+            peak_ctx=peak_ctx,
             recent_multipliers_by_model=recent_multipliers_by_model(
                 models, evidence=perf_evidence),
             overcharge_denied_by_model=overcharge_denied,

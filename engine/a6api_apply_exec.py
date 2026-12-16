@@ -828,8 +828,9 @@ def _run_apply_with_auth(
     # 覆盖本机快照旧行，再算候选与目标池，避免本机旧快照误判刚变化/刚恢复的在册成员。
     live_rows = _pool_ops.overlay_live_member_stats(rows, subs_by_model)
     # 公平打分（2026-11-24）：去除拉黑与 pin，所有供应商按统一综合分 S 公平竞争（denylist=None）。
+    peak_ctx = rp._current_peak_ctx() if hasattr(rp, "_current_peak_ctx") else None
     _unused_suggested, display_gates = rp.evaluate_pool_inputs(
-        live_rows, models, denylist=None, measured_hit=measured
+        live_rows, models, denylist=None, measured_hit=measured, peak_ctx=peak_ctx
     )
     perf_evidence = rp.recent_perf_evidence()
     overcharge_denied = rp.overcharge_denied_by_model(models)
@@ -857,6 +858,7 @@ def _run_apply_with_auth(
     )
     targets = rp.member_targets(
         live_rows, models, denylist=None, measured_hit=measured,
+        peak_ctx=peak_ctx,
         recent_multipliers_by_model=rp.recent_multipliers_by_model(
             models, evidence=perf_evidence),
         overcharge_denied_by_model=overcharge_denied,

@@ -467,13 +467,10 @@ def cost_line(p: dict[str, float], w: Workload) -> tuple[float, float]:
 
 
 def peak_multiplier(now_ts: float | None, model: str) -> float:
-    """当前计费高峰因子（用户裁定 2026-12-16：评分必须用当前价格，不是低谷公告价）。
+    """DeepSeek 官方高峰时段默认倍率（UTC 01-04 / 06-10，即北京时间 09-12 / 14-18）。
 
-    平台对 deepseek 系在高峰时段按官方 ×2 计费（DeepSeek 官方高峰时段：
-    01:00–04:00 UTC 与 06:00–10:00 UTC）。评分发生在高峰时段时，渠道的「当前价格」
-    是低谷公告价的 2 倍——若仍按公告价评分，高峰 ×2 的低价渠道会被低估入池，
-    高峰时段实际成本翻倍且监控按低谷估算（上轮余额盲区同类）。其他模型族的平台
-    高峰时段未定义 → 因子恒 1.0。
+    无逐渠道峰谷画像时用于跨时段快照换算；有实测画像（`peak_profile`）时以
+    `scoring_peak_factor` 的逐渠道小时倍率为准。其他模型族恒 1.0。
     """
     if "deepseek" not in model.lower():
         return 1.0
@@ -484,6 +481,92 @@ def peak_multiplier(now_ts: float | None, model: str) -> float:
         if start <= h < end:
             return 2.0
     return 1.0
+
+
+def _beijing_hour(ts: float) -> int:
+    return int(float(ts) + 8 * 3600) % 86400 // 3600
+
+
+def _parse_obs_ts(row: Mapping[str, Any]) -> float | None:
+    obs = row.get("observed_at")
+    if isinstance(obs, (int, float)) and not isinstance(obs, bool) and math.isfinite(float(obs)):
+        return float(obs)
+    if isinstance(obs, str) and obs.strip():
+        try:
+            v = float(obs.strip())
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+    return None
+
+
+def scoring_peak_factor(
+    row: Mapping[str, Any],
+    model: str,
+    now_ts: float | None,
+    *,
+    peak_profile: Mapping[str, Any] | None = None,
+) -> float:
+    """将快照挂牌价（采集于 row.observed_at）换算到打分时刻 `now_ts` 的实时峰谷倍率。
+
+    - 优先按 `peak_profile` 逐渠道每小时实测倍率计算 `m(now) / m(observed_at)`：
+      峰时翻倍渠道（如 #6772）在峰时相对平价渠道（如 #7693/#1435）上浮，已于峰时采集的
+      快照不重复乘 ×2，峰转谷时即时还原低谷价。
+    - 渠道尚无画像数据时，对 deepseek 系按官方时段跨界换算 `peak_multiplier(now) / peak_multiplier(obs)`。
+    """
+    if now_ts is None or isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)):
+        return 1.0
+    now_f = float(now_ts)
+    if not math.isfinite(now_f):
+        return 1.0
+    obs_ts = _parse_obs_ts(row)
+    cid = row.get("channel_id")
+
+    if isinstance(peak_profile, Mapping) and cid is not None:
+        try:
+            ch_entry = (
+                (peak_profile.get("models") or {})
+                .get(str(model), {})
+                .get("channels", {})
+                .get(str(cid))
+            )
+        except AttributeError:
+            ch_entry = None
+        if isinstance(ch_entry, Mapping):
+            hours = ch_entry.get("hours")
+            if isinstance(hours, Mapping) and hours:
+                def _h_mult(h: int) -> float | None:
+                    ent = hours.get(f"{int(h) % 24:02d}")
+                    if not isinstance(ent, Mapping):
+                        return None
+                    raw = ent.get("multiplier")
+                    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                        return None
+                    val = float(raw)
+                    return max(1.0, val) if math.isfinite(val) and val > 0 else None
+
+                m_now = _h_mult(_beijing_hour(now_f))
+                m_obs = _h_mult(_beijing_hour(obs_ts)) if obs_ts is not None else None
+                has_peak_variation = any(
+                    isinstance(v, Mapping)
+                    and isinstance(v.get("multiplier"), (int, float))
+                    and not isinstance(v.get("multiplier"), bool)
+                    and float(v["multiplier"]) > 1.05
+                    for v in hours.values()
+                )
+                if m_now is not None:
+                    if m_obs is not None:
+                        return m_now / m_obs
+                    if obs_ts is None:
+                        return m_now
+                    obs_fallback = peak_multiplier(obs_ts, model) if has_peak_variation else 1.0
+                    return m_now / obs_fallback
+                if len(hours) >= 2 and not has_peak_variation:
+                    return 1.0
+
+    m_now = peak_multiplier(now_f, model)
+    m_obs = peak_multiplier(obs_ts, model) if obs_ts is not None else 1.0
+    return m_now / m_obs
 
 
 def effective_cost(p: dict[str, float], h: float, w: Workload) -> float:
@@ -885,6 +968,7 @@ class RankedCandidate:
     unknown: tuple[str, ...]
     reasons: tuple[str, ...]
     supplier: str | None = None
+    peak_factor: float = 1.0
 
 @dataclass(frozen=True)
 class PoolSelection:
@@ -962,6 +1046,7 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
                     price_max_age_s: float | None = None,
                     recent_multipliers: Mapping[int, float] | None = None,
                     shrink_cache: bool = True,
+                    peak_profile: Mapping[str, Any] | None = None,
                     ) -> list[RankedCandidate]:
     """单模型的市场行 → 统一综合分排序（纯函数，零网络）。
 
@@ -1010,12 +1095,13 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
     excluded = short_context_excluded(model)
     injected = prompt_injected_excluded(model)
     workload = Workload()
-    check_price_age = (now is not None and price_max_age_s is not None
-                       and not isinstance(now, bool)
+    has_now = (now is not None and not isinstance(now, bool)
+               and isinstance(now, (int, float)) and math.isfinite(float(now)))
+    check_price_age = (has_now and price_max_age_s is not None
                        and not isinstance(price_max_age_s, bool)
-                       and math.isfinite(float(now))
                        and math.isfinite(float(price_max_age_s))
                        and float(price_max_age_s) >= 0)
+    score_now_f: float | None = float(now) if has_now else None
     now_f = float(now) if check_price_age else 0.0
     max_age_f = float(price_max_age_s) if check_price_age else 0.0
     cache_prior = _cache_prior(rows)
@@ -1062,14 +1148,14 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
         if unresolved and failure in HARD_FAILURES:
             reasons.append(f"hard_failure:{failure}")
         p = h = None
+        pm = 1.0
         try:
             p, _price_flags = prices(row)
-            if p is not None:
-                pm = peak_multiplier(now_f if check_price_age else None, model)
+            if p is not None and score_now_f is not None:
+                pm = scoring_peak_factor(row, model, score_now_f, peak_profile=peak_profile)
                 if pm != 1.0:
                     p = {k: (v * pm if isinstance(v, (int, float)) and not isinstance(v, bool)
                              else v) for k, v in p.items()}
-                    reasons.append(f"peak_current_price_x{pm}" if False else f"peak_price_x{pm}")
         except (ValueError, TypeError) as exc:
             reasons.append(f"price_uncomparable:{exc}")
         if p is not None:
@@ -1161,7 +1247,8 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
             channel_id=channel_id, score=score, eff_cost=eff, success=success,
             ttft_factor=ttft_factor, tps_factor=tps_factor, eligible=not reasons,
             unknown=tuple(dict.fromkeys(unknown)), reasons=tuple(reasons),
-            supplier=None if supplier in (None, "") else str(supplier)))
+            supplier=None if supplier in (None, "") else str(supplier),
+            peak_factor=round(pm, 4)))
     out.sort(key=lambda c: (not c.eligible, c.score,
                             math.inf if c.eff_cost is None else c.eff_cost,
                             c.channel_id))

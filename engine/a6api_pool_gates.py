@@ -610,9 +610,19 @@ def member_target(
         deny_fn=deny_fn, soft_deny=soft_deny,
     )
     stats = baseline if baseline is not None else latency_gate.model_baseline(evidence_rows, model)
+    peak_profile, _peak_hour = _peak_ctx(peak_ctx)
+    score_now = None
+    if isinstance(peak_ctx, Mapping):
+        raw_now = peak_ctx.get("now")
+        if isinstance(raw_now, (int, float)) and not isinstance(raw_now, bool):
+            score_now = float(raw_now)
+        elif peak_profile is not None:
+            score_now = time.time()
     ranked = rank_candidates(candidates, baseline=stats,
+                              now=score_now,
                               recent_multipliers=recent_multipliers,
-                              shrink_cache=False)
+                              shrink_cache=False,
+                              peak_profile=peak_profile)
     row_by_cid: dict[int, dict] = {}
     for row in shrunk_rows:
         try:
@@ -866,8 +876,10 @@ def member_target(
     ]
     scores = {c.channel_id: float(c.score) for c in ranked if _num(c.score) is not None}
     all_ranked = rank_candidates(shrunk_rows, baseline=stats,
+                                  now=score_now,
                                   recent_multipliers=recent_multipliers,
-                                  shrink_cache=False)
+                                  shrink_cache=False,
+                                  peak_profile=peak_profile)
     banned = short_context_excluded(model)
     deny_channels = set() if deny_fn is None else deny_fn(model)
     hard_unhealthy: set[int] = set()

@@ -326,3 +326,33 @@ def test_overlay_never_falls_back_to_no_channel_bucket_for_members() -> None:
     out, cids = mh.overlay_cache_rates(rows, "glm-5.3-flash", measured)
     assert cids == set(), cids
     assert out[0]["cache_hit_rate_24h"] == 7000 and "cache_hit_state" not in out[0]
+
+
+def test_maintenance_context_peer_console_accounts_under_balanced_strategy(tmp_path, monkeypatch) -> None:
+    """balanced 策略下巡检上下文返回健康对端账号以同步维护双池；默认 sticky 下不触碰备用账号。"""
+    _two_account_env(monkeypatch)
+    monkeypatch.setenv("A6API_ACCOUNT_DEFAULT_CONSOLE_TOKEN", "ct-default-0001")
+    monkeypatch.setenv("A6API_ACCOUNT_COMICCHANG_CONSOLE_TOKEN", "ct-comic-0002")
+    monkeypatch.setenv("DOTAI_A6API_DISABLE_PLUGIN_AUTH", "1")
+    monkeypatch.setenv("DOTAI_REPO", str(REPO))
+    state_file = tmp_path / "accounts-state.json"
+    monkeypatch.setenv("DOTAI_A6API_ACCOUNTS_STATE_FILE", str(state_file))
+    maint = load_cli_module("a6api_maintenance")
+    monkeypatch.setattr(maint.a6api_scope, "active_models", lambda now=None: (["deepseek-v4.1-flash-1214"], [], {"mode": "active_only"}))
+
+    # 默认 sticky：不触碰备用账号
+    monkeypatch.delenv("A6API_ACCOUNT_BALANCE_STRATEGY", raising=False)
+    ctx_sticky = maint.resolve_maintenance_context(now_ts=1797400000.0)
+    assert ctx_sticky["active_id"] == "default"
+    assert ctx_sticky["peer_console_accounts"] == []
+
+    # balanced：返回健康对端 comicchang
+    monkeypatch.setenv("A6API_ACCOUNT_BALANCE_STRATEGY", "balanced")
+    ctx_bal = maint.resolve_maintenance_context(now_ts=1797400000.0)
+    assert ctx_bal["active_id"] == "default"
+    assert ctx_bal["peer_console_accounts"] == ["comicchang"]
+
+    # 对端余额耗尽后自动排除出 peer_console_accounts
+    accounts.update_account_balance("comicchang", 0.0, state_file=state_file, now=1797400001.0)
+    ctx_dep = maint.resolve_maintenance_context(now_ts=1797400002.0)
+    assert ctx_dep["peer_console_accounts"] == []
