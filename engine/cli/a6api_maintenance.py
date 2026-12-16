@@ -2199,7 +2199,7 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
                 "last_error": write_meta["last_error"],
                 "last_ok_ts": write_meta["last_ok_ts"],
             }
-            if scope_daily_full and entry.get("status") != "error":
+            if scope_daily_full and entry.get("status") != "error" and not entry.get("deferred"):
                 state[DAILY_FULL_STATE_KEY] = {"last_ok_ts": int(now_ts), "last_run_ts": int(now_ts)}
             for alert in entry["summary"].get("alerts") or []:
                 alerts.append({"stage": APPLY_STATE_KEY, **alert})

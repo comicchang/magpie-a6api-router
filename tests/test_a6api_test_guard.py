@@ -280,3 +280,49 @@ def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_p
         include_plugin_auth=True, now=100,
     )
     assert sw.account is not None and sw.account.id == "comicchang"
+
+
+
+
+def _usage_event(eid: int, *, channel_id=42, cache_read_present=True, cache_read=10) -> dict:
+    usage = {"prompt": 100, "output": 10, "input": 100}
+    if cache_read_present:
+        usage["cache_read"] = cache_read
+    return {
+        "type": "usage",
+        "usage": usage,
+        "charge": {"identity": f"evt-{eid}"},
+        "evidence_ref": {"usage_protocol": "openai"},
+        "channel_id": channel_id,
+        "model": "glm-5.3-flash",
+        "station_id": "a6api",
+        "occurred_at": "2026-12-15T10:00:00+00:00",
+    }
+
+
+def test_measured_hits_distinguish_missing_vs_invalid_cache_read() -> None:
+    """cache_read 字段缺失按 0 命中上账；字段存在但非法（负数/布尔）整条跳过（Round3 P2）。"""
+    mh = load_engine_module("a6api_measured_hits")
+    events = [
+        _usage_event(1, cache_read_present=False),
+        _usage_event(2, cache_read=-5),
+        _usage_event(3, cache_read=True),
+        _usage_event(4, cache_read=20),
+    ]
+    ev = mh.measured_hit_evidence(events, min_events=1, now=1797336000, window_s=14400)
+    assert ev["skipped"]["invalid_usage"] == 2, ev["skipped"]
+    # 缺字段事件（evt-1）按 0 命中上账；合法事件（evt-3 20/100）正常计入。
+    groups = {g["model"] + "," + str(g["channel_id"]): g for g in ev["groups"]}
+    assert groups["glm-5.3-flash,42"]["events"] == 2
+    assert groups["glm-5.3-flash,42"]["missing_cache_read"] == 1
+    assert ev["hits"]["glm-5.3-flash"][42] == 0.1
+
+
+def test_overlay_never_falls_back_to_no_channel_bucket_for_members() -> None:
+    """成员行评分面不从 hits[model][0]（无渠道组）回退：无渠道证据不是任何成员渠道的证据（Round3 P2）。"""
+    mh = load_engine_module("a6api_measured_hits")
+    measured = {"glm-5.3-flash": {0: 0.0}}
+    rows = [{"model_name": "glm-5.3-flash", "channel_id": 42, "cache_hit_rate_24h": 7000}]
+    out, cids = mh.overlay_cache_rates(rows, "glm-5.3-flash", measured)
+    assert cids == set(), cids
+    assert out[0]["cache_hit_rate_24h"] == 7000 and "cache_hit_state" not in out[0]

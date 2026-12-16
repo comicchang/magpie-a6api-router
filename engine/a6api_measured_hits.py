@@ -25,11 +25,14 @@ def _measured_hit(measured, model, cid, claimed: float) -> float: ...
 def _measured_hit(measured, model, cid, claimed: None = None) -> float | None: ...
 
 
-def _measured_hit(measured, model, cid, claimed: float | None = None) -> float | None:
+def _measured_hit(measured, model, cid, claimed: float | None = None,
+                  *, fallback_zero: bool = True) -> float | None:
     """实测命中注入：float 全场 / {channel_id: hit} / {model: {channel_id: hit}}。
 
     渠道缺失/未知的请求按 model 级键 `0` 上账（见 `measured_hit_evidence`）：cid 有
     渠道级读数时用渠道级；否则回退到该模型的 model 级读数；两者都无 → claimed。
+    `fallback_zero=False`（成员行评分面）：无渠道组的 0 键读数不是任何成员渠道的
+    证据，绝不回退——只让精确 cid 证据覆盖/盖章成员行（Round3 红队 P2）。
     """
     if measured is None:
         return claimed
@@ -43,11 +46,11 @@ def _measured_hit(measured, model, cid, claimed: float | None = None) -> float |
         scoped = measured.get(model)
         if isinstance(scoped, dict):
             raw = scoped.get(cid)
-            if raw is None:
+            if raw is None and fallback_zero:
                 raw = scoped.get(0)
             return claimed if raw is None else number(raw, "measured_hit", maximum=1)
         raw = measured.get(cid)
-        if raw is None:
+        if raw is None and fallback_zero:
             raw = measured.get(0)
         return claimed if raw is None else number(raw, "measured_hit", maximum=1)
     return number(measured, "measured_hit", maximum=1)
@@ -102,7 +105,7 @@ def overlay_cache_rates(rows: list[dict[str, Any]], model: str, measured) -> tup
         if not isinstance(row, dict) or row.get("model_name") != model:
             out.append(row)
             continue
-        raw = _measured_hit(measured, model, row.get("channel_id"), None)  # type: ignore[arg-type]
+        raw = _measured_hit(measured, model, row.get("channel_id"), None, fallback_zero=False)  # type: ignore[arg-type]
         if not isinstance(raw, (int, float)) or isinstance(raw, bool):
             stamped = _stamp_missing_rate(row, model, missing_map)
             out.append(stamped if stamped is not None else row)
@@ -228,18 +231,26 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
             skipped["invalid_usage"] += 1
             continue
         prompt = _event_tokens(usage.get("prompt"))
-        cache_read = _event_tokens(usage.get("cache_read"))
+        # cache_read 字段缺失与字段存在但非法必须区分：缺失 = 无缓存证据按 0 命中
+        # 上账（事故口径）；存在但非法（负数/布尔/非整数）仍是脏数据整条跳过
+        # （Round3 红队 P2：非法值不得伪装成缺字段冲刷成员渠道评分）。
+        cache_read_missing = (
+            "cache_read" not in usage
+            or usage.get("cache_read") is None
+        )
+        if cache_read_missing:
+            cache_read = 0
+        else:
+            cache_read = _event_tokens(usage.get("cache_read"))
         # 2026-12-15 事故口径：prompt 合法但 cache_read 字段缺失的事件不得整条丢弃。
         # 此前走 invalid_usage 跳过（当日 load_measured_hits skipped.invalid_usage=89），
         # 命中率只对「愿意报 cache_read 字段」的事件子集计算 → 系统性高估；且缺字段
         # 本身无缓存证据，应按 0 命中上账（对应全价 input 计费，与 ranker cost_line
         # 的 miss=全价口径一致）。cache_read>prompt 仍是真脏数据，照旧整条跳过。
-        if prompt is None or prompt <= 0 or (cache_read is not None and cache_read > prompt):
+        if prompt is None or prompt <= 0 or (not cache_read_missing and (cache_read is None or cache_read > prompt)):
             skipped["invalid_usage"] += 1
             continue
-        missing_cache_read = cache_read is None
-        if missing_cache_read:
-            cache_read = 0
+        missing_cache_read = cache_read_missing
         charge = packet.get("charge")
         identity = (_event_text(charge.get("identity")) if isinstance(charge, dict)
                     else None) or _event_text(packet.get("event_id"))
