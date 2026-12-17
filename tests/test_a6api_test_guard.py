@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import pytest
 import sys
 import time
 from pathlib import Path
@@ -247,3 +248,111 @@ def test_billing_switch_error_symbols_present(tmp_path) -> None:
         bs.load_fallback(tmp_path / "missing.json")
     with pytest.raises(bs.SwitchError):
         bs._cli_locator("invalid-locator")
+
+
+def test_switch_active_account_rolls_back_when_plugin_auth_rotation_fails(tmp_path, monkeypatch) -> None:
+    """plugin-auth 坏档/缺失时切换必须回滚状态面并 fail-loud（Round3 红队 P1-3）。"""
+    _two_account_env(monkeypatch)
+    state_file = tmp_path / "accounts-state.json"
+    missing_auth = tmp_path / "missing" / "plugin-auth.json"  # 不存在的路径
+
+    with pytest.raises(RuntimeError, match="回滚"):
+        accounts.switch_active_account(
+            "comicchang", state_file=state_file,
+            plugin_auth_path=missing_auth, include_plugin_auth=True, now=100,
+        )
+    # 状态面无残留切换：active_account 回到未设置（None）
+    state = accounts.load_account_state(state_file)
+    assert state.get("active_account") is None
+
+
+def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_path, monkeypatch) -> None:
+    """裸槽已指向目标（无需改写）也视为同步成功，不误回滚（Round3 红队 P1-3）。"""
+    _two_account_env(monkeypatch)
+    auth = _plugin_auth(tmp_path, monkeypatch)
+    state_file = tmp_path / "accounts-state.json"
+    json.dump({"a6api": {"type": "api", "accountId": "comicchang", "key": "sk-comic"},
+              "a6api#comicchang": {"type": "api", "accountId": "comicchang", "key": "sk-comic"},
+              "a6api#default": {"type": "api", "accountId": "default", "key": "sk-default"}},
+             open(auth, "w"))
+    sw = accounts.switch_active_account(
+        "comicchang", state_file=state_file, plugin_auth_path=auth,
+        include_plugin_auth=True, now=100,
+    )
+    assert sw.account is not None and sw.account.id == "comicchang"
+
+
+
+
+def _usage_event(eid: int, *, channel_id=42, cache_read_present=True, cache_read=10) -> dict:
+    usage = {"prompt": 100, "output": 10, "input": 100}
+    if cache_read_present:
+        usage["cache_read"] = cache_read
+    return {
+        "type": "usage",
+        "usage": usage,
+        "charge": {"identity": f"evt-{eid}"},
+        "evidence_ref": {"usage_protocol": "openai"},
+        "channel_id": channel_id,
+        "model": "glm-5.3-flash",
+        "station_id": "a6api",
+        "occurred_at": "2026-12-15T10:00:00+00:00",
+    }
+
+
+def test_measured_hits_distinguish_missing_vs_invalid_cache_read() -> None:
+    """cache_read 字段缺失按 0 命中上账；字段存在但非法（负数/布尔）整条跳过（Round3 P2）。"""
+    mh = load_engine_module("a6api_measured_hits")
+    events = [
+        _usage_event(1, cache_read_present=False),
+        _usage_event(2, cache_read=-5),
+        _usage_event(3, cache_read=True),
+        _usage_event(4, cache_read=20),
+    ]
+    ev = mh.measured_hit_evidence(events, min_events=1, now=1797336000, window_s=14400)
+    assert ev["skipped"]["invalid_usage"] == 2, ev["skipped"]
+    # 缺字段事件（evt-1）按 0 命中上账；合法事件（evt-3 20/100）正常计入。
+    groups = {g["model"] + "," + str(g["channel_id"]): g for g in ev["groups"]}
+    assert groups["glm-5.3-flash,42"]["events"] == 2
+    assert groups["glm-5.3-flash,42"]["missing_cache_read"] == 1
+    assert ev["hits"]["glm-5.3-flash"][42] == 0.1
+
+
+def test_overlay_never_falls_back_to_no_channel_bucket_for_members() -> None:
+    """成员行评分面不从 hits[model][0]（无渠道组）回退：无渠道证据不是任何成员渠道的证据（Round3 P2）。"""
+    mh = load_engine_module("a6api_measured_hits")
+    measured = {"glm-5.3-flash": {0: 0.0}}
+    rows = [{"model_name": "glm-5.3-flash", "channel_id": 42, "cache_hit_rate_24h": 7000}]
+    out, cids = mh.overlay_cache_rates(rows, "glm-5.3-flash", measured)
+    assert cids == set(), cids
+    assert out[0]["cache_hit_rate_24h"] == 7000 and "cache_hit_state" not in out[0]
+
+
+def test_maintenance_context_peer_console_accounts_under_balanced_strategy(tmp_path, monkeypatch) -> None:
+    """balanced 策略下巡检上下文返回健康对端账号以同步维护双池；默认 sticky 下不触碰备用账号。"""
+    _two_account_env(monkeypatch)
+    monkeypatch.setenv("A6API_ACCOUNT_DEFAULT_CONSOLE_TOKEN", "ct-default-0001")
+    monkeypatch.setenv("A6API_ACCOUNT_COMICCHANG_CONSOLE_TOKEN", "ct-comic-0002")
+    monkeypatch.setenv("DOTAI_A6API_DISABLE_PLUGIN_AUTH", "1")
+    monkeypatch.setenv("DOTAI_REPO", str(REPO))
+    state_file = tmp_path / "accounts-state.json"
+    monkeypatch.setenv("DOTAI_A6API_ACCOUNTS_STATE_FILE", str(state_file))
+    maint = load_cli_module("a6api_maintenance")
+    monkeypatch.setattr(maint.a6api_scope, "active_models", lambda now=None: (["deepseek-v4.1-flash-1214"], [], {"mode": "active_only"}))
+
+    # 默认 sticky：不触碰备用账号
+    monkeypatch.delenv("A6API_ACCOUNT_BALANCE_STRATEGY", raising=False)
+    ctx_sticky = maint.resolve_maintenance_context(now_ts=1797400000.0)
+    assert ctx_sticky["active_id"] == "default"
+    assert ctx_sticky["peer_console_accounts"] == []
+
+    # balanced：返回健康对端 comicchang
+    monkeypatch.setenv("A6API_ACCOUNT_BALANCE_STRATEGY", "balanced")
+    ctx_bal = maint.resolve_maintenance_context(now_ts=1797400000.0)
+    assert ctx_bal["active_id"] == "default"
+    assert ctx_bal["peer_console_accounts"] == ["comicchang"]
+
+    # 对端余额耗尽后自动排除出 peer_console_accounts
+    accounts.update_account_balance("comicchang", 0.0, state_file=state_file, now=1797400001.0)
+    ctx_dep = maint.resolve_maintenance_context(now_ts=1797400002.0)
+    assert ctx_dep["peer_console_accounts"] == []

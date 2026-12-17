@@ -742,7 +742,9 @@ def rotate_bare_auth_slot(
                 changed = True
     new_bare.pop("disabled", None)
     if not changed and doc.get("a6api") == new_bare:
-        return False
+        # 裸槽已指向目标（无需改写）= 凭据面已同步，按成功返回：
+        # 调用方把 False 视为轮换失败并回滚切换（Round3 红队 P1-3）。
+        return True
     doc["a6api"] = new_bare
     payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -1109,10 +1111,23 @@ def switch_active_account(
             }
         state["updated_at"] = iso_now
         save_account_state(state, path)
-        rotate_bare_auth_slot(
+        rotated = rotate_bare_auth_slot(
             effective_by_id[aid], env=env, plugin_auth_path=plugin_auth_path,
             include_plugin_auth=include_plugin_auth,
         )
+        if include_plugin_auth is not False and not rotated:
+            # 凭据面未同步（plugin-auth 缺失/坏档/无源槽）：回滚状态面并 fail-loud，
+            # 防止状态显示已切换而网关流量仍走旧账号（Round3 红队 P1-3）。
+            if prev:
+                state["active_account"] = prev
+                del state["last_failover"]
+            else:
+                state.pop("active_account", None)
+            state["updated_at"] = iso_now
+            save_account_state(state, path)
+            raise RuntimeError(
+                "A6API 账号切换已回滚：plugin-auth 裸槽轮换失败（凭据文件缺失/不可读或无目标槽源）"
+            )
 
     env_active = normalize_account_id(_clean_env_value(source.get("A6API_ACTIVE_ACCOUNT")))
     return _resolve_from_state(
@@ -1201,10 +1216,19 @@ def record_account_failure(
         state["updated_at"] = iso_now
         save_account_state(state, path)
         if next_res.account is not None and next_res.account.id != aid:
-            rotate_bare_auth_slot(
+            rotated = rotate_bare_auth_slot(
                 next_res.account, env=env, plugin_auth_path=plugin_auth_path,
                 include_plugin_auth=include_plugin_auth,
             )
+            if include_plugin_auth is not False and not rotated:
+                # 凭据面未同步：回滚 failover 状态面并 fail-loud（Round3 红队 P1-3）。
+                state["active_account"] = aid
+                del state["last_failover"]
+                state["updated_at"] = iso_now
+                save_account_state(state, path)
+                raise RuntimeError(
+                    "A6API 自动 failover 已回滚：plugin-auth 裸槽轮换失败（凭据文件缺失/不可读或无目标槽源）"
+                )
 
     return _resolve_from_state(
         effective_accounts,

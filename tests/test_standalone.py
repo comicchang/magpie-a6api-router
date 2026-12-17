@@ -451,3 +451,69 @@ def test_channel_cache_model_circuit_is_released_by_scope_correction(tmp_path) -
     assert entries[2]["state"] == "released"
     assert entries[2]["released_by"] == "scope_correction"
     assert entries[3]["state"] == "open"
+
+
+def test_rank_uses_peak_current_price_during_deepseek_peak_hours() -> None:
+    """评分用打分时刻当前价：逐渠道峰谷画像区分翻倍渠与平价渠，不误淘汰合格渠道且不重复乘 ×2。"""
+    import datetime
+    ranker = cr
+    # UTC 09:00 = 北京 17:00（高峰），UTC 10:00 = 北京 18:00（低谷），UTC 05:00 = 北京 13:00（低谷）
+    obs_offpeak = datetime.datetime(2026, 12, 16, 5, 0, tzinfo=datetime.timezone.utc).timestamp()
+    score_peak = datetime.datetime(2026, 12, 16, 9, 30, tzinfo=datetime.timezone.utc).timestamp()
+    score_offpeak = datetime.datetime(2026, 12, 16, 10, 30, tzinfo=datetime.timezone.utc).timestamp()
+    assert ranker.peak_multiplier(score_peak, "deepseek-v4.1-flash-1214") == 2.0
+    assert ranker.peak_multiplier(score_offpeak, "deepseek-v4.1-flash-1214") == 1.0
+    assert ranker.peak_multiplier(score_peak, "glm-5.3-flash") == 1.0
+
+    def _row(cid: int, in_micros: int, obs_ts: float) -> dict:
+        return {
+            "model_name": "deepseek-v4.1-flash-1214",
+            "channel_id": cid,
+            "pricing_currency": "USD",
+            "pricing_unit": "per_1m_tokens",
+            "charge_type": "per_token",
+            "input_price_micros": in_micros,
+            "output_price_micros": in_micros * 4,
+            "cache_read_price_micros": max(1, in_micros // 50),
+            "cache_write_price_micros": in_micros,
+            "cache_hit_rate_24h": 0.85,
+            "observed_at": obs_ts,
+            "description": "test",
+            "sample_count": 100,
+        }
+
+    # 1. 无画像兜底：跨谷→峰边界价 ×2，且渠道仍保持 eligible=True（不误标淘汰）
+    r_base = _row(3869, 4500, obs_offpeak)
+    off = ranker.rank_candidates([r_base], baseline=None, now=score_offpeak, price_max_age_s=86400)
+    pk = ranker.rank_candidates([r_base], baseline=None, now=score_peak, price_max_age_s=86400)
+    assert off[0].eligible is True and pk[0].eligible is True
+    assert off[0].score < pk[0].score
+    assert pk[0].peak_factor == 2.0
+
+    # 2. 不重复乘：若快照本身已采自峰时（17h），在峰时打分不再额外 ×2（peak_factor=1.0）
+    r_obs_peak = _row(3869, 9000, score_peak)
+    pk_same = ranker.rank_candidates([r_obs_peak], baseline=None, now=score_peak, price_max_age_s=86400)
+    assert pk_same[0].eligible is True
+    assert pk_same[0].peak_factor == 1.0
+
+    # 3. 逐渠道峰谷画像：#6772 峰时翻倍（6700→13400），#7693 全天平价（10000）
+    #    低谷(18h) #6772 胜出；高峰(17h) #7693 反超 #6772
+    profile = {
+        "models": {
+            "deepseek-v4.1-flash-1214": {
+                "channels": {
+                    "6772": {"base_micros": 6700, "hours": {"13": {"multiplier": 1.0}, "17": {"multiplier": 2.0}, "18": {"multiplier": 1.0}}},
+                    "7693": {"base_micros": 10000, "hours": {"13": {"multiplier": 1.0}, "17": {"multiplier": 1.0}, "18": {"multiplier": 1.0}}},
+                }
+            }
+        }
+    }
+    rows = [_row(6772, 6700, obs_offpeak), _row(7693, 10000, obs_offpeak)]
+    ranked_off = ranker.rank_candidates(rows, baseline=None, now=score_offpeak, peak_profile=profile)
+    ranked_peak = ranker.rank_candidates(rows, baseline=None, now=score_peak, peak_profile=profile)
+    assert all(c.eligible for c in ranked_off) and all(c.eligible for c in ranked_peak)
+    assert ranked_off[0].channel_id == 6772
+    assert ranked_peak[0].channel_id == 7693
+    by_id_peak = {c.channel_id: c for c in ranked_peak}
+    assert by_id_peak[6772].peak_factor == 2.0
+    assert by_id_peak[7693].peak_factor == 1.0
