@@ -78,6 +78,8 @@ MEDIAN_BLOCK_MULT = 2.5     # 封禁：至少比中位慢 150%（2.5×）——�
 
 SUSPECT_FAST_MULT = 2.0     # 掺水：比中位快 2× 以上
 TPS_REL_DIV = 1.5           # 吞吐腿：tps ≤ 中位 / 1.5
+BODY_SLOW_ABS_TPS = 15.0    # 严重低吞吐硬底（<15 tps 且 ≤ 中位/3）：修复正态 z 门在宽 σ 下不可达
+BODY_SLOW_REL_DIV = 3.0
 # 竞争圈窗口（市场原生 `price_asc` 排序的前 N 个在售渠道）。用户口径：取前 30 或
 # 前 50 条算统计特征——窗口太小（旧 20、更早的「池成员」）会被少数变数主导。
 BASELINE_TOP_N = 30
@@ -544,10 +546,15 @@ def verdict(ttft: int, tps_value: float | None, base: Mapping[str, Any]
     if base.get("tps_reliable") and tps_value is not None:
         tps_median = base.get("tps_median")
         tps_sigma = base.get("tps_sigma")
-        if tps_median and tps_sigma and float(tps_sigma) > 0:
-            tps_z = (float(tps_value) - float(tps_median)) / float(tps_sigma)
-            if tps_z <= -Z_BLOCK and float(tps_value) <= float(tps_median) / TPS_REL_DIV:
+        tps_f = float(tps_value)
+        if tps_median and float(tps_median) > 0:
+            med_f = float(tps_median)
+            if tps_f < BODY_SLOW_ABS_TPS and tps_f <= med_f / BODY_SLOW_REL_DIV:
                 return "body_slow"
+            if tps_sigma and float(tps_sigma) > 0:
+                tps_z = (tps_f - med_f) / float(tps_sigma)
+                if tps_z <= -Z_BLOCK and tps_f <= med_f / TPS_REL_DIV:
+                    return "body_slow"
     return None
 
 
@@ -805,12 +812,19 @@ def market_releases(rows: Iterable[Mapping[str, Any]], model: str,
     return out
 
 
-# ── 统一综合分的两个乘数（2026-11-23 用户裁定）──────────────────────────────
+# ── 统一综合分的两个速度/吞吐乘数（双向加权：快渠道小幅加分、慢/低TPS渠道强惩罚）──
 # `channel_ranker.rank_candidates` 的 S = D/R × L_ttft × L_tps 用这两个函数算乘数；
-# 它们**只**是 S 的因子，不参与封禁判定（封禁仍走 pool_vetoes 的 5σ 且 2.5×中位）。
+# 它们**只**是 S 的因子，不参与封禁判定（封禁仍走 pool_vetoes）。
 # 无证据一律取 1（unknown：没有证据不等于慢，也不罚）。
-TTFT_FACTOR_CAP = 2.0       # L_ttft = clamp((ttft/同模型中位)², 1, 2)
-TPS_FACTOR_CAP = 1.15       # L_tps  = clamp(同模型中位 tps / tps, 1, 1.15)
+TTFT_FACTOR_CAP = 3.5       # 慢首字惩罚上限（避免 16–30s 慢渠道仅靠低价霸榜）
+TTFT_FAST_FLOOR = 0.80      # 快首字奖励下限（最多 20% 加分，防止高价渠道靠速度反超）
+TTFT_SLOW_EXPONENT = 1.6
+TTFT_FAST_EXPONENT = 0.25
+TPS_FACTOR_CAP = 3.0        # 低吞吐相对惩罚上限（原 1.15 过弱导致 <10 tps 渠道霸榜）
+TPS_ABS_LOW_CAP = 4.0       # 绝对低吞吐（<15 tps）强化上限
+TPS_LOW_ABS_THRESHOLD = 15.0
+TPS_FAST_FLOOR = 0.85       # 高吞吐奖励下限（最多 15% 加分）
+TPS_FAST_EXPONENT = 0.25
 
 def tps_evidence(row: Mapping[str, Any]) -> float | None:
     """吞吐证据：与 `ttft_ms` 同源同门槛（样本量、测量新鲜度、冲突行）。
@@ -833,18 +847,32 @@ def tps_evidence(row: Mapping[str, Any]) -> float | None:
     return value
 
 def ttft_factor(value: float | None, median_ttft: float | None) -> float:
-    """`L_ttft = clamp((ttft/同模型中位)², 1, 2)`；任一未知 → 1。"""
+    """双向首字速度乘数：快于中位享至多 20% 奖励 `[0.80, 1.0]`，慢于中位按 `(ttft/中位)^1.6` 罚至 `3.5×`；任一未知 → 1。"""
     if value is None or not median_ttft or float(median_ttft) <= 0:
         return 1.0
-    ratio = max(float(value) / float(median_ttft), 1.0)
-    return min(ratio * ratio, TTFT_FACTOR_CAP)
+    v = float(value)
+    if v <= 0:
+        return 1.0
+    ratio = v / float(median_ttft)
+    if ratio >= 1.0:
+        return min(ratio ** TTFT_SLOW_EXPONENT, TTFT_FACTOR_CAP)
+    return max(TTFT_FAST_FLOOR, ratio ** TTFT_FAST_EXPONENT)
+
 
 def tps_factor(value: float | None, median_tps: float | None, *,
                reliable: bool) -> float:
-    """`L_tps = clamp(同模型中位 tps / tps, 1, 1.15)`；渠道或基线证据不足 → 1。"""
+    """双向吞吐乘数：高于中位享至多 15% 奖励 `[0.85, 1.0]`，低于中位按 `中位/tps` 罚至 `3.0×`；`<15 tps` 叠加绝对低速罚至 `4.0×`。"""
     if not reliable or value is None or value <= 0 or not median_tps or median_tps <= 0:
         return 1.0
-    return min(max(float(median_tps) / float(value), 1.0), TPS_FACTOR_CAP)
+    v = float(value)
+    med = float(median_tps)
+    if v >= med:
+        return max(TPS_FAST_FLOOR, (med / v) ** TPS_FAST_EXPONENT)
+    rel_pen = min(med / v, TPS_FACTOR_CAP)
+    if v < TPS_LOW_ABS_THRESHOLD:
+        abs_pen = min(TPS_LOW_ABS_THRESHOLD / max(1.0, v), TPS_ABS_LOW_CAP)
+        return max(rel_pen, abs_pen)
+    return rel_pen
 
 def latency_factor(ttft: int | None) -> float:
     """**绝对**延迟惩罚（旧口径）：成本 × max(1, (ttft/8000ms)²)。不封顶。

@@ -402,6 +402,12 @@ def rank_pin_candidates(
         if cid in banned:
             excluded.append({"channel_id": cid, "why": "short_context"})
             continue
+        if _cr.prompt_inject_description(row.get("description")):
+            excluded.append({"channel_id": cid, "why": "prompt_injected_description"})
+            continue
+        if _cr.bait_description(row.get("description")):
+            excluded.append({"channel_id": cid, "why": "bait_or_cross_model_description"})
+            continue
         if denylist and not _gate_pass(model, cid, denylist):
             excluded.append({"channel_id": cid, "why": "denylist"})
             continue
@@ -527,8 +533,14 @@ PRICE_ASC_HIJACK_TOL = PRICE_ASC_HIJACK_ADMIT_TOL
 # - 裸价轴：准入裁剪 1.35×(且分>1.25×) → 驱逐 1.45×(且分>1.30×)（+0.10 裸价/+0.05 分迟滞）
 POOL_EVICT_SPREAD = 1.75
 POOL_ADMIT_RAW_SPREAD = 1.35
+POOL_ADMIT_RAW_HARD_SPREAD = 1.65
+POOL_ADMIT_RAW_CEILING = 2.20
+POOL_ADMIT_EFF_SPREAD = 1.45
 POOL_ADMIT_RAW_SCORE_FLOOR = 1.25
 POOL_EVICT_RAW_SPREAD = 1.45
+POOL_EVICT_RAW_HARD_SPREAD = 1.75
+POOL_EVICT_RAW_CEILING = 2.40
+POOL_EVICT_EFF_SPREAD = 1.55
 POOL_EVICT_RAW_SCORE_FLOOR = 1.30
 CACHE_SHRINK_MIN_SAMPLES = 30
 CACHE_SHRINK_PRIOR_N = 12.0
@@ -748,10 +760,15 @@ def member_target(
     if len(target_members) > int(target_min):
         _p_elig = [c for c in pool_ranked if c.eligible]
         _p_score_map = {c.channel_id: float(c.score) for c in _p_elig if _num(c.score) is not None}
+        _p_eff_map = {c.channel_id: float(c.eff_cost) for c in _p_elig if _num(c.eff_cost) is not None}
         _p_a_idx = _cr._normal_anchor_index(_p_elig) if _p_elig else 0
         _p_anchor_score = (
             float(_p_elig[_p_a_idx].score)
             if _p_elig and _num(_p_elig[_p_a_idx].score) is not None else None
+        )
+        _p_anchor_eff = (
+            float(_p_elig[_p_a_idx].eff_cost)
+            if _p_elig and _num(_p_elig[_p_a_idx].eff_cost) is not None else None
         )
         _p_anchor_raw = (
             _raw_listing_ratio(row_by_cid.get(_p_elig[_p_a_idx].channel_id))
@@ -766,11 +783,22 @@ def member_target(
             for cid in target_members:
                 c_raw = _raw_listing_ratio(row_by_cid.get(cid))
                 c_sc = _p_score_map.get(cid)
-                is_raw_over = (
-                    math.isfinite(c_raw)
-                    and c_raw > _p_anchor_raw * POOL_ADMIT_RAW_SPREAD
-                    and c_sc is not None
-                    and c_sc > _p_anchor_score * POOL_ADMIT_RAW_SCORE_FLOOR
+                c_eff = _p_eff_map.get(cid)
+                eff_not_competitive = (
+                    c_raw > _p_anchor_raw * POOL_ADMIT_RAW_HARD_SPREAD
+                    or c_eff is None
+                    or _p_anchor_eff is None
+                    or _p_anchor_eff <= 0
+                    or c_eff > _p_anchor_eff * POOL_ADMIT_EFF_SPREAD
+                )
+                is_raw_over = math.isfinite(c_raw) and (
+                    c_raw > _p_anchor_raw * POOL_ADMIT_RAW_CEILING
+                    or (
+                        c_raw > _p_anchor_raw * POOL_ADMIT_RAW_SPREAD
+                        and c_sc is not None
+                        and c_sc > _p_anchor_score * POOL_ADMIT_RAW_SCORE_FLOOR
+                        and eff_not_competitive
+                    )
                 )
                 if is_raw_over:
                     overflow.append(cid)
@@ -802,6 +830,9 @@ def member_target(
         if sr_24 is None or sr_24 < POOL_FUSE_MIN_SR24_BPS:
             return False
         if _cr.is_tail_outage(row):
+            return False
+        fuse_tps = latency_gate.tps(row)
+        if fuse_tps is not None and fuse_tps < 25.0:
             return False
         if has_cached_market:
             ch = _rate_bps(row.get("cache_hit_rate_24h"))
@@ -889,10 +920,12 @@ def member_target(
     best_cand = evict_ref[0] if evict_ref else None
     best_raw_val = _raw_listing_ratio(row_by_cid.get(best_cand.channel_id)) if best_cand else math.inf
     anchor_score = None
+    anchor_eff = None
     anchor_raw = math.inf
     if evict_ref:
         a_idx = _cr._normal_anchor_index(evict_ref)
         anchor_score = float(evict_ref[a_idx].score) if _num(evict_ref[a_idx].score) is not None else None
+        anchor_eff = float(evict_ref[a_idx].eff_cost) if _num(evict_ref[a_idx].eff_cost) is not None else None
         anchor_raw = _raw_listing_ratio(row_by_cid.get(evict_ref[a_idx].channel_id))
     raw_ratios: dict[int, float] = {}
     for cand in all_ranked:
@@ -955,9 +988,21 @@ def member_target(
             anchor_score is not None and anchor_score > 0
             and math.isfinite(anchor_raw) and anchor_raw > 0
             and math.isfinite(cand_raw)
-            and cand_raw > anchor_raw * POOL_EVICT_RAW_SPREAD
-            and _num(cand.score) is not None
-            and float(cand.score) > anchor_score * POOL_EVICT_RAW_SCORE_FLOOR
+            and (
+                cand_raw > anchor_raw * POOL_EVICT_RAW_CEILING
+                or (
+                    cand_raw > anchor_raw * POOL_EVICT_RAW_SPREAD
+                    and _num(cand.score) is not None
+                    and float(cand.score) > anchor_score * POOL_EVICT_RAW_SCORE_FLOOR
+                    and (
+                        cand_raw > anchor_raw * POOL_EVICT_RAW_HARD_SPREAD
+                        or cand.eff_cost is None
+                        or anchor_eff is None
+                        or anchor_eff <= 0
+                        or float(cand.eff_cost) > anchor_eff * POOL_EVICT_EFF_SPREAD
+                    )
+                )
+            )
         )
         if (
             cid not in target_members

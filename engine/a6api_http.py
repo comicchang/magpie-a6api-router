@@ -45,10 +45,14 @@ def alternate_base_url(url: str) -> str | None:
 
 def _clone_request_for_url(req, new_url: str) -> urllib.request.Request:
     if isinstance(req, urllib.request.Request):
+        headers = {
+            k: v for k, v in req.header_items()
+            if str(k).lower() != "host"
+        }
         return urllib.request.Request(
             new_url,
             data=req.data,
-            headers=dict(req.header_items()),
+            headers=headers,
             method=req.get_method(),
         )
     return urllib.request.Request(new_url)

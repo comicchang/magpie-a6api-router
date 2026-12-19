@@ -27,39 +27,73 @@ TARGET_MODELS = (
 # User ruling 2026-11-11: rank on cost(incl. cache-adjusted)/cache/stability/speed only.
 # Confidence and suspicion are informational notes, never score inputs; context
 # truncation is acceptable when limitsPinned matches the channel (no deduction).
-DEFAULT_WEIGHTS = {"cost": .50, "cache": .10, "stability": .35, "speed": .05}
+# 2026-12-19 用户指示：把速度与 TPS 纳入核心权重（避免 <10 tps / 20s+ 缓冲慢渠道霸榜）。
+DEFAULT_WEIGHTS = {"cost": .42, "cache": .10, "stability": .30, "speed": .18}
+# 同模型 TPS 基线可靠但单渠道缺 throughput_tps 且首字慢于中位 1.25×（典型整包缓冲/假流式反代特征）→ 轻度惩罚
+BUFFERED_MISSING_TPS_PENALTY = 1.25
 RISK_DESCRIPTION = re.compile(r"降智|缩水|砍上下文|截断|非原生|冒充|distill|truncate", re.I)
 # Quality claims phrased as negations (不降智 = NOT dumbed down) must not match the risk
 # regex; mask them before scanning. Verified on the snapshot: without masking, 120 of 153
 # risk-flagged channels are false positives from 不降智/不掺假-style advertising.
-NEGATED_RISK = ("不降智", "没降智", "未降智", "不掺假", "不冒充", "不缩水", "不截断",
+NEGATED_RISK = ("不降智", "没降智", "未降智", "绝不降智", "防降智", "反降智", "不掺假降智",
+                "降智踢号", "降智请评论", "降智检", "不降职", "不降质",
+                "不掺假", "不冒充", "不缩水", "不截断",
                 "不砍上下文", "未截断", "未砍上下文")
-# 明确自述非满血/量化/报错自动切模型/速度奇慢/以次充好的钓鱼渠道（高精确匹配，不误杀正常便宜渠道）
+# 明确自述非满血/量化/降智/蒸馏/魔改/伪key/报错自动切模型/速度奇慢/以次充好的钓鱼或劣化渠道（高精确匹配，不误杀正常便宜渠道）
 BAIT_DESCRIPTION = re.compile(
-    r"非满血|量化版|量化(?:DS|模型|渠道)|报错会?自动切(?:换|模型)|模型报错自动切|自动切(?:换)?其他模型|速度奇慢|以次充好",
+    r"非满血|量化版|量化(?:DS|模型|渠道)|"
+    r"报错会?自动切(?:换|模型)|模型报错自动切|自动切(?:换)?其他模型|自动路由到官方最新模型|"
+    r"速度奇慢|首字很高[^\n。；;]{0,16}(?:很慢|较慢)|以次充好|"
+    r"(?:默认|可能|偶尔|微|轻微|轻度|严重|存在|会|略微?)\s*降智|"
+    r"不保智商|智力\s*workbuddy\s*级|workbuddy\s*智力|(?<![A-Za-z])quality\s*:\s*(?:low|medium|poor)(?![A-Za-z])|"
+    r"(?<![A-Za-z])model\s+distill(?![A-Za-z])|蒸馏(?:版|模型)|非官方原版|弱审核版|"
+    r"(?<![A-Za-z])abliterated(?![A-Za-z])|(?<![A-Za-z])model\s+uncensored(?![A-Za-z])|伪\s*key",
     re.I,
 )
 NEGATED_BAIT = (
     "绝不切换", "不切换模型", "不自动切换", "不切换其他模型",
     "绝非非满血", "非量化", "不量化", "绝不以次充好", "不以次充好",
+    "不降智", "没降智", "未降智", "绝不降智", "防降智", "反降智", "不掺假降智",
+    "降智踢号", "降智请评论", "降智检",
+    "禁止蒸馏", "不可蒸馏", "禁蒸馏",
 )
-# 商家自述明确无缓存（如「无缓存」「0缓」「特价无缓」）：不可按市场中位先验估成高命中渠道
+# 商家自述明确无缓存（如「无缓存」「没有缓存」「没缓」「0缓」「不保缓存」「caching: no」）：不可按市场中位先验估成高命中渠道
 NO_CACHE_DESCRIPTION = re.compile(
-    r"无缓存|无缓(?!冲)|0\s*缓|零缓|\bno[\s_-]?cache\b|\bzero[\s_-]?cache\b",
+    r"无缓存|无缓(?!冲)|没有缓存|没缓存|没缓(?!冲)|0\s*缓|零缓|"
+    r"不保缓存|无缓存保证|"
+    r"\bno[\s_-]?cache\b|\bzero[\s_-]?cache\b|\bcaching\s*:\s*no\b|\bcache\s*:\s*no\b",
     re.I,
 )
-NEGATED_NO_CACHE = ("并非无缓", "不是无缓", "非无缓", "并非0缓", "不是0缓")
-# 商家自述上游提示词注入/网页反代 UA 清洗（0 探针被动识别，直接剔除候选面）
+NEGATED_NO_CACHE = (
+    "并非无缓", "不是无缓", "非无缓", "并非0缓", "不是0缓",
+    "不是没缓", "并非没缓", "不是没有缓", "挤前排低价无缓",
+)
+# 商家自述缓存不稳定/修复中/低缓（软降权，不硬剔，避免极端行情断兜底）
+UNSTABLE_CACHE_DESCRIPTION = re.compile(
+    r"缓存[^\n，。；;]{0,10}修复中|缓存可能[^\n，。；;]{0,10}消失|低缓请注意|缓存命中率低|\blow\s+cache\b",
+    re.I,
+)
+UNSTABLE_CACHE_DESCRIPTION_PENALTY = 1.15
+# 商家自述上游提示词注入/焚诀注入/网页反代 UA 清洗（0 探针被动识别，直接剔除候选面）
 PROMPT_INJECT_DESCRIPTION = re.compile(
     r"上游内置[^\n，。；;]{0,20}提示词|内置\s*\d+\s*token[^\n，。；;]{0,12}提示词|"
-    r"附带[^\n，。；;]{0,16}系统提示词|(?<![0零无不非])注入[^\n，。；;]{0,16}提示词|"
+    r"附带[^\n，。；;]{0,20}提示词|预有?官方提示词|"
+    r"提示词实现[^\n，。；;]{0,30}(?:限制|无审核|弱审核)|"
+    r"(?<![0零无不非没未禁])注入[^\n，。；;]{0,16}提示词|"
+    r"(?<![0零无不非没未禁])(?:固定|自带|有|微量|反代|隐藏|约?\s*\d+[kK万多tT]?)\s*[^\n，。；;]{0,12}注入|"
+    r"焚[诀决]|"
     r"有防封提示词|anti-?ban[^\n,.]{0,20}prompt\s*inject|built-?in[^\n,.]{0,20}prompt\s*inject|"
+    r"prompt[\s_-]?inject(?:ion)?|prompt-injektion|burn-formula\s*inject(?:ion)?|"
+    r"\binjection\s*:\s*(?!none\b|no\b|0\b|false\b)[a-z0-9]+|"
     r"ua\s*清洗[^\n，。；;]{0,16}模型名可能不一致|系统提示计入用量",
     re.I,
 )
 NEGATED_PROMPT_INJECT = (
     "禁止破限、提示词注入", "禁止提示词注入", "严禁提示词注入",
-    "0注入", "零注入", "无注入", "不注入", "非注入",
+    "0注入", "零注入", "无注入", "不注入", "非注入", "没有注入", "没注入",
+    "无提示词注入", "无注入提示词",
+    "非焚诀", "非焚决", "无焚诀", "无焚决", "不焚诀", "不焚决", "绝非焚诀",
+    "no prompt injection", "zero injection", "injection: none", "injection: no", "injection: 0",
 )
 # Failure codes that fingerprint model-identity or routing problems even when a later
 # success resolved them; used for suspicion, never as identity evidence.
@@ -138,40 +172,40 @@ def fraction(value: Any, field: str) -> float:
     return number(value, field, maximum=10_000) / 10_000
 
 
+def _mask_negated(description: Any, phrases: Sequence[str]) -> str:
+    text = str(description or "")
+    for phrase in phrases:
+        text = re.sub(re.escape(phrase), "\u2588" * len(phrase), text, flags=re.I)
+    return text
+
+
 def description_risk(description: Any) -> bool:
     """True when the description discloses capability risk after masking negated claims.
 
     不降智/不掺假 are quality advertisements; without masking they all match 降智/掺假
     and 78% of risk flags on the snapshot were false positives.
     """
-    text = str(description or "")
-    for phrase in NEGATED_RISK:
-        text = text.replace(phrase, "\u2588"*len(phrase))
-    return bool(RISK_DESCRIPTION.search(text))
+    return bool(RISK_DESCRIPTION.search(_mask_negated(description, NEGATED_RISK)))
 
 
 def bait_description(description: Any) -> bool:
-    """商家描述明确自述量化非满血、报错自动切换其他模型、以次充好或速度奇慢（高精确，允许便宜好渠道）。"""
-    text = str(description or "")
-    for phrase in NEGATED_BAIT:
-        text = text.replace(phrase, "\u2588" * len(phrase))
-    return bool(BAIT_DESCRIPTION.search(text))
+    """商家描述明确自述量化非满血、降智、蒸馏魔改、伪key、报错自动切其他模型、以次充好或速度奇慢（高精确，允许便宜好渠道）。"""
+    return bool(BAIT_DESCRIPTION.search(_mask_negated(description, NEGATED_BAIT)))
 
 
 def no_cache_description(description: Any) -> bool:
-    """商家描述明确自述无缓存/0缓（如「无缓存」「0缓 0缓」「特价无缓」）。"""
-    text = str(description or "")
-    for phrase in NEGATED_NO_CACHE:
-        text = text.replace(phrase, "\u2588" * len(phrase))
-    return bool(NO_CACHE_DESCRIPTION.search(text))
+    """商家描述明确自述无缓存/0缓/没有缓存/不保缓存（如「无缓存」「0缓」「没有缓存」「caching: no」）。"""
+    return bool(NO_CACHE_DESCRIPTION.search(_mask_negated(description, NEGATED_NO_CACHE)))
+
+
+def unstable_cache_description(description: Any) -> bool:
+    """商家描述自述缓存修复中/可能突然消失/低缓（用于软降权，不做硬剔除）。"""
+    return bool(UNSTABLE_CACHE_DESCRIPTION.search(str(description or "")))
 
 
 def prompt_inject_description(description: Any) -> bool:
-    """商家描述自述上游注入提示词/防封提示词/UA清洗（纯被动 0 探针识别，先屏蔽否定表述）。"""
-    text = str(description or "")
-    for phrase in NEGATED_PROMPT_INJECT:
-        text = text.replace(phrase, "\u2588" * len(phrase))
-    return bool(PROMPT_INJECT_DESCRIPTION.search(text))
+    """商家描述自述上游注入提示词/焚诀注入/防封提示词/UA清洗（纯被动 0 探针识别，先屏蔽否定表述）。"""
+    return bool(PROMPT_INJECT_DESCRIPTION.search(_mask_negated(description, NEGATED_PROMPT_INJECT)))
 
 
 EXTREME_PRICE_BAIT_RATIO = 100.0
@@ -1183,7 +1217,13 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
         except (ValueError, TypeError) as exc:
             reasons.append(f"reliability_evidence_invalid:{exc}")
         ttft_value, ttft_conflicted = latency_gate.effective_ttft_ms(row)
+        tps_value = latency_gate.tps_evidence(row)
+        if tps_value is None:
+            unknown.append("tps")
+        elif not tps_reliable:
+            unknown.append("tps_baseline")
         pathological = False
+        pathological_tps = False
         if ttft_value is None:
             unknown.append("ttft")
         else:
@@ -1192,17 +1232,20 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
                 worst = latency_gate.conflicted_recent_ms(row)
                 if worst is not None and latency_gate.verdict(worst, None, stats) == "slow":
                     pathological = True
-            if latency_gate.verdict(ttft_value, None, stats) == "slow":
+            v_res = latency_gate.verdict(ttft_value, tps_value, stats)
+            if v_res == "slow":
                 pathological = True
+            elif v_res == "body_slow":
+                pathological_tps = True
+        if not pathological_tps and tps_value is not None and ttft_value is None:
+            if latency_gate.verdict(0, tps_value, stats) == "body_slow":
+                pathological_tps = True
         if not pathological and latency_gate.verdict_recent(latency_gate.recent_p50_ms(row), stats) == "recent_slow":
             pathological = True
         if pathological:
             reasons.append("pathological_ttft")
-        tps_value = latency_gate.tps_evidence(row)
-        if tps_value is None:
-            unknown.append("tps")
-        elif not tps_reliable:
-            unknown.append("tps_baseline")
+        if pathological_tps:
+            reasons.append("pathological_tps")
         if (row.get("cache_hit_state") != "zero"
                 and (row.get("cache_hit_state") in ("no_calls", "no_data")
                      or row.get("cache_hit_rate_24h") is None)):
@@ -1223,8 +1266,26 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
             # 作为独立成本项（2026-12-15：plain 面缺字段 7.0%、成员侧同类事件
             # 此前被整条丢弃）。无此章的行恒 ×1.0，旧排序不变。
             missing_factor = 1.0 + CACHE_MISSING_RATE_PENALTY * _measured_missing_rate(row)
+            unstable_cache_factor = (
+                UNSTABLE_CACHE_DESCRIPTION_PENALTY
+                if unstable_cache_description(row.get("description"))
+                else 1.0
+            )
+            buffered_tps_factor = (
+                BUFFERED_MISSING_TPS_PENALTY
+                if (
+                    tps_reliable
+                    and tps_value is None
+                    and ttft_value is not None
+                    and median_ttft
+                    and float(median_ttft) > 0
+                    and float(ttft_value) > float(median_ttft) * 1.25
+                )
+                else 1.0
+            )
             score = (
-                (eff * cache_bonus * missing_factor) / max(0.01, success)
+                (eff * cache_bonus * missing_factor * unstable_cache_factor * buffered_tps_factor)
+                / max(0.01, success)
                 * fail_penalty * ttft_factor * tps_factor * traffic_factor
             )
         if score != math.inf:

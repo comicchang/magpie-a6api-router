@@ -729,17 +729,27 @@ def fetch_model_rows_many(
             results = [future.result() for future in futures]
 
     rows: list[dict] = []
-    seen_ids: set[int | str] = set()
+    seen_keys: set[tuple] = set()
     truncated_models: list[str] = []
     for model, (model_rows, truncated) in zip(models, results):
         if truncated:
             truncated_models.append(model)
         for row in model_rows:
+            row_model = str(row.get("model_name") or model)
+            req_id = row.get("request_id")
             row_id = row.get("id")
-            if isinstance(row_id, (int, str)):
-                if row_id in seen_ids:
+            # A6API /api/log/self 按查询返回局部递增 id（1..N），不同模型间 id 必然碰撞；
+            # 必须带 model 身份（有 request_id 时优先按 request_id+type+model 去重），
+            # 避免首个模型把后续所有模型的账本行静默丢光。
+            dedup_key: tuple | None = None
+            if isinstance(req_id, str) and req_id.strip():
+                dedup_key = ("req", row_model, req_id.strip(), row.get("type"))
+            elif isinstance(row_id, (int, str)):
+                dedup_key = ("id", row_model, row_id)
+            if dedup_key is not None:
+                if dedup_key in seen_keys:
                     continue
-                seen_ids.add(row_id)
+                seen_keys.add(dedup_key)
             rows.append(row)
     rows.sort(key=lambda row: int(row.get("created_at") or 0), reverse=True)
     return rows, truncated_models

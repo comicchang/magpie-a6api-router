@@ -206,6 +206,11 @@ def overlay_live_member_stats(rows: list[dict], subs_by_model: dict[str, list[di
                 v = ms.get(src_k)
                 if v is not None:
                     merged[dst_k] = v
+            # GET /api/subscriptions 的 market_stats 只返回实时 p50_ttft_ms、不返回 recent_p50_ms；
+            # 若保留旧快照的 recent_p50_ms 与新 p50_ttft_ms 跨时刻混比，会制造假 ttft_conflict，
+            # 把在册健康成员踢出 latency_gate 基线并误判 pathological_ttft（导致双账号乒乓与高价回落）。
+            if ms.get("p50_ttft_ms") is not None and ms.get("recent_p50_ms") is None:
+                merged.pop("recent_p50_ms", None)
             reason = str(live.get("ineffective_reason") or "").strip().lower()
             state = str(live.get("state") or "").strip().lower()
             if reason == "user_channel_disabled":
@@ -481,6 +486,15 @@ def plan_member_ops(current, target, *,
     )
     soft_depth = min(len(target_ids), 3) if target_ids else keep
     needs_floor = healthy_known is not None and len(healthy_known) < min(keep, soft_depth)
+    # 打破 lazy_add_winner_ok + min_keep 死锁：
+    # 当现池有明确待驱逐成员（evict_bad/hard_unhealthy/hijacker）且扣除这些成员后
+    # 留存健康成员数 < min(keep, soft_depth) 时，必须允许先补入目标替代成员，
+    # 否则 min_keep 拒绝删除、lazy_add_winner_ok 拒绝补入，偏贵坏成员永久滞留（如 glm-5.4 #3568）。
+    evictable_in_pool = hard_bad_set | hijacker_set | evict_bad_set
+    retained_healthy = (
+        healthy_known - evictable_in_pool
+        if healthy_known is not None else None
+    )
     core_cut = _num(core_threshold)
 
     cur_scores = [known[cid] for cid in current_ids if cid in known]
@@ -500,8 +514,12 @@ def plan_member_ops(current, target, *,
         for cid in target_ids:
             if cid in current_set:
                 continue
+            needs_evict_replacement = (
+                retained_healthy is not None
+                and len(retained_healthy) + len(adds) < min(keep, soft_depth)
+            )
             rem_ts = removed_map.get(cid)
-            if rem_ts is not None and rem_ts > 0 and not needs_floor:
+            if rem_ts is not None and rem_ts > 0 and not needs_floor and not needs_evict_replacement:
                 if snap_ts is not None and rem_ts > snap_ts:
                     holds.append({"channel_id": cid, "reason": "causal_newer_removal"})
                     continue
@@ -509,6 +527,7 @@ def plan_member_ops(current, target, *,
                 lazy_pool
                 and winner_ok
                 and not needs_floor
+                and not needs_evict_replacement
                 and healthy_known is not None
                 and len(healthy_known) >= soft_depth
                 and core_cut is not None

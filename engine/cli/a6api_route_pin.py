@@ -1630,7 +1630,12 @@ def reconcile_plan(models: list[str], subs_by_model: dict[str, list[dict]],
                 protected.add(member.channel_id)
             removable[member.channel_id] = _strict_gate_violation(member.raw)
         model_allow_remove = True if allow_remove is None else bool(allow_remove)
-        policy_remove = mode == MANUAL_MODE
+        # Strategy-B [FIXED-POOL]（auto 池 matched=0 且固定成员 ≥ eff_min_keep）按固定池运行：
+        # 允许 policy_remove 清理已明显落后于全在池目标带的滞留高价成员（仍受 lazy_deadband_keep 与 min_keep 保护）。
+        policy_remove = (
+            mode == MANUAL_MODE
+            or (bool(entry.get("pool_auto_empty")) and len(sched or []) >= eff_min_keep)
+        )
         allow_add = True
         if entry["target"]["declared"] and (entry["target"]["degraded"] or len(target_ids) < eff_min_keep):
             model_allow_remove = False

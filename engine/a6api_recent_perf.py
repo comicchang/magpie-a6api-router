@@ -36,10 +36,14 @@ from typing import Any, Iterable, Mapping
 WINDOW_S = 2 * 3600.0
 HALF_LIFE_S = 3600.0
 MIN_SAMPLES = 8
-MAX_PENALTY = 1.30
-SLOW_EXPONENT = 0.5
-#: 绝对慢门（中位首字 ≥30s 且样本足够）：用于成员池硬剔（软微调之外的第二道）。
-SLOW_ABS_MS = 25_000.0
+MAX_PENALTY = 2.20
+SLOW_EXPONENT = 0.85
+TPS_SLOW_EXPONENT = 0.75
+TPS_ABS_FLOOR = 15.0
+TPS_MIN_COMPLETION_TOKENS = 30
+#: 绝对慢门（中位首字 ≥20s 或实测端到端吞吐 <12 tps 且样本足够）：用于成员池软剔除。
+SLOW_ABS_MS = 20_000.0
+SLOW_ABS_TPS = 12.0
 STATION = "a6api"
 SNAPSHOT_NAME = "charge_snapshot.json"
 
@@ -82,10 +86,25 @@ def _created_at(row: Mapping[str, Any]) -> float | None:
 
 
 def _channel_id(row: Mapping[str, Any]) -> int | None:
-    value = row.get("channel")
-    if isinstance(value, bool) or not isinstance(value, int):
+    for key in ("channel", "channel_id"):
+        value = row.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    other = _other(row)
+    for key in ("actual_channel_id", "channel_id"):
+        value = other.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
+def _eff_tps(row: Mapping[str, Any]) -> float | None:
+    """单请求实测端到端输出吞吐（completion_tokens / use_time_s）；样本过短或缺失返回 None。"""
+    comp = _number(row.get("completion_tokens"))
+    use_s = _number(row.get("use_time"))
+    if comp is None or use_s is None or comp < TPS_MIN_COMPLETION_TOKENS or use_s <= 0:
         return None
-    return value if value > 0 else None
+    return comp / use_s
 
 
 def weighted_median(pairs: Iterable[tuple[float, float]]) -> float | None:
@@ -132,6 +151,8 @@ def recent_perf_from_rows(
     cap = max(1.0, float(max_penalty))
     groups: dict[str, dict[int, list[tuple[float, float]]]] = defaultdict(
         lambda: defaultdict(list))
+    tps_groups: dict[str, dict[int, list[tuple[float, float]]]] = defaultdict(
+        lambda: defaultdict(list))
     skipped = {"non_charge": 0, "no_model": 0, "no_channel": 0,
                "no_time": 0, "out_of_window": 0, "no_latency": 0}
     used = 0
@@ -165,25 +186,61 @@ def recent_perf_from_rows(
             continue
         weight = 0.5 ** (age / half_life)
         groups[name][cid].append((latency, weight))
+        row_tps = _eff_tps(row)
+        if row_tps is not None:
+            tps_groups[name][cid].append((row_tps, weight))
         used += 1
     out_models: dict[str, dict[int, dict]] = {}
     for name, per_channel in groups.items():
         pooled = [pair for pairs in per_channel.values() for pair in pairs]
-        baseline = weighted_median(pooled)
-        if baseline is None or baseline <= 0:
+        pooled_baseline = weighted_median(pooled)
+        if pooled_baseline is None or pooled_baseline <= 0:
             continue
+        # 防高流量慢渠自证合理：若单一慢渠占了大部分流量，按样本池化中位数会被它自己拉高；
+        # 取「池化中位数」与「达标渠道各自中位数的中位数」的较小值作为基线。
+        ch_medians = [
+            m for m in (
+                weighted_median(pairs) for pairs in per_channel.values() if len(pairs) >= min_n
+            )
+            if m is not None and m > 0
+        ]
+        if len(ch_medians) >= 2:
+            ch_medians.sort()
+            ch_med = ch_medians[len(ch_medians) // 2]
+            baseline = min(pooled_baseline, ch_med)
+        else:
+            baseline = pooled_baseline
+        per_ch_tps = tps_groups.get(name) or {}
+        pooled_tps = [pair for pairs in per_ch_tps.values() for pair in pairs]
+        tps_baseline = weighted_median(pooled_tps) if pooled_tps else None
         scoped: dict[int, dict] = {}
         for cid, pairs in per_channel.items():
             median = weighted_median(pairs)
             if median is None:
                 continue
             samples = len(pairs)
-            multiplier = 1.0
+            lat_mult = 1.0
             if samples >= min_n and median > baseline:
-                multiplier = min(cap, (median / baseline) ** SLOW_EXPONENT)
-            scoped[cid] = {"multiplier": round(multiplier, 4),
-                           "samples": samples,
-                           "frt_ms": round(median, 1)}
+                lat_mult = (median / baseline) ** SLOW_EXPONENT
+            tps_pairs = per_ch_tps.get(cid) or []
+            tps_samples = len(tps_pairs)
+            ch_tps = weighted_median(tps_pairs) if tps_pairs else None
+            tps_mult = 1.0
+            if tps_samples >= min_n and ch_tps is not None and ch_tps > 0:
+                if tps_baseline is not None and tps_baseline > 0 and ch_tps < tps_baseline:
+                    tps_mult = max(tps_mult, (tps_baseline / ch_tps) ** TPS_SLOW_EXPONENT)
+                if ch_tps < TPS_ABS_FLOOR:
+                    tps_mult = max(tps_mult, TPS_ABS_FLOOR / max(1.0, ch_tps))
+            multiplier = min(cap, lat_mult * tps_mult)
+            entry: dict[str, Any] = {
+                "multiplier": round(multiplier, 4),
+                "samples": samples,
+                "frt_ms": round(median, 1),
+            }
+            if ch_tps is not None:
+                entry["eff_tps"] = round(ch_tps, 2)
+                entry["tps_samples"] = tps_samples
+            scoped[cid] = entry
         if scoped:
             out_models[name] = scoped
     return {"models": out_models, "window_s": window, "half_life_s": half_life,
@@ -238,9 +295,15 @@ def slow_channels_for(evidence: Any, model: str) -> set[int]:
             continue
         samples = _number(value.get("samples"))
         frt = _number(value.get("frt_ms"))
-        if samples is None or samples < MIN_SAMPLES:
+        eff_tps = _number(value.get("eff_tps"))
+        tps_samples = _number(value.get("tps_samples"))
+        if samples is not None and samples >= MIN_SAMPLES and frt is not None and frt >= SLOW_ABS_MS:
+            slow.add(cid)
             continue
-        if frt is not None and frt >= SLOW_ABS_MS:
+        if (
+            tps_samples is not None and tps_samples >= MIN_SAMPLES
+            and eff_tps is not None and eff_tps < SLOW_ABS_TPS
+        ):
             slow.add(cid)
     return slow
 
