@@ -259,8 +259,12 @@ def recent_perf_from_rows(
                 continue
             samples = len(pairs)
             lat_mult = 1.0
-            if samples >= min_n and median > baseline:
-                lat_mult = (median / baseline) ** SLOW_EXPONENT
+            if samples >= min_n:
+                if median > baseline:
+                    lat_mult = max(lat_mult, (median / baseline) ** SLOW_EXPONENT)
+                # 绝对慢首字兜底（防单渠道独享流量时 baseline == median 导致 100s 慢渠自证为 1.0）
+                if median >= SLOW_ABS_MS:
+                    lat_mult = max(lat_mult, (median / SLOW_ABS_MS) ** SLOW_EXPONENT)
             tps_pairs = per_ch_tps.get(cid) or []
             tps_samples = len(tps_pairs)
             ch_tps = weighted_median(tps_pairs) if tps_pairs else None

@@ -214,18 +214,19 @@ def test_passive_scan_detects_slow_cache_drop_and_price_spike(tmp_path: Path, mo
         ],
     )
 
-    # 1. usage.jsonl：glm-5.4 速度极慢（ttft 25s / 8 tps）+ 掉缓存（hit 10%）；正常小 prompt 不误报
+    # 1. usage.jsonl：glm-5.4 真实流式速度极慢（ttft 24s / 40s 总耗时，非暂存缓冲）+ 掉缓存（hit 10%）；
+    #    deepseek-v4.1-flash-1214 模拟 relay a6apiStageSse 暂存工具调用轮（ttft≈ms=85s, prompt=300k）绝不误报慢速！
     usage_path = tmp_path / "usage.jsonl"
     usage_rows = [
-        {"t": now - 120, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 24000, "ms": 26000, "in": 45000, "cache_read": 5000, "out": 100},
-        {"t": now - 90, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 26000, "ms": 28000, "in": 46000, "cache_read": 4000, "out": 120},
-        {"t": now - 60, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 22000, "ms": 25000, "in": 44000, "cache_read": 6000, "out": 110},
-        {"t": now - 30, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 25000, "ms": 27000, "in": 47000, "cache_read": 3000, "out": 100},
-        # 健康模型对照：不应触发
-        {"t": now - 40, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 2500, "ms": 4000, "in": 5000, "cache_read": 45000, "out": 200},
-        {"t": now - 30, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 2800, "ms": 4200, "in": 5000, "cache_read": 45000, "out": 200},
-        {"t": now - 20, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 2600, "ms": 4100, "in": 5000, "cache_read": 45000, "out": 200},
-        {"t": now - 10, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 2400, "ms": 3900, "in": 5000, "cache_read": 45000, "out": 200},
+        {"t": now - 120, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 24000, "ms": 40000, "in": 45000, "cache_read": 5000, "out": 100},
+        {"t": now - 90, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 26000, "ms": 42000, "in": 46000, "cache_read": 4000, "out": 120},
+        {"t": now - 60, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 22000, "ms": 38000, "in": 44000, "cache_read": 6000, "out": 110},
+        {"t": now - 30, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 25000, "ms": 41000, "in": 47000, "cache_read": 3000, "out": 100},
+        # relay 暂存工具调用轮 + 300k 超大上下文：不应误报 slow_speed
+        {"t": now - 100, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 85000, "ms": 85200, "first_reasoning_ms": 85000, "in": 100000, "cache_read": 200000, "out": 200},
+        {"t": now - 80, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 92000, "ms": 92150, "first_reasoning_ms": 92000, "in": 100000, "cache_read": 200000, "out": 220},
+        {"t": now - 60, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 78000, "ms": 78100, "first_reasoning_ms": 78000, "in": 100000, "cache_read": 200000, "out": 180},
+        {"t": now - 40, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 30000, "ms": 30050, "first_reasoning_ms": 90, "in": 2000, "cache_read": 140000, "out": 120},
     ]
     usage_path.write_text("\n".join(json.dumps(r) for r in usage_rows) + "\n", encoding="utf-8")
 

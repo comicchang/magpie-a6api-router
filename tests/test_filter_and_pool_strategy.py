@@ -423,6 +423,19 @@ def test_two_piece_ttft_recent_cache_drop_and_warm_member_grace() -> None:
     decayed = mh.measured_hit_evidence(events, now=now_ts, min_events=20)
     # Unweighted would be (20*0.9 + 10*0.2)/30 = 66.7%; with 3h half-life recent collapse dominates (<32%)
     assert decayed["hits"]["deepseek-v4.1-flash-1214"][5244] < 0.35
+
+    # 5. Single-channel 100s slow channel (kimi #7583-like) must NOT self-normalize to multiplier=1.0
+    solo_slow_rows = [
+        {
+            "type": 2, "model_name": "kimi-k3.1-pro", "channel": 7583,
+            "created_at": now - 60 * k, "prompt_tokens": 50000, "completion_tokens": 200, "use_time": 110.0,
+            "other": {"frt": 100000},
+        }
+        for k in range(6)
+    ]
+    ev_solo = rperf.recent_perf_from_rows(solo_slow_rows, now=now)
+    assert 7583 in rperf.slow_channels_for(ev_solo, "kimi-k3.1-pro")
+    assert rperf.multipliers_for(ev_solo, "kimi-k3.1-pro")[7583] >= 2.0
     assert cr.low_cache_description("高缓存 稳定") is False
 
 

@@ -115,7 +115,10 @@ USAGE_TAIL_MAX_BYTES = 4 << 20  # usage.jsonl 尾部有界读上限（4 MiB，<2
 SLOW_TTFT_THRESHOLD_MS = 20_000.0  # 中位首字 ≥20s 判速度慢（与 a6api_recent_perf.SLOW_ABS_MS 对齐）
 SLOW_TPS_THRESHOLD = 12.0  # 中位有效吞吐 <12 tps 判速度慢（与 a6api_recent_perf.SLOW_ABS_TPS 对齐）
 SLOW_MIN_SAMPLES = 3
-SLOW_MIN_OUT_TOKENS = 30
+SLOW_MIN_OUT_TOKENS = 50
+SLOW_TPS_MAX_PROMPT_TOKENS = 120_000  # 超大上下文预填充（>120k）不拿端到端 out/ms 误判渠道流式吐字慢
+SLOW_STAGED_TTFT_RATIO = 0.85  # relay SSE 暂存（a6apiStageSse）在工具调用轮会把 ttft_ms 记成接近总耗时 ms，须过滤
+SLOW_CHARGE_MIN_SAMPLES = 5  # charge_snapshot.json 真实上游 frt/tps 慢速检测最小样本数
 CACHE_DROP_MIN_PROMPT = 20_000  # 大 prompt 才评缓存命中（过滤短请求噪声）
 CACHE_DROP_MAX_HIT = 0.30  # 实测缓存命中率 <30% 判掉缓存
 CACHE_DROP_MIN_SAMPLES = 4
@@ -1281,18 +1284,42 @@ def scan_passive_anomalies(
             status = _status_of(row)
             if status is not None and (status < 200 or status >= 300):
                 continue
-            ttft = _num(row.get("ttft_ms"))
-            if ttft is not None and ttft > 0:
-                ttft_by_model[model].append(ttft)
-            out_tok = _num(row.get("out"))
-            ms = _num(row.get("ms"))
-            if out_tok is not None and out_tok >= SLOW_MIN_OUT_TOKENS and ms is not None and ms > 0:
-                tps_by_model[model].append(out_tok / (ms / 1000.0))
             in_tok = _num(row.get("in")) or 0.0
             cr_raw = _num(row.get("cache_read"))
             cw_tok = _num(row.get("cache_write")) or 0.0
             cr_tok = cr_raw if (cr_raw is not None and cr_raw >= 0) else 0.0
             prompt_total = in_tok + cr_tok + cw_tok
+            ms = _num(row.get("ms"))
+            ttft = _num(row.get("ttft_ms"))
+            first_reasoning = _num(row.get("first_reasoning_ms"))
+            # 真实首字时间优先取 min(ttft_ms, first_reasoning_ms)；
+            # 若 ttft_ms 几乎等于整请求耗时 ms（≥85% 且 >15s），属 relay a6apiStageSse 暂存工具调用/思考帧直至收尾，不是上游首字慢。
+            eff_ttft: float | None = None
+            if first_reasoning is not None and first_reasoning > 0:
+                eff_ttft = min(ttft, first_reasoning) if (ttft is not None and ttft > 0) else first_reasoning
+            elif ttft is not None and ttft > 0:
+                eff_ttft = ttft
+            staged_buffered = (
+                eff_ttft is not None
+                and ms is not None
+                and ms > 15_000
+                and eff_ttft >= ms * SLOW_STAGED_TTFT_RATIO
+            )
+            if eff_ttft is not None and not staged_buffered:
+                ttft_by_model[model].append(eff_ttft)
+            out_tok = _num(row.get("out"))
+            # 超大上下文（>120k）或暂存缓冲轮的端到端 ms 含长预填充/思考时间，不误判为低 TPS；
+            # 常规上下文用扣除首字后的生成耗时（或整耗时）评估真实流式吞吐。
+            if (
+                not staged_buffered
+                and prompt_total <= SLOW_TPS_MAX_PROMPT_TOKENS
+                and out_tok is not None
+                and out_tok >= SLOW_MIN_OUT_TOKENS
+                and ms is not None
+                and ms > 0
+            ):
+                gen_ms = (ms - eff_ttft) if (eff_ttft is not None and ms - eff_ttft >= 1000) else ms
+                tps_by_model[model].append(out_tok / (gen_ms / 1000.0))
             if prompt_total >= CACHE_DROP_MIN_PROMPT:
                 st = cache_stats[model]
                 st[0] += cr_tok
@@ -1347,6 +1374,8 @@ def scan_passive_anomalies(
         if isinstance(rows, list):
             billed_by_ch: dict[tuple[str, int], list[float]] = defaultdict(list)
             eff_by_model: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])  # [quota, prompt, count]
+            cs_frt_by_model: dict[str, list[float]] = defaultdict(list)
+            cs_tps_by_model: dict[str, list[float]] = defaultdict(list)
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -1377,6 +1406,31 @@ def scan_passive_anomalies(
                     agg[0] += quota
                     agg[1] += ptok
                     agg[2] += 1.0
+                # 权威上游首字与吞吐（不受 relay SSE 暂存缓冲影响）
+                frt_val = _num(other.get("frt")) or _num(other.get("upstream_header_ms"))
+                if frt_val is not None and frt_val > 0:
+                    cs_frt_by_model[model].append(frt_val)
+                comp_tok = _num(row.get("completion_tokens"))
+                use_s = _num(row.get("use_time"))
+                if comp_tok is not None and comp_tok >= SLOW_MIN_OUT_TOKENS and use_s is not None and use_s > 0:
+                    cs_tps_by_model[model].append(comp_tok / use_s)
+
+            for model in sorted(set(cs_frt_by_model) | set(cs_tps_by_model)):
+                frts = cs_frt_by_model.get(model) or []
+                tpss = cs_tps_by_model.get(model) or []
+                med_frt = statistics.median(frts) if len(frts) >= SLOW_CHARGE_MIN_SAMPLES else None
+                med_tps = statistics.median(tpss) if len(tpss) >= SLOW_CHARGE_MIN_SAMPLES else None
+                if (med_frt is not None and med_frt >= SLOW_TTFT_THRESHOLD_MS) or (
+                    med_tps is not None and med_tps < SLOW_TPS_THRESHOLD
+                ):
+                    anomalies.append({
+                        "kind": "slow_speed",
+                        "source": "charge_snapshot",
+                        "model": model,
+                        "median_ttft_ms": round(med_frt, 1) if med_frt is not None else None,
+                        "median_tps": round(med_tps, 2) if med_tps is not None else None,
+                        "samples": max(len(frts), len(tpss)),
+                    })
 
             for (model, cid), prices in sorted(billed_by_ch.items()):
                 if len(prices) < PRICE_SPIKE_LISTED_MIN_ROWS:
