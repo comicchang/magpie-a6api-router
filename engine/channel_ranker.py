@@ -31,7 +31,7 @@ TARGET_MODELS = (
 DEFAULT_WEIGHTS = {"cost": .42, "cache": .10, "stability": .30, "speed": .18}
 # 同模型 TPS 基线可靠但单渠道缺 throughput_tps 且首字慢于中位 1.25×（典型整包缓冲/假流式反代特征）→ 轻度惩罚
 BUFFERED_MISSING_TPS_PENALTY = 1.25
-RISK_DESCRIPTION = re.compile(r"降智|缩水|砍上下文|截断|非原生|冒充|distill|truncate", re.I)
+RISK_DESCRIPTION = re.compile(r"降智|缩水|砍上下文|截断|非原生|冒充|蒸馏(?:版|模型)|truncate", re.I)
 # Quality claims phrased as negations (不降智 = NOT dumbed down) must not match the risk
 # regex; mask them before scanning. Verified on the snapshot: without masking, 120 of 153
 # risk-flagged channels are false positives from 不降智/不掺假-style advertising.
@@ -46,7 +46,7 @@ BAIT_DESCRIPTION = re.compile(
     r"速度奇慢|首字很高[^\n。；;]{0,16}(?:很慢|较慢)|以次充好|"
     r"(?:默认|可能|偶尔|微|轻微|轻度|严重|存在|会|略微?)\s*降智|"
     r"不保智商|智力\s*workbuddy\s*级|workbuddy\s*智力|(?<![A-Za-z])quality\s*:\s*(?:low|medium|poor)(?![A-Za-z])|"
-    r"(?<![A-Za-z])model\s+distill(?![A-Za-z])|蒸馏(?:版|模型)|非官方原版|弱审核版|"
+    r"蒸馏(?:版|模型)|非官方原版|弱审核版|"
     r"(?<![A-Za-z])abliterated(?![A-Za-z])|(?<![A-Za-z])model\s+uncensored(?![A-Za-z])|伪\s*key",
     re.I,
 )

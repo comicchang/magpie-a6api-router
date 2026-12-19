@@ -816,15 +816,15 @@ def market_releases(rows: Iterable[Mapping[str, Any]], model: str,
 # `channel_ranker.rank_candidates` 的 S = D/R × L_ttft × L_tps 用这两个函数算乘数；
 # 它们**只**是 S 的因子，不参与封禁判定（封禁仍走 pool_vetoes）。
 # 无证据一律取 1（unknown：没有证据不等于慢，也不罚）。
-TTFT_FACTOR_CAP = 3.5       # 慢首字惩罚上限（避免 16–30s 慢渠道仅靠低价霸榜）
-TTFT_FAST_FLOOR = 0.80      # 快首字奖励下限（最多 20% 加分，防止高价渠道靠速度反超）
-TTFT_SLOW_EXPONENT = 1.6
-TTFT_FAST_EXPONENT = 0.25
-TPS_FACTOR_CAP = 3.0        # 低吞吐相对惩罚上限（原 1.15 过弱导致 <10 tps 渠道霸榜）
+TTFT_FACTOR_CAP = 2.8       # 慢首字惩罚上限（压制 16–30s 慢渠道，同时避免过度惩罚 6–8s 正常低价渠）
+TTFT_FAST_FLOOR = 0.88      # 快首字奖励下限（最多 12% 加分，防止 3× 贵渠仅靠首字反超低价快渠）
+TTFT_SLOW_EXPONENT = 1.0
+TTFT_FAST_EXPONENT = 0.20
+TPS_FACTOR_CAP = 3.0        # 低吞吐相对惩罚上限（压制 <20 tps 慢吐字渠道）
 TPS_ABS_LOW_CAP = 4.0       # 绝对低吞吐（<15 tps）强化上限
 TPS_LOW_ABS_THRESHOLD = 15.0
-TPS_FAST_FLOOR = 0.85       # 高吞吐奖励下限（最多 15% 加分）
-TPS_FAST_EXPONENT = 0.25
+TPS_FAST_FLOOR = 0.90       # 高吞吐奖励下限（最多 10% 加分）
+TPS_FAST_EXPONENT = 0.20
 
 def tps_evidence(row: Mapping[str, Any]) -> float | None:
     """吞吐证据：与 `ttft_ms` 同源同门槛（样本量、测量新鲜度、冲突行）。

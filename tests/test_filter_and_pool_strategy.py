@@ -95,7 +95,7 @@ def test_bait_description_degraded_and_negations() -> None:
         "5x混合号池默认降智随用随测",
         "稳定team号池可能降智，随用随测",
         "偶尔降智，不保智商",
-        "model Distill VIp and VIP",
+        "蒸馏版小模型",
         "真实自部署abliterated模型，无审查，高缓",
         "Model Uncensored",
         "GLM-5.3 Flash 弱审核版(提示词实现,约解除70-80%限制,非官方原版)",
@@ -114,6 +114,8 @@ def test_bait_description_degraded_and_negations() -> None:
         "不掺假降智，长期稳定，让您用的安心、放心。",
         "官方直连一手渠道，100%原版不降智不掺假",
         "免费fast，不降智，80缓存，稳定，不破甲，禁止蒸馏",
+        "model Distill VIp and VIP",
+        "满血b300自部署，高速，优质，保真，可过kvv，可蒸馏",
         "一般不降智 用前自测",
     ]
     for desc in negatives:
@@ -256,7 +258,7 @@ def test_speed_and_tps_weights_demote_slow_buffered_and_exclude_sub_15_tps() -> 
 
     # 1. Two-sided ttft_factor & tps_factor
     assert latency_gate.ttft_factor(2500, 5000) < 1.0
-    assert latency_gate.ttft_factor(15000, 5000) >= 3.0
+    assert latency_gate.ttft_factor(15000, 5000) >= 2.5
     assert latency_gate.tps_factor(160.0, 80.0, reliable=True) < 1.0
     assert latency_gate.tps_factor(8.0, 80.0, reliable=True) >= 3.0
 
