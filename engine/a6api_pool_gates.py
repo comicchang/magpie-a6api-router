@@ -529,19 +529,19 @@ PRICE_ASC_HIJACK_ADMIT_TOL = _pool_ops.PRICE_ASC_HIJACK_ADMIT_TOL
 PRICE_ASC_HIJACK_EVICT_TOL = _pool_ops.PRICE_ASC_HIJACK_EVICT_TOL
 PRICE_ASC_HIJACK_TOL = PRICE_ASC_HIJACK_ADMIT_TOL
 # 驱逐与准入价差线（双轴显式迟滞防多机乒乓）：
-# - 综合分轴：准入 select_pool 1.60× → 驱逐 POOL_EVICT_SPREAD 1.75×（+0.15 迟滞）
-# - 裸价轴：准入裁剪 1.35×(且分>1.25×) → 驱逐 1.45×(且分>1.30×)（+0.10 裸价/+0.05 分迟滞）
-POOL_EVICT_SPREAD = 1.75
+# - 综合分轴：准入 select_pool 1.35× → 驱逐 POOL_EVICT_SPREAD 1.50×（+0.15 迟滞）
+# - 裸价轴：准入裁剪 1.35×(且分>1.25×) / 硬顶 1.80× → 驱逐 1.45×(且分>1.30×) / 硬顶 2.00×
+POOL_EVICT_SPREAD = 1.50
 POOL_ADMIT_RAW_SPREAD = 1.35
-POOL_ADMIT_RAW_HARD_SPREAD = 1.65
-POOL_ADMIT_RAW_CEILING = 2.20
-POOL_ADMIT_EFF_SPREAD = 1.45
-POOL_ADMIT_RAW_SCORE_FLOOR = 1.25
+POOL_ADMIT_RAW_HARD_SPREAD = 1.60
+POOL_ADMIT_RAW_CEILING = 1.80
+POOL_ADMIT_EFF_SPREAD = 1.35
+POOL_ADMIT_RAW_SCORE_FLOOR = 1.20
 POOL_EVICT_RAW_SPREAD = 1.45
-POOL_EVICT_RAW_HARD_SPREAD = 1.75
-POOL_EVICT_RAW_CEILING = 2.40
-POOL_EVICT_EFF_SPREAD = 1.55
-POOL_EVICT_RAW_SCORE_FLOOR = 1.30
+POOL_EVICT_RAW_HARD_SPREAD = 1.70
+POOL_EVICT_RAW_CEILING = 2.00
+POOL_EVICT_EFF_SPREAD = 1.45
+POOL_EVICT_RAW_SCORE_FLOOR = 1.25
 CACHE_SHRINK_MIN_SAMPLES = 30
 CACHE_SHRINK_PRIOR_N = 12.0
 
@@ -792,7 +792,15 @@ def member_target(
                     or c_eff > _p_anchor_eff * POOL_ADMIT_EFF_SPREAD
                 )
                 is_raw_over = math.isfinite(c_raw) and (
-                    c_raw > _p_anchor_raw * POOL_ADMIT_RAW_CEILING
+                    (
+                        c_raw > _p_anchor_raw * POOL_ADMIT_RAW_CEILING
+                        and (
+                            c_eff is None
+                            or _p_anchor_eff is None
+                            or _p_anchor_eff <= 0
+                            or c_eff > _p_anchor_eff * 1.25
+                        )
+                    )
                     or (
                         c_raw > _p_anchor_raw * POOL_ADMIT_RAW_SPREAD
                         and c_sc is not None

@@ -68,9 +68,15 @@ NEGATED_NO_CACHE = (
     "并非无缓", "不是无缓", "非无缓", "并非0缓", "不是0缓",
     "不是没缓", "并非没缓", "不是没有缓", "挤前排低价无缓",
 )
-# 商家自述缓存不稳定/修复中/低缓（软降权，不硬剔，避免极端行情断兜底）
+# 商家自述低缓（如「低缓请注意」「缓存命中率低」「Low Cache」「低缓存」）：实测高概率低命中拉高成本（如 #5887 实测 12% 命中、$0.00964/Mp），施加显著降权
+LOW_CACHE_DESCRIPTION = re.compile(
+    r"低缓请注意|缓存命中率低|(?<![A-Za-z])low\s+cache(?![A-Za-z])|低缓存",
+    re.I,
+)
+LOW_CACHE_DESCRIPTION_PENALTY = 1.65
+# 商家自述缓存不稳定/修复中（轻度软降权，不硬剔，避免极端行情断兜底）
 UNSTABLE_CACHE_DESCRIPTION = re.compile(
-    r"缓存[^\n，。；;]{0,10}修复中|缓存可能[^\n，。；;]{0,10}消失|低缓请注意|缓存命中率低|\blow\s+cache\b",
+    r"缓存[^\n，。；;]{0,10}修复中|缓存可能[^\n，。；;]{0,10}消失",
     re.I,
 )
 UNSTABLE_CACHE_DESCRIPTION_PENALTY = 1.15
@@ -198,8 +204,13 @@ def no_cache_description(description: Any) -> bool:
     return bool(NO_CACHE_DESCRIPTION.search(_mask_negated(description, NEGATED_NO_CACHE)))
 
 
+def low_cache_description(description: Any) -> bool:
+    """商家描述自述低缓/缓存命中率低（如「低缓请注意」「Low Cache」），用于显著降权防高开销。"""
+    return bool(LOW_CACHE_DESCRIPTION.search(str(description or "")))
+
+
 def unstable_cache_description(description: Any) -> bool:
-    """商家描述自述缓存修复中/可能突然消失/低缓（用于软降权，不做硬剔除）。"""
+    """商家描述自述缓存修复中/可能突然消失（用于轻度软降权，不做硬剔除）。"""
     return bool(UNSTABLE_CACHE_DESCRIPTION.search(str(description or "")))
 
 
@@ -936,15 +947,13 @@ def rank_channels(rows: list[dict], model: str, workload: Workload | None = None
 # 动态软池宽原则：
 #   · 大量优质同价好渠道不受硬上限（capacity=None 默认不封顶），全部纳入；
 #   · 若只有 1–2 条能用、其余都是明显劣化的歪瓜裂枣，按代差/累计带宽自然截断，不硬凑 3+。
-DEFAULT_TARGET_MIN = 3       # 最小池宽 3（2026-12-13 裁定）
-DEFAULT_TARGET_MAX = 7       # 兼容旧调用：生产路径显式传 soft/hard 常量
+# 2026-12-19 用户裁定：优秀候选不足时允许池宽缩至 2，只保留高效优质低价渠道，不硬凑 3+。
+DEFAULT_TARGET_MIN = 2       # 最小池宽 2（优秀候选不足时允许减至 2，宁缺毋滥）
+DEFAULT_TARGET_MAX = 6       # 兼容旧调用：生产路径显式传 soft/hard 常量
 DEFAULT_CAPACITY = 8         # 生产硬上限；select_pool 默认仍 capacity=None 以兼容只读调用
-# 生产动态池（2026-12-01 国内专家团共识）：目标 soft=5、硬上限 8、池底 2。
-# 只有 `member_target` 的写面路径显式使用这三个常量；`select_pool` 的纯函数默认
-# 仍保留旧语义，避免只读报告/历史测试被一次切换打穿。
 POOL_MIN_KEEP = 2
-POOL_SOFT_MAX = 5
-POOL_HARD_MAX = 8
+POOL_SOFT_MAX = 4            # 精简优质池软上限 4（2–4 条高效优质低价渠道）
+POOL_HARD_MAX = 6
 # 缓存薄样本经验贝叶斯收缩（与 a6api_pool_gates 同口径）：n<30 时向同模型中位收缩。
 CACHE_SHRINK_MIN_SAMPLES = 30
 CACHE_SHRINK_PRIOR_N = 12.0
@@ -970,10 +979,10 @@ def _measured_missing_rate(row: Mapping[str, Any]) -> float:
     value = float(raw)
     return value if math.isfinite(value) and 0.0 < value <= 1.0 else 0.0
 DEFAULT_NEAR_RATIO = 1.05    # 近分扩展带容差（供显式传 capacity 时使用）
-DEFAULT_CLIFF_RATIO = 1.50   # 相邻代差：后一名 ≥ 前一名 ×150% 在此截断
-DEFAULT_MAX_SPREAD = 1.60    # 相对常态基线的累计倍率上限（防平滑阶梯拉进 5× 垃圾）
+DEFAULT_CLIFF_RATIO = 1.30   # 相邻代差：后一名 ≥ 前一名 ×130% 在此截断（优秀候选不足时允许缩至 2）
+DEFAULT_MAX_SPREAD = 1.35    # 相对常态基线的累计倍率上限（收紧至 1.35×，拒绝拉进偏贵/低效渠道）
 DEFAULT_PROMO_GAP = 10.0     # 极端促销价断层（如 1 micro）：保留红利同时锚定常态档
-DEFAULT_BACKUP_MAX_RATIO = 2.0  # 头名孤立低价时的常态备援档上限（≤2× 纳入防单点；A6API 有缓存亲和粘滞，严禁放进 3–4× 高价渠）
+DEFAULT_BACKUP_MAX_RATIO = 1.8  # 头名孤立低价时的常态备援档上限（≤1.8× 纳入防单点，拒绝高价粘滞）
 DEFAULT_MAX_PER_SUPPLIER = 2 # 全池软供应商上限（仅当存在 ≥2 个不同供应商时生效，防单上游克隆击穿容灾）
 DEFAULT_REPLACE_GAIN = 0.10  # 替换容差：新候选须优于待替换成员 10%
 
@@ -1267,9 +1276,13 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
             # 此前被整条丢弃）。无此章的行恒 ×1.0，旧排序不变。
             missing_factor = 1.0 + CACHE_MISSING_RATE_PENALTY * _measured_missing_rate(row)
             unstable_cache_factor = (
-                UNSTABLE_CACHE_DESCRIPTION_PENALTY
-                if unstable_cache_description(row.get("description"))
-                else 1.0
+                LOW_CACHE_DESCRIPTION_PENALTY
+                if low_cache_description(row.get("description"))
+                else (
+                    UNSTABLE_CACHE_DESCRIPTION_PENALTY
+                    if unstable_cache_description(row.get("description"))
+                    else 1.0
+                )
             )
             buffered_tps_factor = (
                 BUFFERED_MISSING_TPS_PENALTY

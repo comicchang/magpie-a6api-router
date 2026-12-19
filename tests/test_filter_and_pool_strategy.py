@@ -160,15 +160,16 @@ def test_rank_pin_candidates_excludes_degraded_and_injected() -> None:
 
 
 def test_member_target_preserves_lower_eff_cost_over_raw_spread_but_blocks_hard_overprice() -> None:
-    # 1214 scenario: #7600 (1.50x raw, 91.5% hit -> lower eff_cost) must beat #5244 (1.33x raw, 67.3% hit -> higher eff_cost)
+    # 1214 scenario: #7600 (1.50x raw, 93.5% hit -> lower eff_cost) must stay ahead of #5244 (1.33x raw, 67.3% hit -> higher eff_cost)
     rows_1214 = [
         _make_row(7894, inp=4500, hit=8471),
         _make_row(7896, inp=4500, hit=8500),
-        _make_row(7600, inp=6750, hit=9149),
+        _make_row(7600, inp=6750, hit=9350),
         _make_row(5244, inp=6000, hit=6731),
     ]
     mt_1214 = gates.member_target("deepseek-v4.1-flash-1214", rows_1214)
     assert 7600 in mt_1214["members"], f"expected #7600 kept in {mt_1214['members']}"
+    assert 5244 not in mt_1214["members"]
 
     # glm-5.4 scenario: #3568 at 1.86x raw ($0.078 vs $0.042) must still be excluded & marked evict_bad
     rows_glm = [
@@ -314,5 +315,25 @@ def test_speed_and_tps_weights_demote_slow_buffered_and_exclude_sub_15_tps() -> 
     assert 100 not in rperf.slow_channels_for(ev, "deepseek-v4.1-flash-1214")
     mults = rperf.multipliers_for(ev, "deepseek-v4.1-flash-1214")
     assert mults[200] > 1.5
+
+
+def test_lean_pool_shrinks_to_width_2_and_penalizes_low_cache_warning() -> None:
+    # Only 2 strong candidates + 3 mediocre/expensive/low-cache ones -> must shrink to width 2, not pad to 3+
+    rows = [
+        _make_row(101, inp=6000, hit=8800, ttft=4000, desc="高缓存 稳定"),
+        _make_row(102, inp=6500, hit=8600, ttft=4200, desc="高缓存 稳定"),
+        _make_row(103, inp=10800, hit=6950, ttft=2400, desc="低缓请注意"),
+        _make_row(104, inp=15000, hit=6100, ttft=3000, desc="Channel ID 104"),
+        _make_row(105, inp=18000, hit=8000, ttft=4500, desc="大厂贵渠"),
+    ]
+    for r in rows:
+        r["throughput_tps"] = 90.0
+        r["last_sample_at"] = 1000
+        r["observed_at"] = 1000
+    mt = gates.member_target("deepseek-v4.1-flash-1214", rows)
+    assert mt["members"] == [101, 102], f"expected lean width-2 pool [101, 102], got {mt['members']}"
+    assert cr.low_cache_description("低缓请注意") is True
+    assert cr.low_cache_description("高缓存 稳定") is False
+
 
 

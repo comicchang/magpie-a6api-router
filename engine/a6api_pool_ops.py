@@ -484,7 +484,7 @@ def plan_member_ops(current, target, *,
         {int(c) for c in healthy_schedulable}
         if healthy_schedulable is not None else sched_known
     )
-    soft_depth = min(len(target_ids), 3) if target_ids else keep
+    soft_depth = min(len(target_ids), _cr.DEFAULT_TARGET_MIN) if target_ids else keep
     needs_floor = healthy_known is not None and len(healthy_known) < min(keep, soft_depth)
     # 打破 lazy_add_winner_ok + min_keep 死锁：
     # 当现池有明确待驱逐成员（evict_bad/hard_unhealthy/hijacker）且扣除这些成员后
