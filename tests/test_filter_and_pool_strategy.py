@@ -391,6 +391,38 @@ def test_two_piece_ttft_recent_cache_drop_and_warm_member_grace() -> None:
         min_keep=2,
     )
     assert plan_bad["removes"] == [200]
+
+    # 4. measured_hit_evidence exponential time decay: recent cache collapse dominates 12h-old high hit
+    import datetime as _dt
+    from engine import a6api_measured_hits as mh
+
+    now_ts = 1_780_050_000.0
+    events = []
+    # 12 hours ago: 20 events at 90% hit
+    for i in range(20):
+        events.append({
+            "station_id": "a6api",
+            "channel_id": 5244,
+            "model": "deepseek-v4.1-flash-1214",
+            "occurred_at": _dt.datetime.fromtimestamp(now_ts - 12 * 3600 - i, tz=_dt.timezone.utc).isoformat(),
+            "evidence_ref": {"usage_protocol": "openai"},
+            "usage": {"prompt": 50000, "cache_read": 45000},
+            "event_id": f"old-{i}",
+        })
+    # 10 minutes ago: 10 events at 20% hit
+    for i in range(10):
+        events.append({
+            "station_id": "a6api",
+            "channel_id": 5244,
+            "model": "deepseek-v4.1-flash-1214",
+            "occurred_at": _dt.datetime.fromtimestamp(now_ts - 600 - i, tz=_dt.timezone.utc).isoformat(),
+            "evidence_ref": {"usage_protocol": "openai"},
+            "usage": {"prompt": 50000, "cache_read": 10000},
+            "event_id": f"new-{i}",
+        })
+    decayed = mh.measured_hit_evidence(events, now=now_ts, min_events=20)
+    # Unweighted would be (20*0.9 + 10*0.2)/30 = 66.7%; with 3h half-life recent collapse dominates (<32%)
+    assert decayed["hits"]["deepseek-v4.1-flash-1214"][5244] < 0.35
     assert cr.low_cache_description("高缓存 稳定") is False
 
 

@@ -77,6 +77,8 @@ TEMP_BLACKLIST_TTL_S = 30 * 60  # 单渠道临时拉黑 TTL（30 分钟，过期
 EVICT_COOLDOWN_S = 180.0  # 同 (model, channel) 触发 route_pin 除名最小间隔（3 分钟）
 SYNC_OPT_COOLDOWN_S = 300.0  # 同模型旁路同步优化最小间隔（5 分钟防抖，可用环境变量覆盖）
 SYNC_OPT_REFRESH_STALE_S = 180.0  # 触发同步优化时，若该模型快照超 3 分钟则先单模型增量刷新
+SYNC_OPT_CHARGE_FRESH_S = 90.0  # 单模型近 2h 账单快照增量刷新最小间隔（避免重复拉 /api/log/self）
+SYNC_OPT_CHARGE_WINDOW_S = 2 * 3600.0  # 同步优化前拉取单模型近 2h 实结行供 recent_perf 实时识别劣化渠道
 MAX_SYNC_OPT_PER_DRAIN = 2  # 单次 60s drain 最多执行 2 个模型的同步优化（保超时预算）
 MULTI_CHANNEL_NOTIFY_COOLDOWN_S = 900.0  # 同模型多渠道透传提醒最小间隔（15 分钟）
 REMEDIATION_STATE_NAME = "route-alert-remediation-state.json"
@@ -469,6 +471,88 @@ def _run_route_pin_cmd(args: list[str], *, timeout_s: int = 90) -> tuple[bool, s
     return False, f"exit_{proc.returncode}:{tail}" if tail else f"exit_{proc.returncode}"
 
 
+def _refresh_model_charge_snapshot(
+    model: str,
+    *,
+    root: Path,
+    now: float,
+    window_s: float = SYNC_OPT_CHARGE_WINDOW_S,
+) -> tuple[bool, str]:
+    """轻量刷新单模型近 2h 实结账单行并原子合并进 `charge_snapshot.json`（只读 GET，零付费探针）。
+
+    使 `apply` 内的 `a6api_recent_perf` 立即看到刚发生的 60s 慢渠道 / 掉缓存渠道，无需等 15min 周期 `spend-watch`。
+    """
+    cs_path = root / "charge_snapshot.json"
+    try:
+        if cs_path.is_file() and 0 <= now - cs_path.stat().st_mtime < SYNC_OPT_CHARGE_FRESH_S:
+            return False, "fresh_skip"
+    except OSError:
+        pass
+    try:
+        from .. import a6api_accounts as _accounts, a6api_scope as _scope
+        from . import a6api_route_pin as rp
+        accts = [a for a in _accounts.load_accounts() if a.enabled and a.has_console_auth]
+        if not accts:
+            return False, "no_console_auth"
+        since_ts = int(max(0.0, now - window_s))
+        fresh_rows: list[dict[str, Any]] = []
+        for acct in accts:
+            try:
+                rows, _ = _scope.fetch_model_rows_many(
+                    rp.DEFAULT_BASE,
+                    acct.console_api_key,
+                    acct.console_uid,
+                    [model],
+                    since_ts=since_ts,
+                    console_token=acct.console_api_key,
+                )
+                if isinstance(rows, list):
+                    fresh_rows.extend(r for r in rows if isinstance(r, dict))
+            except Exception:  # noqa: BLE001 — 单账号拉取失败不阻断其它账号与主流程
+                continue
+        if not fresh_rows:
+            return False, "no_rows"
+        existing_doc: dict[str, Any] = {}
+        try:
+            loaded = json.loads(cs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_doc = loaded
+        except (OSError, ValueError):
+            existing_doc = {}
+        stations = existing_doc.get("stations")
+        if not isinstance(stations, dict):
+            stations = {}
+            existing_doc["stations"] = stations
+        a6 = stations.get("a6api")
+        if not isinstance(a6, dict):
+            a6 = {"rows": []}
+            stations["a6api"] = a6
+        old_rows = a6.get("rows") if isinstance(a6.get("rows"), list) else []
+        # 保留其它模型的历史行与本模型窗口外旧行；用最新拉到的本模型近 2h 行替换同窗口数据
+        kept_rows: list[dict[str, Any]] = []
+        for r in old_rows:
+            if not isinstance(r, dict):
+                continue
+            r_model = _text(r.get("model_name") or r.get("model"))
+            r_ts = _num(r.get("created_at"))
+            if r_ts is not None and r_ts > 1e12:
+                r_ts /= 1000.0
+            if r_model == model and r_ts is not None and r_ts >= since_ts:
+                continue
+            kept_rows.append(r)
+        a6["rows"] = kept_rows + fresh_rows
+        a6["imported_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
+        existing_doc.setdefault("schema_version", 1)
+        cs_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cs_path.with_name(f".{cs_path.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(existing_doc, ensure_ascii=False), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cs_path)
+        return True, f"merged:{len(fresh_rows)}"
+    except Exception as exc:  # noqa: BLE001 — 刷新失败绝不阻断主优化链
+        return False, f"error:{type(exc).__name__}"
+
+
 def _sync_optimize_model(
     model: str,
     *,
@@ -511,6 +595,15 @@ def _sync_optimize_model(
         refreshed = ok_ref
         refresh_reason = "refreshed" if ok_ref else f"refresh_failed:{ref_detail}"
 
+    # Step 1.5：异常涉及慢速/掉缓存/涨价时，顺带轻量拉取该模型近 2h 实结行合并进 charge_snapshot.json，
+    # 让接下来的 apply -> a6api_recent_perf 立刻看见刚劣化的渠道并自动剔除（无需等待 15min spend-watch）。
+    charge_refreshed = False
+    charge_refresh_reason = "skipped"
+    if any(k in (reason or "") for k in ("slow", "cache", "price", "bypass")):
+        charge_refreshed, charge_refresh_reason = _refresh_model_charge_snapshot(
+            model, root=root, now=now,
+        )
+
     # Step 2：对全部启用且具控制台凭据的账号串行执行单模型 apply（避免 _ApplyLock 冲突）
     accounts = _resolve_apply_accounts()
     account_results: dict[str, str] = {}
@@ -542,6 +635,8 @@ def _sync_optimize_model(
         "reason": "applied" if any_ok else (summary or "apply_failed"),
         "refreshed": refreshed,
         "refresh_reason": refresh_reason,
+        "charge_refreshed": charge_refreshed,
+        "charge_refresh_reason": charge_refresh_reason,
         "accounts": account_results,
     }
 

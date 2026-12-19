@@ -316,3 +316,50 @@ def test_apply_busy_does_not_burn_cooldown_and_kill_switch_respected(tmp_path: P
     res_off = ra._sync_optimize_model("kimi-k3.1-pro", reason="test_off", root=tmp_path, now=now + 20, force_refresh=True)
     assert res_off["ok"] is False
     assert res_off["reason"] == "apply_disabled"
+
+
+def test_sync_optimize_refreshes_single_model_charge_snapshot_for_perf_anomalies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """慢速/掉缓存/涨价触发同步优化时，自动单模型增量刷新 charge_snapshot.json 且保留其它模型历史行。"""
+    now = 1_780_050_000.0
+    cs_path = tmp_path / "charge_snapshot.json"
+    cs_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "stations": {
+                "a6api": {
+                    "rows": [
+                        {"type": 2, "model_name": "glm-5.4", "channel": 3568, "created_at": now - 100},
+                        {"type": 2, "model_name": "deepseek-v4.1-flash-1214", "channel": 5244, "created_at": now - 100},
+                    ]
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    # 令文件 mtime 老于 SYNC_OPT_CHARGE_FRESH_S，允许刷新
+    import os
+    os.utime(cs_path, (now - 300, now - 300))
+
+    from engine import a6api_accounts as acc, a6api_scope as scope
+    fake_acct = acc.A6ApiAccount(id="default", label="default", console_api_key="tok", console_uid="1", enabled=True)
+    monkeypatch.setattr(acc, "load_accounts", lambda: (fake_acct,))
+    monkeypatch.setattr(
+        scope,
+        "fetch_model_rows_many",
+        lambda base, key, uid, models, since_ts=0, console_token="": (
+            [{"type": 2, "model_name": models[0], "channel": 7947, "created_at": now - 30}],
+            {},
+        ),
+    )
+
+    ok, reason = ra._refresh_model_charge_snapshot("deepseek-v4.1-flash-1214", root=tmp_path, now=now)
+    assert ok is True
+    assert reason == "merged:1"
+    merged_rows = json.loads(cs_path.read_text(encoding="utf-8"))["stations"]["a6api"]["rows"]
+    models_and_cids = {(r["model_name"], r["channel"]) for r in merged_rows}
+    # 其它模型 glm-5.4 原样保留；deepseek-v4.1-flash-1214 近 2h 行更新为最新拉取结果
+    assert ("glm-5.4", 3568) in models_and_cids
+    assert ("deepseek-v4.1-flash-1214", 7947) in models_and_cids
+    assert ("deepseek-v4.1-flash-1214", 5244) not in models_and_cids

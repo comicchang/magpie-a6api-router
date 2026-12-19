@@ -15,6 +15,8 @@ MEASURED_HIT_STATION = "a6api"
 MEASURED_HIT_PROTOCOL = "openai"
 MEASURED_HIT_MIN_EVENTS = 20
 MEASURED_HIT_WINDOW_S = 86400.0
+# 指数时间衰减半衰期（3 小时）：让近期缓存掉档/恢复迅速主导评分，避免 10 小时前的白天高命中长期掩盖晚间劣化。
+MEASURED_HIT_HALF_LIFE_S = 3 * 3600.0
 
 
 @overload
@@ -156,7 +158,8 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
                           protocol: str = MEASURED_HIT_PROTOCOL,
                           min_events: int = MEASURED_HIT_MIN_EVENTS,
                           now: float | None = None,
-                          window_s: float = MEASURED_HIT_WINDOW_S) -> dict:
+                          window_s: float = MEASURED_HIT_WINDOW_S,
+                          half_life_s: float | None = MEASURED_HIT_HALF_LIFE_S) -> dict:
     """事件包 → 实测命中证据 {model: {channel_id: hit}} + 逐组审计（纯函数，零 IO）。
 
     渠道缺失/未知（`channel_id` 缺失、非 int、≤0）的请求不再丢弃：按 model 级键 `0`
@@ -182,10 +185,16 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
                "invalid_usage": 0, "model_scope": 0, "duplicate": 0}
     agg: dict[tuple[str, int], dict] = {}
     seen_ids: set[str] = set()
+    half_life: float | None = None
+    if half_life_s is not None:
+        hl = number(half_life_s, "half_life_s")
+        if hl > 0:
+            half_life = hl
     for packet in events or ():
         if not isinstance(packet, dict):
             skipped["not_event"] += 1
             continue
+        when: float | None = None
         if now_ts is not None:
             when = _event_ts(packet.get("occurred_at"))
             if when is None:
@@ -265,10 +274,18 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
                                {"model": model, "channel_id": cid,
                                 "model_scope": "channel" if cid else "no_channel",
                                 "events": 0, "prompt_tokens": 0,
-                                "cache_read_tokens": 0, "missing_cache_read": 0})
+                                "cache_read_tokens": 0, "missing_cache_read": 0,
+                                "_w_prompt": 0.0, "_w_cache_read": 0.0})
+        weight = (
+            0.5 ** (max(0.0, now_ts - when) / half_life)
+            if (now_ts is not None and when is not None and half_life is not None)
+            else 1.0
+        )
         group["events"] += 1
         group["prompt_tokens"] += prompt
         group["cache_read_tokens"] += cache_read
+        group["_w_prompt"] += prompt * weight
+        group["_w_cache_read"] += cache_read * weight
         if missing_cache_read:
             group["missing_cache_read"] += 1
     groups: list[dict] = []
@@ -277,14 +294,16 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
     for key in sorted(agg):
         group = agg[key]
         prompt = group["prompt_tokens"]
+        w_prompt = group.pop("_w_prompt", 0.0)
+        w_cache_read = group.pop("_w_cache_read", 0.0)
         hit: float | None = None
         why: str | None = None
         if group["events"] < min_events:
             why = "below_min_events"
-        elif prompt <= 0:
+        elif prompt <= 0 or w_prompt <= 0:
             why = "no_prompt_tokens"
         else:
-            hit = group["cache_read_tokens"] / prompt
+            hit = w_cache_read / w_prompt
         group = {**group, "hit": hit, "why": why,
                  "missing_rate": (group["missing_cache_read"] / group["events"]
                                   if group["events"] else 0.0)}
