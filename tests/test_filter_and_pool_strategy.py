@@ -436,6 +436,11 @@ def test_two_piece_ttft_recent_cache_drop_and_warm_member_grace() -> None:
     ev_solo = rperf.recent_perf_from_rows(solo_slow_rows, now=now)
     assert 7583 in rperf.slow_channels_for(ev_solo, "kimi-k3.1-pro")
     assert rperf.multipliers_for(ev_solo, "kimi-k3.1-pro")[7583] >= 2.0
+
+    # 6. Even 2 remaining samples of >=60s extreme slow channel prevent bounce-back re-admission
+    ev_two = rperf.recent_perf_from_rows(solo_slow_rows[:2], now=now)
+    assert 7583 in rperf.slow_channels_for(ev_two, "kimi-k3.1-pro")
+    assert rperf.multipliers_for(ev_two, "kimi-k3.1-pro")[7583] >= 2.0
     assert cr.low_cache_description("高缓存 稳定") is False
 
 

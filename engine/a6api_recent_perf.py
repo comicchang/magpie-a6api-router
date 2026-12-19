@@ -36,6 +36,9 @@ from typing import Any, Iterable, Mapping
 WINDOW_S = 2 * 3600.0
 HALF_LIFE_S = 3600.0
 MIN_SAMPLES = 5
+#: 极端慢首字（≥60s）仅需 2 条样本即生效，防止刚被剔除的 100s+ 慢渠在 15min 窗样本衰减到 2–4 条后立刻反弹回池。
+EXTREME_SLOW_ABS_MS = 60_000.0
+MIN_EXTREME_SAMPLES = 2
 MAX_PENALTY = 2.20
 SLOW_EXPONENT = 0.85
 TPS_SLOW_EXPONENT = 0.75
@@ -265,6 +268,8 @@ def recent_perf_from_rows(
                 # 绝对慢首字兜底（防单渠道独享流量时 baseline == median 导致 100s 慢渠自证为 1.0）
                 if median >= SLOW_ABS_MS:
                     lat_mult = max(lat_mult, (median / SLOW_ABS_MS) ** SLOW_EXPONENT)
+            elif samples >= MIN_EXTREME_SAMPLES and median >= EXTREME_SLOW_ABS_MS:
+                lat_mult = max(lat_mult, (median / SLOW_ABS_MS) ** SLOW_EXPONENT)
             tps_pairs = per_ch_tps.get(cid) or []
             tps_samples = len(tps_pairs)
             ch_tps = weighted_median(tps_pairs) if tps_pairs else None
@@ -353,7 +358,10 @@ def slow_channels_for(evidence: Any, model: str) -> set[int]:
         frt = _number(value.get("frt_ms"))
         eff_tps = _number(value.get("eff_tps"))
         tps_samples = _number(value.get("tps_samples"))
-        if samples is not None and samples >= MIN_SAMPLES and frt is not None and frt >= SLOW_ABS_MS:
+        if samples is not None and frt is not None and (
+            (samples >= MIN_SAMPLES and frt >= SLOW_ABS_MS)
+            or (samples >= MIN_EXTREME_SAMPLES and frt >= EXTREME_SLOW_ABS_MS)
+        ):
             slow.add(cid)
             continue
         if (
