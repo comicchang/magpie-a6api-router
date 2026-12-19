@@ -226,7 +226,7 @@ def test_passive_scan_detects_slow_cache_drop_and_price_spike(tmp_path: Path, mo
         {"t": now - 100, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 85000, "ms": 85200, "first_reasoning_ms": 85000, "in": 100000, "cache_read": 200000, "out": 200},
         {"t": now - 80, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 92000, "ms": 92150, "first_reasoning_ms": 92000, "in": 100000, "cache_read": 200000, "out": 220},
         {"t": now - 60, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 78000, "ms": 78100, "first_reasoning_ms": 78000, "in": 100000, "cache_read": 200000, "out": 180},
-        {"t": now - 40, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 30000, "ms": 30050, "first_reasoning_ms": 90, "in": 2000, "cache_read": 140000, "out": 120},
+        {"t": now - 40, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 30000, "ms": 30050, "first_reasoning_ms": 90, "in": 2000, "cache_read": 100000, "out": 80},
     ]
     usage_path.write_text("\n".join(json.dumps(r) for r in usage_rows) + "\n", encoding="utf-8")
 

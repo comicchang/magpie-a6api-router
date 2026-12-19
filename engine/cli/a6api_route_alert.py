@@ -1300,10 +1300,10 @@ def scan_passive_anomalies(
             elif ttft is not None and ttft > 0:
                 eff_ttft = ttft
             staged_buffered = (
-                eff_ttft is not None
+                ttft is not None
                 and ms is not None
                 and ms > 15_000
-                and eff_ttft >= ms * SLOW_STAGED_TTFT_RATIO
+                and ttft >= ms * SLOW_STAGED_TTFT_RATIO
             )
             if eff_ttft is not None and not staged_buffered:
                 ttft_by_model[model].append(eff_ttft)
