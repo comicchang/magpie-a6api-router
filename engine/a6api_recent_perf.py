@@ -35,7 +35,7 @@ from typing import Any, Iterable, Mapping
 
 WINDOW_S = 2 * 3600.0
 HALF_LIFE_S = 3600.0
-MIN_SAMPLES = 8
+MIN_SAMPLES = 5
 MAX_PENALTY = 2.20
 SLOW_EXPONENT = 0.85
 TPS_SLOW_EXPONENT = 0.75
@@ -44,6 +44,12 @@ TPS_MIN_COMPLETION_TOKENS = 30
 #: 绝对慢门（中位首字 ≥20s 或实测端到端吞吐 <12 tps 且样本足够）：用于成员池软剔除。
 SLOW_ABS_MS = 20_000.0
 SLOW_ABS_TPS = 12.0
+#: 近 2h 实测大 prompt（≥20k）缓存骤降惩罚与软剔除门（避免突发掉缓存渠道被 24h 均值掩盖）。
+CACHE_MIN_PROMPT_TOKENS = 20_000
+CACHE_DROP_PENALTY_THRESHOLD = 0.40
+CACHE_DROP_EVICT_THRESHOLD = 0.30
+CACHE_HEALTHY_PEER_THRESHOLD = 0.50
+CACHE_DROP_MAX_MULT = 1.80
 STATION = "a6api"
 SNAPSHOT_NAME = "charge_snapshot.json"
 
@@ -107,6 +113,23 @@ def _eff_tps(row: Mapping[str, Any]) -> float | None:
     return comp / use_s
 
 
+def _cache_pair(row: Mapping[str, Any]) -> tuple[float, float] | None:
+    """提取大 prompt（≥20k）单行 `(cache_tokens, prompt_tokens)`；不足门槛返回 None。"""
+    ptok = _number(row.get("prompt_tokens"))
+    if ptok is None or ptok < CACHE_MIN_PROMPT_TOKENS:
+        return None
+    other = _other(row)
+    raw_cache = other.get("cache_tokens")
+    if raw_cache is None:
+        raw_cache = other.get("cached_tokens")
+    if raw_cache is None:
+        raw_cache = row.get("cache_tokens")
+    ctok = _number(raw_cache)
+    if ctok is None or ctok < 0:
+        ctok = 0.0
+    return min(ctok, ptok), ptok
+
+
 def weighted_median(pairs: Iterable[tuple[float, float]]) -> float | None:
     """(value, weight) → 加权中位；空集/权重非正 → None。"""
     items = sorted((float(v), float(w)) for v, w in pairs if w > 0)
@@ -153,6 +176,8 @@ def recent_perf_from_rows(
         lambda: defaultdict(list))
     tps_groups: dict[str, dict[int, list[tuple[float, float]]]] = defaultdict(
         lambda: defaultdict(list))
+    cache_groups: dict[str, dict[int, list[tuple[float, float, float]]]] = defaultdict(
+        lambda: defaultdict(list))
     skipped = {"non_charge": 0, "no_model": 0, "no_channel": 0,
                "no_time": 0, "out_of_window": 0, "no_latency": 0}
     used = 0
@@ -189,6 +214,9 @@ def recent_perf_from_rows(
         row_tps = _eff_tps(row)
         if row_tps is not None:
             tps_groups[name][cid].append((row_tps, weight))
+        cpair = _cache_pair(row)
+        if cpair is not None:
+            cache_groups[name][cid].append((cpair[0], cpair[1], weight))
         used += 1
     out_models: dict[str, dict[int, dict]] = {}
     for name, per_channel in groups.items():
@@ -213,6 +241,17 @@ def recent_perf_from_rows(
         per_ch_tps = tps_groups.get(name) or {}
         pooled_tps = [pair for pairs in per_ch_tps.values() for pair in pairs]
         tps_baseline = weighted_median(pooled_tps) if pooled_tps else None
+        per_ch_cache = cache_groups.get(name) or {}
+        ch_cache_hit: dict[int, tuple[float, int]] = {}
+        for c_cid, triples in per_ch_cache.items():
+            w_p = sum(p * w for _, p, w in triples)
+            if w_p > 0:
+                w_c = sum(c * w for c, _, w in triples)
+                ch_cache_hit[c_cid] = (w_c / w_p, len(triples))
+        has_healthy_cache_peer = any(
+            cnt >= min_n and hit >= CACHE_HEALTHY_PEER_THRESHOLD
+            for hit, cnt in ch_cache_hit.values()
+        )
         scoped: dict[int, dict] = {}
         for cid, pairs in per_channel.items():
             median = weighted_median(pairs)
@@ -231,7 +270,16 @@ def recent_perf_from_rows(
                     tps_mult = max(tps_mult, (tps_baseline / ch_tps) ** TPS_SLOW_EXPONENT)
                 if ch_tps < TPS_ABS_FLOOR:
                     tps_mult = max(tps_mult, TPS_ABS_FLOOR / max(1.0, ch_tps))
-            multiplier = min(cap, lat_mult * tps_mult)
+            cache_mult = 1.0
+            cache_info = ch_cache_hit.get(cid)
+            if cache_info is not None and has_healthy_cache_peer:
+                c_hit, c_samples = cache_info
+                if c_samples >= min_n and c_hit < CACHE_DROP_PENALTY_THRESHOLD:
+                    cache_mult = min(
+                        CACHE_DROP_MAX_MULT,
+                        CACHE_DROP_PENALTY_THRESHOLD / max(0.10, c_hit),
+                    )
+            multiplier = min(cap, lat_mult * tps_mult * cache_mult)
             entry: dict[str, Any] = {
                 "multiplier": round(multiplier, 4),
                 "samples": samples,
@@ -240,6 +288,10 @@ def recent_perf_from_rows(
             if ch_tps is not None:
                 entry["eff_tps"] = round(ch_tps, 2)
                 entry["tps_samples"] = tps_samples
+            if cache_info is not None:
+                entry["cache_hit"] = round(cache_info[0], 4)
+                entry["cache_samples"] = cache_info[1]
+                entry["has_healthy_cache_peer"] = has_healthy_cache_peer
             scoped[cid] = entry
         if scoped:
             out_models[name] = scoped
@@ -303,6 +355,15 @@ def slow_channels_for(evidence: Any, model: str) -> set[int]:
         if (
             tps_samples is not None and tps_samples >= MIN_SAMPLES
             and eff_tps is not None and eff_tps < SLOW_ABS_TPS
+        ):
+            slow.add(cid)
+            continue
+        cache_samples = _number(value.get("cache_samples"))
+        cache_hit = _number(value.get("cache_hit"))
+        if (
+            value.get("has_healthy_cache_peer") is True
+            and cache_samples is not None and cache_samples >= MIN_SAMPLES
+            and cache_hit is not None and cache_hit < CACHE_DROP_EVICT_THRESHOLD
         ):
             slow.add(cid)
     return slow

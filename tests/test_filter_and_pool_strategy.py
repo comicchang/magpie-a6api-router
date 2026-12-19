@@ -333,6 +333,64 @@ def test_lean_pool_shrinks_to_width_2_and_penalizes_low_cache_warning() -> None:
     mt = gates.member_target("deepseek-v4.1-flash-1214", rows)
     assert mt["members"] == [101, 102], f"expected lean width-2 pool [101, 102], got {mt['members']}"
     assert cr.low_cache_description("低缓请注意") is True
+
+
+def test_two_piece_ttft_recent_cache_drop_and_warm_member_grace() -> None:
+    from engine import a6api_pool_ops as pool_ops, a6api_recent_perf as rperf, latency_gate
+
+    # 1. Two-piece ttft_factor: protects 9.4s high-cache cheap channel while crushing 15s-20s slow channel
+    assert latency_gate.ttft_factor(9395, 6600) < 1.25
+    assert latency_gate.ttft_factor(20000, 6600) >= 2.7
+
+    # 2. recent_perf detects 5-sample sudden cache drop (<30% hit) when healthy cached peer exists
+    now = 20_000.0
+    rows = []
+    for k in range(5):
+        rows.append({
+            "type": 2, "model_name": "deepseek-v4.1-flash-1214", "channel": 7947,
+            "created_at": now - 60 * k, "prompt_tokens": 50000, "completion_tokens": 100, "use_time": 3.0,
+            "other": {"frt": 4800, "cache_tokens": 40000},
+        })
+        rows.append({
+            "type": 2, "model_name": "deepseek-v4.1-flash-1214", "channel": 5244,
+            "created_at": now - 60 * k, "prompt_tokens": 50000, "completion_tokens": 100, "use_time": 4.0,
+            "other": {"frt": 5200, "cache_tokens": 8000},
+        })
+    ev = rperf.recent_perf_from_rows(rows, now=now)
+    assert 5244 in rperf.slow_channels_for(ev, "deepseek-v4.1-flash-1214")
+    assert 7947 not in rperf.slow_channels_for(ev, "deepseek-v4.1-flash-1214")
+    assert rperf.multipliers_for(ev, "deepseek-v4.1-flash-1214")[5244] >= 1.7
+
+    # 3. warm_cache_grace holds a healthy member added <30m ago from marginal lazy_pool churn,
+    #    while still immediately evicting evict_bad members
+    snap_ts = 1_780_000_000.0
+    plan_warm = pool_ops.plan_member_ops(
+        current=[100, 101, 200],
+        target=[100, 101],
+        schedulable={100, 101, 200},
+        scores={100: 1.0, 101: 1.05, 200: 1.40},
+        created_at={100: snap_ts - 7200, 101: snap_ts - 7200, 200: snap_ts - 600},
+        snapshot_ts=snap_ts,
+        lazy_pool=True,
+        policy_remove=True,
+        min_keep=2,
+    )
+    assert plan_warm["removes"] == []
+    assert any(h["channel_id"] == 200 and h["reason"] == "warm_cache_grace" for h in plan_warm["holds"])
+
+    plan_bad = pool_ops.plan_member_ops(
+        current=[100, 101, 200],
+        target=[100, 101],
+        schedulable={100, 101, 200},
+        evict_bad={200},
+        scores={100: 1.0, 101: 1.05, 200: 1.40},
+        created_at={100: snap_ts - 7200, 101: snap_ts - 7200, 200: snap_ts - 600},
+        snapshot_ts=snap_ts,
+        lazy_pool=True,
+        policy_remove=True,
+        min_keep=2,
+    )
+    assert plan_bad["removes"] == [200]
     assert cr.low_cache_description("高缓存 稳定") is False
 
 

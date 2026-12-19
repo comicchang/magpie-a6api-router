@@ -816,9 +816,12 @@ def market_releases(rows: Iterable[Mapping[str, Any]], model: str,
 # `channel_ranker.rank_candidates` 的 S = D/R × L_ttft × L_tps 用这两个函数算乘数；
 # 它们**只**是 S 的因子，不参与封禁判定（封禁仍走 pool_vetoes）。
 # 无证据一律取 1（unknown：没有证据不等于慢，也不罚）。
-TTFT_FACTOR_CAP = 2.8       # 慢首字惩罚上限（压制 16–30s 慢渠道，同时避免过度惩罚 6–8s 正常低价渠）
+TTFT_FACTOR_CAP = 2.8       # 慢首字惩罚上限（压制 15–30s 慢渠道）
 TTFT_FAST_FLOOR = 0.88      # 快首字奖励下限（最多 12% 加分，防止 3× 贵渠仅靠首字反超低价快渠）
-TTFT_SLOW_EXPONENT = 1.0
+TTFT_SOFT_MAX_MS = 10_000.0 # 正常响应宽容带上限（≤10s 且 ≤1.8×中位按温和 0.50 幂次，保护 8–9s 86% 高缓存黄金低价渠）
+TTFT_SOFT_RATIO_MAX = 1.8
+TTFT_SOFT_EXPONENT = 0.50
+TTFT_SLOW_EXPONENT = 1.35   # 超出宽容带后陡峭加罚，确保 15s+/20s+ 慢渠道被坚决压制
 TTFT_FAST_EXPONENT = 0.20
 TPS_FACTOR_CAP = 3.0        # 低吞吐相对惩罚上限（压制 <20 tps 慢吐字渠道）
 TPS_ABS_LOW_CAP = 4.0       # 绝对低吞吐（<15 tps）强化上限
@@ -847,16 +850,25 @@ def tps_evidence(row: Mapping[str, Any]) -> float | None:
     return value
 
 def ttft_factor(value: float | None, median_ttft: float | None) -> float:
-    """双向首字速度乘数：快于中位享至多 20% 奖励 `[0.80, 1.0]`，慢于中位按 `(ttft/中位)^1.6` 罚至 `3.5×`；任一未知 → 1。"""
+    """双向首字速度乘数（连续两段式）：
+    - 快于中位：享至多 12% 奖励 `[0.88, 1.0]`；
+    - 慢于中位但在正常响应宽容带内（≤ min(1.8×中位, 10s)）：温和 `ratio^0.50`，避免 8–9s 高缓存低价渠被误踢；
+    - 超出宽容带（>10s 或 >1.8×中位）：陡峭 `1.35` 幂次抬升至 `2.8×`，压制 15–30s 慢渠道；任一未知 → 1。
+    """
     if value is None or not median_ttft or float(median_ttft) <= 0:
         return 1.0
     v = float(value)
     if v <= 0:
         return 1.0
-    ratio = v / float(median_ttft)
-    if ratio >= 1.0:
-        return min(ratio ** TTFT_SLOW_EXPONENT, TTFT_FACTOR_CAP)
-    return max(TTFT_FAST_FLOOR, ratio ** TTFT_FAST_EXPONENT)
+    med = float(median_ttft)
+    ratio = v / med
+    if ratio < 1.0:
+        return max(TTFT_FAST_FLOOR, ratio ** TTFT_FAST_EXPONENT)
+    soft_edge = min(TTFT_SOFT_RATIO_MAX, TTFT_SOFT_MAX_MS / med) if TTFT_SOFT_MAX_MS > med else 1.0
+    if ratio <= soft_edge:
+        return min(ratio ** TTFT_SOFT_EXPONENT, TTFT_FACTOR_CAP)
+    base_at_edge = soft_edge ** TTFT_SOFT_EXPONENT
+    return min(base_at_edge * ((ratio / soft_edge) ** TTFT_SLOW_EXPONENT), TTFT_FACTOR_CAP)
 
 
 def tps_factor(value: float | None, median_tps: float | None, *,

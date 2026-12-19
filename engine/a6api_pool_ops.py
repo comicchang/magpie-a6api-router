@@ -122,7 +122,8 @@ def assign_member_priorities(
         cid: max(0, PRIORITY_MAX - 10 * idx)
         for idx, cid in enumerate(order)
     }
-STATELESS_REPLACE_GAIN = 0.18
+STATELESS_REPLACE_GAIN = 0.25
+WARM_MEMBER_GRACE_S = 1800.0  # 30 分钟热缓存保护窗：刚入池的健康成员不因边际分差被反复换掉打穿缓存
 SNAPSHOT_STALE_HOURS = 24.0
 
 
@@ -621,10 +622,18 @@ def plan_member_ops(current, target, *,
                 continue
             reason = "soft_evidence"
         elif lazy_pool:
-            # 生产守护模式（lazy_pool=True）下：当目标优带成员已全部在池且满足池底时，
-            # 对明显劣于目标最差成员（超过 max(gain, STATELESS_REPLACE_GAIN=18%) 滞回带）的
-            # 池外滞留成员仍允许出清，避免 manual 池高价成员永久滞留死区；
-            # 目标尚未完全在池或差幅在滞回带内则保持 lazy_deadband_keep 防多机乒乓。
+            # 生产守护模式（lazy_pool=True）下：
+            # 1) 刚入池 30 分钟内的健康成员保留热缓存保护窗（防多机快照轻微波动引发连续冷启动）；
+            # 2) 当目标优带成员已全部在池且满足池底时，对明显劣于目标最差成员（超过 max(gain, STATELESS_REPLACE_GAIN=25%)）
+            #    的池外滞留成员仍允许出清，避免高价成员永久滞留。
+            if (
+                crt_ts is not None
+                and crt_ts > 0
+                and snap_ts is not None
+                and 0 <= snap_ts - crt_ts < WARM_MEMBER_GRACE_S
+            ):
+                holds.append({"channel_id": cid, "reason": "warm_cache_grace"})
+                continue
             lazy_margin = max(gain, STATELESS_REPLACE_GAIN)
             if (
                 policy_remove
