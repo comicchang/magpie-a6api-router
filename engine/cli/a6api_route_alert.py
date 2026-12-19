@@ -35,11 +35,14 @@ if not __package__:
 
 import argparse
 import json
+import math
 import os
 import socket
+import statistics
 import subprocess
 import sys
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -67,16 +70,60 @@ INVESTIGATIONS_MAX_BYTES = 2 << 20  # 2 MiB 上限，超限保留最新 1 MiB �
 DEFAULT_DRAIN_MAX_JOBS = 10  # 60s 节拍单轮最多消费条数（防风暴后积压数小时）
 DEFERRED_DRAIN_MIN_AGE_S = 3.0  # relay 未 spawn（deferred=True）的告警只需等平台日志可见即消费
 
-# 旁路频繁报错自动归因与单/多渠道分流处置参数（不熔断、不拦截请求）
+# 旁路异常检测与即时同步优化参数（宽度缩到 2 后需快速兜底，零付费探针、零请求阻塞）
 BURST_WINDOW_S = 300.0  # 5 分钟突发统计窗口
-BURST_MIN_ERRORS = 3  # 同模型窗口内至少 3 次可归因报错才触发处置
+BURST_MIN_ERRORS = 2  # 宽度=2 精简池：窗口内 2 次报错即失冗余，立即触发归因与同步优化
 TEMP_BLACKLIST_TTL_S = 30 * 60  # 单渠道临时拉黑 TTL（30 分钟，过期自动释放）
 EVICT_COOLDOWN_S = 180.0  # 同 (model, channel) 触发 route_pin 除名最小间隔（3 分钟）
+SYNC_OPT_COOLDOWN_S = 300.0  # 同模型旁路同步优化最小间隔（5 分钟防抖，可用环境变量覆盖）
+SYNC_OPT_REFRESH_STALE_S = 180.0  # 触发同步优化时，若该模型快照超 3 分钟则先单模型增量刷新
+MAX_SYNC_OPT_PER_DRAIN = 2  # 单次 60s drain 最多执行 2 个模型的同步优化（保超时预算）
 MULTI_CHANNEL_NOTIFY_COOLDOWN_S = 900.0  # 同模型多渠道透传提醒最小间隔（15 分钟）
 REMEDIATION_STATE_NAME = "route-alert-remediation-state.json"
-BURST_ELIGIBLE_STATUS = {400, 408, 429}
-BURST_ELIGIBLE_REASONS = {"stream_mid_failure", "a6api_error_burst"}
-BURST_SKIP_CLASSIFICATIONS = {"circuit_open", "station_balance", "auth_or_balance", "pool_exhausted"}
+BURST_ELIGIBLE_STATUS = {400, 404, 408, 429}
+BURST_ELIGIBLE_REASONS = {
+    "stream_mid_failure",
+    "a6api_error_burst",
+    "a6api_slow_response",
+    "a6api_cache_drop",
+    "a6api_price_spike",
+    "channel_offline",
+}
+ANOMALY_REASONS = {"a6api_slow_response", "a6api_cache_drop", "a6api_price_spike"}
+OFFLINE_SIGNATURES = (
+    "smart_route_no_active_candidates",
+    "no_active_candidates",
+    "no available channel",
+    "no channel",
+    "无可用渠道",
+    "未指定供应商",
+    "没有活跃候选",
+    "订阅池中没有可进入路由的活跃商家",
+    "channel_disabled",
+    "model not found",
+    "no upstream",
+    "channel offline",
+)
+BURST_SKIP_CLASSIFICATIONS = {"circuit_open", "station_balance", "auth_or_balance"}
+
+# 被动旁路扫描阈值（消费本地 usage.jsonl / cache-alerts.jsonl / charge_snapshot.json / verdicts.json）
+PASSIVE_SCAN_WINDOW_S = 600.0  # 10 分钟实时流量/缓存告警回看窗
+PRICE_SPIKE_WINDOW_S = 1800.0  # 30 分钟实结账单/裁决涨价回看窗
+USAGE_TAIL_MAX_BYTES = 4 << 20  # usage.jsonl 尾部有界读上限（4 MiB，<20ms）
+SLOW_TTFT_THRESHOLD_MS = 20_000.0  # 中位首字 ≥20s 判速度慢（与 a6api_recent_perf.SLOW_ABS_MS 对齐）
+SLOW_TPS_THRESHOLD = 12.0  # 中位有效吞吐 <12 tps 判速度慢（与 a6api_recent_perf.SLOW_ABS_TPS 对齐）
+SLOW_MIN_SAMPLES = 3
+SLOW_MIN_OUT_TOKENS = 30
+CACHE_DROP_MIN_PROMPT = 20_000  # 大 prompt 才评缓存命中（过滤短请求噪声）
+CACHE_DROP_MAX_HIT = 0.30  # 实测缓存命中率 <30% 判掉缓存
+CACHE_DROP_MIN_SAMPLES = 4
+PRICE_SPIKE_LISTED_RATIO = 1.45  # 实结渠道挂牌价 ≥ 快照价 1.45× 判涨价
+PRICE_SPIKE_LISTED_BLACKLIST_RATIO = 2.00  # 实结挂牌价翻倍（≥2×）直接临时拉黑渠道
+PRICE_SPIKE_LISTED_MIN_ROWS = 2
+PRICE_SPIKE_EFFECTIVE_RATIO = 2.20  # 模型实结 $/Mp ≥ 锚(p25) 2.2× 且达绝对底线判涨价/高耗
+PRICE_SPIKE_EFFECTIVE_FLOOR_USD_MP = 0.004
+PRICE_SPIKE_EFFECTIVE_MIN_ROWS = 4
+QUOTA_PER_USD_CHARGE = 500_000.0
 
 
 def _bound_jsonl_file(path: Path, max_bytes: int = INVESTIGATIONS_MAX_BYTES) -> bool:
@@ -231,6 +278,8 @@ def _classify(alert: "dict[str, Any]", attribution: "dict[str, Any]",
     reason = _text(alert.get("reason"))
     if reason in ("route_unavailable", "route_continuation_unavailable"):
         return "pool_exhausted"
+    if reason in ANOMALY_REASONS:
+        return reason
     if status == 429:
         detail = " ".join(str(alert.get(k) or "") for k in ("detail", "message"))
         body = (detail + " " + (reason or "")).lower()
@@ -322,26 +371,199 @@ def _write_remediation_state(state_dir: Path, state: dict[str, float], *, now: f
         pass
 
 
-def _evict_channel_from_pool(model: str) -> tuple[bool, str]:
-    """触发单模型 `a6api_route_pin.py apply` 立即将临时拉黑渠道移出订阅池并补健康渠道。"""
+def _is_offline_or_pool_empty_alert(alert: "dict[str, Any]", classification: str | None = None) -> bool:
+    """判定告警是否表示渠道下线 / 订阅池无可用候选（宽度=2 时单次命中即应立刻同步优化）。"""
+    if _text(alert.get("station")) != "a6api" or not _text(alert.get("model")):
+        return False
+    if classification == "pool_exhausted":
+        return True
+    reason = (_text(alert.get("reason")) or "").lower()
+    if reason in ("route_unavailable", "route_continuation_unavailable", "channel_offline"):
+        return True
+    detail = " ".join(str(alert.get(k) or "") for k in ("detail", "message", "reason")).lower()
+    if any(sig in detail for sig in OFFLINE_SIGNATURES):
+        return True
+    return False
+
+
+def _sync_opt_cooldown_s() -> float:
+    raw = (os.environ.get("DOTAI_A6_SYNC_OPT_COOLDOWN_S") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return SYNC_OPT_COOLDOWN_S
+
+
+def _default_channels_path() -> Path:
+    try:
+        from . import a6api_route_pin as rp
+        return Path(rp.DEFAULT_CHANNELS)
+    except Exception:  # noqa: BLE001
+        return Path.home() / ".local" / "share" / "dotai" / "pricing-evidence" / "a6api.channels.json"
+
+
+def _load_channels_snapshot(channels_path: Path | None = None) -> list[dict[str, Any]]:
+    path = channels_path if channels_path is not None else _default_channels_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [row for row in raw if isinstance(row, dict)] if isinstance(raw, list) else []
+
+
+def _model_snapshot_age_s(model: str, *, channels_path: Path | None = None, now: float | None = None) -> float | None:
+    """读取 `a6api.channels.json` 中该模型最新行的 `observed_at` 年龄（秒）；缺失返回 None。"""
+    stamp = time.time() if now is None else float(now)
+    newest: float | None = None
+    for row in _load_channels_snapshot(channels_path):
+        if row.get("model_name") != model:
+            continue
+        ts = route_alerts._ts(row.get("observed_at"))
+        if ts is not None and (newest is None or ts > newest):
+            newest = ts
+    if newest is None:
+        return None
+    return max(0.0, stamp - newest)
+
+
+def _resolve_apply_accounts() -> list[str | None]:
+    """解析需同步优化的启用 A6API 账号列表；无多账号配置时回退 `[None]`（单账号默认）。"""
+    try:
+        from .. import a6api_accounts as _accounts
+        if not _accounts.has_multi_account_config():
+            # 若 plugin-auth.json 存在多个启用且具控制台凭据的账号，也同步覆盖
+            accts = _accounts.load_accounts()
+        else:
+            accts = _accounts.load_accounts()
+        ids = [a.id for a in accts if a.enabled and a.has_console_auth]
+        return ids if ids else [None]
+    except Exception:  # noqa: BLE001
+        return [None]
+
+
+def _run_route_pin_cmd(args: list[str], *, timeout_s: int = 90) -> tuple[bool, str]:
     script = REPO_ROOT / "scripts" / "a6api_route_pin.py"
     if not script.is_file():
         return False, "route_pin_script_missing"
     try:
         proc = subprocess.run(
-            [sys.executable, str(script), "apply", "--models", model],
+            [sys.executable, str(script), *args],
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=timeout_s,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"exec_error:{type(exc).__name__}"
     if proc.returncode == 0:
-        return True, "applied"
-    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-    tail = detail[-1][:120] if detail else ""
+        return True, "ok"
+    combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+    if "apply_busy" in combined:
+        return False, "apply_busy"
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    tail = lines[-1][:120] if lines else ""
     return False, f"exit_{proc.returncode}:{tail}" if tail else f"exit_{proc.returncode}"
+
+
+def _sync_optimize_model(
+    model: str,
+    *,
+    reason: str,
+    root: Path,
+    now: float,
+    force_refresh: bool = False,
+    rem_state: dict[str, float] | None = None,
+    channels_path: Path | None = None,
+) -> "dict[str, Any]":
+    """单模型即时同步优化：按需单模型增量刷新快照 → 多账号串行 `apply --allow-create --models <m>`。
+
+    防风暴：同模型 `SYNC_OPT_COOLDOWN_S`（默认 5 分钟）冷却；遇 `apply_busy` 不消耗满冷却。
+    """
+    model = (model or "").strip()
+    if not model:
+        return {"ok": False, "reason": "missing_model"}
+    if os.environ.get("DOTAI_A6_ROUTE_APPLY") == "0":
+        return {"ok": False, "model": model, "reason": "apply_disabled"}
+
+    own_state = rem_state is None
+    state = _read_remediation_state(root) if own_state else rem_state
+    opt_key = f"sync_opt:{model}"
+    cooldown_s = _sync_opt_cooldown_s()
+    last_opt = state.get(opt_key, 0.0)
+    if last_opt > 0 and 0 <= now - last_opt < cooldown_s:
+        return {
+            "ok": False,
+            "model": model,
+            "reason": "cooldown",
+            "cooldown_remaining_s": int(round(cooldown_s - (now - last_opt))),
+        }
+
+    # Step 1：按需单模型增量刷新市场快照（~2-4s，增量合并绝不清空其它模型）
+    refreshed = False
+    refresh_reason = "fresh_skip"
+    age_s = None if force_refresh else _model_snapshot_age_s(model, channels_path=channels_path, now=now)
+    if force_refresh or age_s is None or age_s >= SYNC_OPT_REFRESH_STALE_S:
+        ok_ref, ref_detail = _run_route_pin_cmd(["refresh-channels", "--models", model], timeout_s=75)
+        refreshed = ok_ref
+        refresh_reason = "refreshed" if ok_ref else f"refresh_failed:{ref_detail}"
+
+    # Step 2：对全部启用且具控制台凭据的账号串行执行单模型 apply（避免 _ApplyLock 冲突）
+    accounts = _resolve_apply_accounts()
+    account_results: dict[str, str] = {}
+    any_ok = False
+    all_busy = True
+    for acct in accounts:
+        cmd_args = ["apply", "--allow-create", "--models", model]
+        if acct:
+            cmd_args += ["--account", acct]
+        ok_apply, detail = _run_route_pin_cmd(cmd_args, timeout_s=120)
+        label = acct or "default"
+        account_results[label] = "applied" if ok_apply else detail
+        if ok_apply:
+            any_ok = True
+            all_busy = False
+        elif detail != "apply_busy":
+            all_busy = False
+
+    if not all_busy:
+        state[opt_key] = now
+        if own_state:
+            _write_remediation_state(root, state, now=now)
+
+    summary = ",".join(f"{k}={v}" for k, v in account_results.items())
+    return {
+        "ok": any_ok,
+        "model": model,
+        "trigger_reason": reason,
+        "reason": "applied" if any_ok else (summary or "apply_failed"),
+        "refreshed": refreshed,
+        "refresh_reason": refresh_reason,
+        "accounts": account_results,
+    }
+
+
+def _evict_channel_from_pool(model: str) -> tuple[bool, str]:
+    """触发单模型刷新 + 多账号 `a6api_route_pin.py apply --allow-create` 立即替换异常渠道。"""
+    ref_ok, _ = _run_route_pin_cmd(["refresh-channels", "--models", model], timeout_s=75)
+    accounts = _resolve_apply_accounts()
+    any_ok = False
+    details: list[str] = []
+    for acct in accounts:
+        cmd_args = ["apply", "--allow-create", "--models", model]
+        if acct:
+            cmd_args += ["--account", acct]
+        ok, msg = _run_route_pin_cmd(cmd_args, timeout_s=120)
+        if ok:
+            any_ok = True
+        details.append(f"{acct or 'default'}:{'applied' if ok else msg}")
+    if any_ok:
+        suffix = "+refreshed" if ref_ok else ""
+        return True, f"applied{suffix}" if len(accounts) == 1 else f"applied{suffix}({','.join(details)})"
+    return False, ",".join(details) if details else "apply_failed"
 
 
 def _host_tag() -> str:
@@ -486,12 +708,74 @@ def _evaluate_burst_remediation(
     now: float,
     unavailable_path: Path | None = None,
 ) -> "dict[str, Any] | None":
-    """旁路频繁报错归因分流：单渠道固定报错 → 临时拉黑并移出池；多渠道报错 → 透传不拉黑并通知。"""
+    """旁路异常归因与即时同步优化：
+    - 渠道下线/池空（单次命中）→ 立即单模型刷新 + 多账号同步优化；
+    - 单渠道报错/慢速/掉缓存/涨价突发（≥2 次）→ 临时拉黑该渠道 + 立即同步优化；
+    - 多渠道或未归因突发（≥2 次）→ 不盲目全拉黑、照常提醒，同时立即触发一轮同步优化补入健康低价渠道。
+    """
+    model = _text(alert.get("model")) or ""
+    if _text(alert.get("station")) != "a6api" or not model:
+        return None
+    if classification in BURST_SKIP_CLASSIFICATIONS:
+        return None
+
+    rem_state = _read_remediation_state(root)
+
+    # 分支 0：硬下线 / 订阅池无活跃候选 → 宽度=2 零冗余场景，单次命中立即触发同步优化
+    if _is_offline_or_pool_empty_alert(alert, classification):
+        bad_cid = (
+            _valid_channel_id(attribution.get("channel_id"))
+            if attribution.get("state") == "attributed"
+            else None
+        )
+        blacklisted = False
+        if bad_cid is not None:
+            try:
+                from .. import a6api_pool_ops_channel_health as _ch_health
+                _ch_health.record_unavailable_channel(
+                    model, bad_cid, ttl_s=TEMP_BLACKLIST_TTL_S, path=unavailable_path, now=now,
+                )
+                blacklisted = True
+            except Exception:  # noqa: BLE001
+                blacklisted = False
+        sync_res = _sync_optimize_model(
+            model,
+            reason="channel_offline_or_pool_empty",
+            root=root,
+            now=now,
+            force_refresh=True,
+            rem_state=rem_state,
+        )
+        _write_remediation_state(root, rem_state, now=now)
+        return {
+            "action": "offline_sync_optimized",
+            "model": model,
+            "channel_id": bad_cid,
+            "blacklisted": blacklisted,
+            "sync_optimize": sync_res,
+        }
+
     if not _is_burst_eligible_alert(alert, classification):
         return None
-    model = _text(alert.get("model")) or ""
+
+    alert_reason = _text(alert.get("reason")) or ""
+    is_perf_anomaly = alert_reason in ANOMALY_REASONS
     all_rids, known = _collect_burst_samples(alert, attribution, root=root, now=now)
-    if len(all_rids) < BURST_MIN_ERRORS:
+    # 统计 5 分钟窗口内同模型合格告警条数（覆盖无 request_id 的传输层 502/599/流中断）
+    window_alert_count = 1
+    for row in route_alerts.read_jsonl(route_alerts.alerts_path(root)):
+        if _text(row.get("station")) != "a6api" or _text(row.get("model")) != model:
+            continue
+        if _text(row.get("alert_id")) == _text(alert.get("alert_id")):
+            continue
+        if not _is_burst_eligible_alert(row):
+            continue
+        ts = route_alerts.alert_ts(row)
+        if ts is not None and 0 <= now - ts <= BURST_WINDOW_S:
+            window_alert_count += 1
+
+    min_hits = 1 if is_perf_anomaly else BURST_MIN_ERRORS
+    if len(all_rids) < min_hits and window_alert_count < min_hits:
         return None
 
     unresolved = [rid for rid in all_rids if rid not in known]
@@ -503,7 +787,7 @@ def _evaluate_burst_remediation(
             cid = _valid_channel_id(info.get("channel_id"))
             if cid is not None:
                 known[rid] = cid
-        if err and not known:
+        if err and not known and not is_perf_anomaly and window_alert_count < BURST_MIN_ERRORS:
             return {"action": "observe_only", "reason": f"resolve_error:{err}", "total_requests": len(all_rids)}
 
     resolved_in_window: dict[str, int] = {rid: known[rid] for rid in all_rids if rid in known}
@@ -512,19 +796,32 @@ def _evaluate_burst_remediation(
         channel_counts[cid] = channel_counts.get(cid, 0) + 1
     total_attributed = sum(channel_counts.values())
 
+    # 即使日志尚未归因到具体 channel_id（如传输超时/无 request_id/慢速/掉缓存），
+    # 只要达到突发门槛就立刻执行一轮单模型同步优化，不干等归因。
     if total_attributed < BURST_MIN_ERRORS:
+        sync_reason = alert_reason if is_perf_anomaly else "unattributed_error_burst"
+        sync_res = _sync_optimize_model(
+            model,
+            reason=sync_reason,
+            root=root,
+            now=now,
+            force_refresh=True,
+            rem_state=rem_state,
+        )
+        _write_remediation_state(root, rem_state, now=now)
         return {
-            "action": "observe_only",
-            "reason": "insufficient_attributed",
+            "action": "anomaly_sync_optimized" if is_perf_anomaly else "unattributed_burst_sync_optimized",
+            "model": model,
+            "reason": sync_reason,
             "total_requests": len(all_rids),
+            "window_alerts": window_alert_count,
             "attributed": total_attributed,
             "channels": {str(k): v for k, v in sorted(channel_counts.items())},
             "resolved_channels": resolved_in_window,
+            "sync_optimize": sync_res,
         }
 
-    rem_state = _read_remediation_state(root)
-
-    # 分支 1：仅唯一 1 个渠道报错 → 说明是该渠道问题，临时拉黑并立刻移出订阅池
+    # 分支 1：仅唯一 1 个渠道异常 → 临时拉黑并立刻单模型刷新 + 多账号同步优化
     if len(channel_counts) == 1:
         bad_cid = next(iter(channel_counts))
         try:
@@ -556,6 +853,7 @@ def _evaluate_burst_remediation(
             evicted, evict_reason = _evict_channel_from_pool(model)
             if evicted:
                 rem_state[evict_key] = now
+                rem_state[f"sync_opt:{model}"] = now
                 state_dirty = True
 
         tg_key = f"tg_single:{model}:{bad_cid}"
@@ -593,8 +891,19 @@ def _evaluate_burst_remediation(
             "resolved_channels": resolved_in_window,
         }
 
-    # 分支 2：多个渠道同时报错 → 说明有其他问题，不做拉黑/熔断，原样透传并通知用户（桌面 + Telegram）
+    # 分支 2：多个渠道同时异常 → 不盲目全拉黑，照常提醒用户，同时立即触发一轮单模型同步优化补入健康渠道
     state_dirty = False
+    sync_res = _sync_optimize_model(
+        model,
+        reason=alert_reason if is_perf_anomaly else "multi_channel_error_burst",
+        root=root,
+        now=now,
+        force_refresh=True,
+        rem_state=rem_state,
+    )
+    if sync_res.get("ok"):
+        state_dirty = True
+
     notify_key = f"notify:{model}"
     last_notify = rem_state.get(notify_key, 0.0)
     mac_notified = False
@@ -630,10 +939,11 @@ def _evaluate_burst_remediation(
         _write_remediation_state(root, rem_state, now=now)
 
     return {
-        "action": "multi_channel_passthrough",
+        "action": "multi_channel_sync_optimized" if sync_res.get("ok") else "multi_channel_passthrough",
         "model": model,
         "channels": {str(k): v for k, v in sorted(channel_counts.items())},
         "error_count": total_attributed,
+        "sync_optimize": sync_res,
         "notified": mac_notified or tg_notified,
         "mac_notified": mac_notified,
         "notify_reason": notify_reason,
@@ -709,14 +1019,374 @@ def _find_alert(path: Path, alert_id: str | None) -> "dict[str, Any] | None":
     return None
 
 
+def _num(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _tail_jsonl(path: Path, *, max_bytes: int = USAGE_TAIL_MAX_BYTES) -> list[dict[str, Any]]:
+    """有界读取 JSONL 尾部（默认 4 MiB，丢弃首条截断残行，坏行静默跳过）。"""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size <= 0:
+        return []
+    try:
+        with path.open("rb") as handle:
+            truncated = size > max_bytes
+            if truncated:
+                handle.seek(size - max_bytes)
+            raw = handle.read()
+    except OSError:
+        return []
+    if truncated:
+        nl = raw.find(b"\n")
+        if nl < 0:
+            return []
+        raw = raw[nl + 1:]
+    out: list[dict[str, Any]] = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def _other_dict(row: dict[str, Any]) -> dict[str, Any]:
+    raw = row.get("other")
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _snapshot_model_baselines(
+    channels_rows: list[dict[str, Any]],
+) -> tuple[dict[tuple[str, int], float], dict[str, float], set[str]]:
+    """从 `a6api.channels.json` 提取：
+    - `listed_input[(model, cid)]`: 渠道快照标价 `input_price_micros`
+    - `anchor_p25[model]`: 模型有效成本 p25 锚（USD/Mp）
+    - `cached_models`: 快照中存在缓存能力的模型集合
+    """
+    listed_input: dict[tuple[str, int], float] = {}
+    eff_costs_by_model: dict[str, list[float]] = defaultdict(list)
+    cached_models: set[str] = set()
+    for row in channels_rows:
+        model = _text(row.get("model_name"))
+        if not model:
+            continue
+        cid = _valid_channel_id(row.get("channel_id") or row.get("id"))
+        inp = _num(row.get("input_price_micros"))
+        if cid is not None and inp is not None and inp > 0:
+            prev = listed_input.get((model, cid))
+            if prev is None or inp < prev:
+                listed_input[(model, cid)] = inp
+        hit = _num(row.get("cache_hit_rate"))
+        if hit is not None and hit > 1.0:
+            hit = hit / 100.0
+        if (hit is not None and hit >= 0.25) or (_num(row.get("cache_read_price_micros")) or 0) > 0:
+            cached_models.add(model)
+        if inp is not None and inp > 0:
+            cache_read = _num(row.get("cache_read_price_micros"))
+            eff_hit = min(max(hit or 0.0, 0.0), 0.95)
+            if cache_read is not None and cache_read >= 0 and eff_hit > 0:
+                eff_micros = inp * (1.0 - eff_hit) + cache_read * eff_hit
+            else:
+                eff_micros = inp * (1.0 - eff_hit * 0.7)
+            eff_costs_by_model[model].append(eff_micros / 1_000_000.0)
+    anchor_p25: dict[str, float] = {}
+    for model, vals in eff_costs_by_model.items():
+        if not vals:
+            continue
+        vals.sort()
+        idx = min(len(vals) - 1, max(0, int(len(vals) * 0.25)))
+        anchor_p25[model] = vals[idx]
+    return listed_input, anchor_p25, cached_models
+
+
+def scan_passive_anomalies(
+    *,
+    root: Path,
+    now: float,
+    usage_jsonl: Path | None = None,
+    charge_snapshot: Path | None = None,
+    channels_path: Path | None = None,
+    verdicts_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """纯本地旁路 4 维异常扫描（零网络、零付费探针）：
+    1. 掉缓存（`cache-alerts.jsonl` + `usage.jsonl` 近 10min 大 prompt 命中率 <30%）；
+    2. 速度慢（`usage.jsonl` 近 10min 中位 TTFT ≥20s 或中位有效吞吐 <12 tps）；
+    3. 涨价（`charge_snapshot.json` 渠道实结标价 ≥1.45× 快照价 / 模型实结 $/Mp ≥2.2× p25 锚 / `verdicts.json` 新近超收裁决）。
+    """
+    anomalies: list[dict[str, Any]] = []
+    channels_rows = _load_channels_snapshot(channels_path)
+    listed_input, anchor_p25, cached_models = _snapshot_model_baselines(channels_rows)
+
+    # 1. cache_breaker 告警账本（cache-alerts.jsonl）
+    for row in route_alerts.read_jsonl(route_alerts.cache_alerts_path(root)):
+        provider = (_text(row.get("provider")) or "").lower()
+        if provider != "a6api":
+            continue
+        kind = _text(row.get("kind")) or ""
+        if kind not in ("incident_opened", "incident_reclosed"):
+            continue
+        ts = route_alerts.alert_ts(row)
+        if ts is None or now - ts > PASSIVE_SCAN_WINDOW_S or ts - now > 60:
+            continue
+        model = _text(row.get("model"))
+        if model:
+            anomalies.append({
+                "kind": "cache_drop",
+                "source": "cache_breaker",
+                "model": model,
+                "detail": f"{kind}:{row.get('reason') or ''}",
+            })
+
+    # 2. 本地 usage.jsonl 尾部扫描（速度慢 + 掉缓存）
+    if usage_jsonl is None:
+        try:
+            from .. import a6api_scope
+            usage_path = a6api_scope.default_magpie_usage_jsonl()
+        except Exception:  # noqa: BLE001
+            usage_path = Path.home() / ".config" / "magpie" / "usage.jsonl"
+    else:
+        usage_path = Path(usage_jsonl)
+
+    try:
+        from .. import a6api_scope as _scope
+        parse_ts = _scope._parse_usage_ts
+        extract_model = _scope._extract_a6api_model
+    except Exception:  # noqa: BLE001
+        parse_ts = None
+        extract_model = None
+
+    if parse_ts is not None and extract_model is not None and usage_path.is_file():
+        ttft_by_model: dict[str, list[float]] = defaultdict(list)
+        tps_by_model: dict[str, list[float]] = defaultdict(list)
+        cache_stats: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])  # [cache_read, prompt_total, count, any_cache_field]
+        for row in _tail_jsonl(usage_path):
+            ts = parse_ts(row)
+            if ts is None or now - ts > PASSIVE_SCAN_WINDOW_S or ts - now > 60:
+                continue
+            model = extract_model(row)
+            if not model:
+                continue
+            status = _status_of(row)
+            if status is not None and (status < 200 or status >= 300):
+                continue
+            ttft = _num(row.get("ttft_ms"))
+            if ttft is not None and ttft > 0:
+                ttft_by_model[model].append(ttft)
+            out_tok = _num(row.get("out"))
+            ms = _num(row.get("ms"))
+            if out_tok is not None and out_tok >= SLOW_MIN_OUT_TOKENS and ms is not None and ms > 0:
+                tps_by_model[model].append(out_tok / (ms / 1000.0))
+            in_tok = _num(row.get("in")) or 0.0
+            cr_raw = _num(row.get("cache_read"))
+            cw_tok = _num(row.get("cache_write")) or 0.0
+            cr_tok = cr_raw if (cr_raw is not None and cr_raw >= 0) else 0.0
+            prompt_total = in_tok + cr_tok + cw_tok
+            if prompt_total >= CACHE_DROP_MIN_PROMPT:
+                st = cache_stats[model]
+                st[0] += cr_tok
+                st[1] += prompt_total
+                st[2] += 1.0
+                if cr_raw is not None:
+                    st[3] = 1.0
+
+        for model in sorted(set(ttft_by_model) | set(tps_by_model)):
+            ttfts = ttft_by_model.get(model) or []
+            tpss = tps_by_model.get(model) or []
+            med_ttft = statistics.median(ttfts) if len(ttfts) >= SLOW_MIN_SAMPLES else None
+            med_tps = statistics.median(tpss) if len(tpss) >= SLOW_MIN_SAMPLES else None
+            if (med_ttft is not None and med_ttft >= SLOW_TTFT_THRESHOLD_MS) or (
+                med_tps is not None and med_tps < SLOW_TPS_THRESHOLD
+            ):
+                anomalies.append({
+                    "kind": "slow_speed",
+                    "source": "usage_jsonl",
+                    "model": model,
+                    "median_ttft_ms": round(med_ttft, 1) if med_ttft is not None else None,
+                    "median_tps": round(med_tps, 2) if med_tps is not None else None,
+                    "samples": max(len(ttfts), len(tpss)),
+                })
+
+        for model, st in sorted(cache_stats.items()):
+            cr_sum, prompt_sum, cnt, any_field = st
+            if cnt < CACHE_DROP_MIN_SAMPLES or prompt_sum <= 0:
+                continue
+            if not any_field and model not in cached_models:
+                continue
+            hit_rate = cr_sum / prompt_sum
+            if hit_rate < CACHE_DROP_MAX_HIT:
+                anomalies.append({
+                    "kind": "cache_drop",
+                    "source": "usage_jsonl",
+                    "model": model,
+                    "hit_rate": round(hit_rate, 4),
+                    "samples": int(cnt),
+                })
+
+    # 3. 账单实结涨价检测（charge_snapshot.json）
+    cs_path = Path(charge_snapshot) if charge_snapshot is not None else (root / "charge_snapshot.json")
+    if cs_path.is_file():
+        try:
+            snap = json.loads(cs_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            snap = None
+        stations = snap.get("stations") if isinstance(snap, dict) else None
+        a6 = stations.get("a6api") if isinstance(stations, dict) else None
+        rows = a6.get("rows") if isinstance(a6, dict) else None
+        if isinstance(rows, list):
+            billed_by_ch: dict[tuple[str, int], list[float]] = defaultdict(list)
+            eff_by_model: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])  # [quota, prompt, count]
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if row.get("type") not in (2, "2", None):
+                    continue
+                ts = _num(row.get("created_at"))
+                if ts is None:
+                    continue
+                if ts > 1e12:
+                    ts /= 1000.0
+                if now - ts > PRICE_SPIKE_WINDOW_S or ts - now > 60:
+                    continue
+                model = _text(row.get("model_name") or row.get("model"))
+                if not model:
+                    continue
+                other = _other_dict(row)
+                cid = _valid_channel_id(
+                    row.get("channel") or row.get("channel_id")
+                    or other.get("actual_channel_id") or other.get("channel_id")
+                )
+                billed_inp = _num(other.get("marketplace_price_input_micros"))
+                if cid is not None and billed_inp is not None and billed_inp > 0:
+                    billed_by_ch[(model, cid)].append(billed_inp)
+                quota = _num(row.get("quota"))
+                ptok = _num(row.get("prompt_tokens"))
+                if quota is not None and quota > 0 and ptok is not None and ptok >= 10_000:
+                    agg = eff_by_model[model]
+                    agg[0] += quota
+                    agg[1] += ptok
+                    agg[2] += 1.0
+
+            for (model, cid), prices in sorted(billed_by_ch.items()):
+                if len(prices) < PRICE_SPIKE_LISTED_MIN_ROWS:
+                    continue
+                snap_price = listed_input.get((model, cid))
+                if not snap_price or snap_price <= 0:
+                    continue
+                med_billed = statistics.median(prices)
+                ratio = med_billed / snap_price
+                if ratio >= PRICE_SPIKE_LISTED_RATIO:
+                    anomalies.append({
+                        "kind": "price_spike",
+                        "source": "charge_snapshot_listed",
+                        "model": model,
+                        "channel_id": cid,
+                        "ratio": round(ratio, 2),
+                        "billed_micros": round(med_billed, 1),
+                        "snapshot_micros": round(snap_price, 1),
+                        "samples": len(prices),
+                        "blacklist": ratio >= PRICE_SPIKE_LISTED_BLACKLIST_RATIO,
+                    })
+
+            for model, agg in sorted(eff_by_model.items()):
+                q_sum, p_sum, cnt = agg
+                if cnt < PRICE_SPIKE_EFFECTIVE_MIN_ROWS or p_sum <= 0:
+                    continue
+                anchor = anchor_p25.get(model)
+                if not anchor or anchor <= 0:
+                    continue
+                real_usd_per_mp = (q_sum / QUOTA_PER_USD_CHARGE) / (p_sum / 1_000_000.0)
+                ratio = real_usd_per_mp / anchor
+                if ratio >= PRICE_SPIKE_EFFECTIVE_RATIO and real_usd_per_mp >= PRICE_SPIKE_EFFECTIVE_FLOOR_USD_MP:
+                    anomalies.append({
+                        "kind": "price_spike",
+                        "source": "charge_snapshot_effective",
+                        "model": model,
+                        "real_usd_per_mp": round(real_usd_per_mp, 5),
+                        "anchor_p25": round(anchor, 5),
+                        "ratio": round(ratio, 2),
+                        "samples": int(cnt),
+                    })
+
+    # 4. billing-guard 新近超收/钓鱼裁决（verdicts.json）
+    v_path = Path(verdicts_path) if verdicts_path is not None else (root / "verdicts.json")
+    if v_path.is_file():
+        try:
+            vdoc = json.loads(v_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            vdoc = None
+        ch_map = vdoc.get("channels") if isinstance(vdoc, dict) else None
+        if isinstance(ch_map, dict):
+            for key, entry in ch_map.items():
+                if not isinstance(entry, dict):
+                    continue
+                ts = route_alerts._ts(entry.get("updated_at") or entry.get("ts") or entry.get("first_seen_at"))
+                if ts is None or now - ts > PRICE_SPIKE_WINDOW_S or ts - now > 60:
+                    continue
+                reason_blob = " ".join(
+                    str(entry.get(k) or "") for k in ("reason", "verdict", "kind", "status")
+                ).lower()
+                if not any(tok in reason_blob for tok in ("overcharge", "price_spike", "bait", "price_ratio", "markup")):
+                    continue
+                model = _text(entry.get("model") or entry.get("model_name"))
+                cid = _valid_channel_id(entry.get("channel_id"))
+                if not model and isinstance(key, str) and ":" in key:
+                    parts = key.split(":")
+                    if len(parts) >= 2 and parts[0].lower() == "a6api":
+                        model = _text(parts[1])
+                if model:
+                    anomalies.append({
+                        "kind": "price_spike",
+                        "source": "billing_verdict",
+                        "model": model,
+                        "channel_id": cid,
+                        "detail": reason_blob[:120],
+                    })
+
+    return anomalies
+
+
+def _append_investigation_row(root: Path, row: "dict[str, Any]") -> None:
+    path = route_alerts.investigations_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    _bound_jsonl_file(path)
+
+
 def drain(*, state_dir: str | Path | None = None, max_jobs: int = DEFAULT_DRAIN_MAX_JOBS,
           min_age_s: float = 90.0, wait_s: float = 2.0, balance: bool = True,
-          now: float | None = None) -> "dict[str, Any]":
-    """兜底消费待调查告警（宿主 60s 节拍调用）。
+          now: float | None = None, passive_scan: bool = True,
+          usage_jsonl: str | Path | None = None,
+          charge_snapshot: str | Path | None = None,
+          channels_path: str | Path | None = None,
+          verdicts_path: str | Path | None = None,
+          unavailable_path: str | Path | None = None) -> "dict[str, Any]":
+    """兜底消费待调查告警 + 4 维旁路异常扫描并立即触发单模型同步优化（宿主 60s 节拍调用）。
 
-    只处理「已有即时 spawn 机会但仍然没有结论」的事件：`min_age_s` 默认 90s
-    （即时 spawn 的冷启动 + 调查本身通常 <10s；超时/被杀/容量受限的才落这里）。
-    同一 alert_id 已有结论即跳过（幂等）；每轮最多 `max_jobs` 个，保持紧急路径有容量。
+    只处理「已有即时 spawn 机会但仍然没有结论」的事件：`min_age_s` 默认 90s；
+    同时以纯本地文件读取（零网络、零探针）扫描近窗掉缓存/速度慢/涨价信号，命中即执行
+    单模型增量刷新 + 多账号 `apply`（受每模型 5min 冷却与每轮最多 2 模型上限保护）。
     """
     root = route_alerts.state_dir(state_dir)
     alerts = route_alerts.read_jsonl(route_alerts.alerts_path(root))
@@ -734,8 +1404,77 @@ def drain(*, state_dir: str | Path | None = None, max_jobs: int = DEFAULT_DRAIN_
             route_alerts.read_jsonl(route_alerts.investigations_path(root)))
         if str(alert.get("alert_id")) in done:
             continue
-        investigate(alert, state_dir=root, wait_s=wait_s, balance=balance, now=stamp)
+        investigate(
+            alert, state_dir=root, wait_s=wait_s, balance=balance,
+            unavailable_path=unavailable_path, now=stamp,
+        )
         processed += 1
+
+    anomalies: list[dict[str, Any]] = []
+    sync_optimizations: list[dict[str, Any]] = []
+    if passive_scan:
+        anomalies = scan_passive_anomalies(
+            root=root,
+            now=stamp,
+            usage_jsonl=Path(usage_jsonl) if usage_jsonl is not None else None,
+            charge_snapshot=Path(charge_snapshot) if charge_snapshot is not None else None,
+            channels_path=Path(channels_path) if channels_path is not None else None,
+            verdicts_path=Path(verdicts_path) if verdicts_path is not None else None,
+        )
+        if anomalies:
+            by_model: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for item in anomalies:
+                m = _text(item.get("model"))
+                if m:
+                    by_model[m].append(item)
+            rem_state = _read_remediation_state(root)
+            state_dirty = False
+            unavail = Path(unavailable_path) if unavailable_path is not None else None
+            attempted = 0
+            for model, items in by_model.items():
+                # 极端涨价（≥2× 快照标价）先临时拉黑再刷新换池
+                for item in items:
+                    if item.get("blacklist") and _valid_channel_id(item.get("channel_id")):
+                        try:
+                            from .. import a6api_pool_ops_channel_health as _ch_health
+                            _ch_health.record_unavailable_channel(
+                                model,
+                                int(item["channel_id"]),
+                                ttl_s=TEMP_BLACKLIST_TTL_S,
+                                path=unavail,
+                                now=stamp,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                if attempted >= MAX_SYNC_OPT_PER_DRAIN:
+                    break
+                kinds = "+".join(dict.fromkeys(str(i.get("kind") or "anomaly") for i in items))
+                opt_res = _sync_optimize_model(
+                    model,
+                    reason=f"bypass_{kinds}",
+                    root=root,
+                    now=stamp,
+                    force_refresh=True,
+                    rem_state=rem_state,
+                    channels_path=Path(channels_path) if channels_path is not None else None,
+                )
+                sync_optimizations.append(opt_res)
+                if opt_res.get("reason") not in ("cooldown", "apply_disabled"):
+                    attempted += 1
+                    state_dirty = True
+                    _append_investigation_row(root, {
+                        "alert_id": None,
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(stamp)),
+                        "station": "a6api",
+                        "model": model,
+                        "classification": f"bypass_{kinds}",
+                        "anomalies": items,
+                        "remediation": {"action": "bypass_sync_optimized", "sync_optimize": opt_res},
+                        "investigator": "bypass_anomaly_guard",
+                    })
+            if state_dirty:
+                _write_remediation_state(root, rem_state, now=stamp)
+
     remaining = route_alerts.pending_alerts(
         route_alerts.read_jsonl(route_alerts.alerts_path(root)),
         route_alerts.read_jsonl(route_alerts.investigations_path(root)),
@@ -743,12 +1482,18 @@ def drain(*, state_dir: str | Path | None = None, max_jobs: int = DEFAULT_DRAIN_
         deferred_grace_s=DEFERRED_DRAIN_MIN_AGE_S,
     )
     oldest = max((stamp - (route_alerts.alert_ts(row) or stamp) for row in remaining), default=0.0)
-    return {"processed": processed, "pending": len(remaining),
-            "oldest_pending_s": int(oldest), "total_alerts": len(alerts)}
+    return {
+        "processed": processed,
+        "pending": len(remaining),
+        "oldest_pending_s": int(oldest),
+        "total_alerts": len(alerts),
+        "passive_anomalies": len(anomalies),
+        "sync_optimizations": sync_optimizations,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="路由错误即时调查（事件触发，零付费探针）")
+    ap = argparse.ArgumentParser(description="路由错误即时调查与旁路异常同步优化（事件触发，零付费探针）")
     ap.add_argument("--alert-file", default=None,
                     help=f"告警账本（默认 <state>/{route_alerts.ALERTS_NAME}）")
     ap.add_argument("--alert-id", default=None, help="调查指定告警；缺省取最后一行")
@@ -758,22 +1503,48 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-balance", action="store_true", help="跳过余额读数")
     ap.add_argument("--json", action="store_true", help="输出调查结论 JSON")
     ap.add_argument("--drain", action="store_true",
-                    help="兜底消费待调查事件（宿主 60s 节拍）；不指定 --alert-id")
+                    help="兜底消费待调查事件并扫描本地 4 维异常（宿主 60s 节拍）")
+    ap.add_argument("--no-passive-scan", action="store_true",
+                    help="drain 模式跳过本地 usage/账单旁路异常扫描")
+    ap.add_argument("--sync-optimize-model", default=None,
+                    help="直接对指定模型执行一轮单模型增量刷新 + 多账号同步优化")
+    ap.add_argument("--reason", default="manual_sync_optimize",
+                    help="配合 --sync-optimize-model 使用的触发原因")
+    ap.add_argument("--force-refresh", action="store_true",
+                    help="配合 --sync-optimize-model 强制单模型增量刷新市场快照")
     ap.add_argument("--max-jobs", type=int, default=DEFAULT_DRAIN_MAX_JOBS,
                     help=f"drain 单轮最多调查几个（默认 {DEFAULT_DRAIN_MAX_JOBS}）")
     ap.add_argument("--min-age-s", type=float, default=90.0,
                     help="drain 只处理已等过即时 spawn 的告警（秒，默认 90）")
     args = ap.parse_args(argv)
 
+    if args.sync_optimize_model:
+        root = route_alerts.state_dir(args.state_dir)
+        res = _sync_optimize_model(
+            args.sync_optimize_model,
+            reason=args.reason,
+            root=root,
+            now=time.time(),
+            force_refresh=bool(args.force_refresh),
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(f"[sync-opt] model={res.get('model')} ok={res.get('ok')} "
+                  f"refresh={res.get('refresh_reason')} reason={res.get('reason')}")
+        return 0 if res.get("ok") or res.get("reason") in ("cooldown", "apply_disabled") else 1
+
     if args.drain:
         result = drain(state_dir=args.state_dir, max_jobs=args.max_jobs,
                        min_age_s=args.min_age_s, wait_s=args.wait_s,
-                       balance=not args.no_balance)
+                       balance=not args.no_balance,
+                       passive_scan=not args.no_passive_scan)
         if args.json:
             print(json.dumps(result, ensure_ascii=False))
         else:
             print(f"[drain] processed={result['processed']} pending={result['pending']} "
-                  f"oldest={result['oldest_pending_s']}s")
+                  f"oldest={result['oldest_pending_s']}s anomalies={result['passive_anomalies']} "
+                  f"sync_opts={len(result['sync_optimizations'])}")
         return 0
 
     path = Path(args.alert_file) if args.alert_file else route_alerts.alerts_path(args.state_dir)
