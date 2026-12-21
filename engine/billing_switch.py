@@ -1,0 +1,1659 @@
+#!/usr/bin/env python3
+"""billing_switch — BILLGUARD 分层账单防护执行器（零网络）。
+
+switch_fn 把动作落到两种落地面之一（绝不混写）：电路面（`circuits.json`）、
+热 overlay 面（`hot-route.json`）。慢层状态目录解析：
+`MAGPIE_BILLING_STATE_DIR`（relay 同源）> `~/.local/share/magpie/billing-guard`。
+
+- billing guard 不再写 roles.yml / 模板面，也不再支持跨模型 role_swap。
+- `applied = ok ∧ changed ∧ readback_ok`；零编辑/dry_run 不算生效，不占冷却、不进台账。
+- 热 overlay 面前向补偿；删除只走系统废纸篓（禁 unlink/rm）；外部写者已推进到更晚状态时绝不覆盖。
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+try:
+    from . import find_repo_root as _find_repo_root
+except ImportError:
+    def _find_repo_root(start: str | Path | None = None) -> Path:
+        cur = Path(start or __file__).resolve()
+        cur = cur.parent if cur.is_file() else cur
+        for cand in (cur, *cur.parents):
+            if (cand / "profiles" / "components.json").is_file():
+                return cand
+        raise FileNotFoundError(f"未找到仓库根目录（缺少 profiles/components.json），起点: {cur}")
+
+REPO_ROOT = _find_repo_root(__file__)
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from ._host_bridge import get_role_effort_suffixes as _get_role_effort_suffixes  # noqa: E402
+
+ROLE_EFFORT_SUFFIXES = _get_role_effort_suffixes()
+FALLBACK_REL = "profiles/omp/billing-route-fallback.json"
+MODELS_REL = "profiles/omp/models.yml"
+
+SWITCH_KINDS = ("station_swap", "breaker")
+# 第三落地面：热 overlay（`surface="hot_route"` → 只写 state_dir/hot-route.json）
+OVERLAY_SURFACE = "hot_route"
+OVERLAY_MODE = "overlay"
+# 慢层电路状态面（relay 请求 seam 的只读输入；慢层唯一写者就是本模块/runner）
+CIRCUITS_NAME = "circuits.json"
+CIRCUITS_SCHEMA_VERSION = 2
+# 与 relay circuits.mjs 的 defaultBillingStateDir 同一开关（两进程必须看同一份状态）
+STATE_DIR_ENV = "MAGPIE_BILLING_STATE_DIR"
+STATE_DIR_REL = (".local", "share", "magpie", "billing-guard")
+BREAKER_SCOPES = ("channel", "supplier", "model", "station", "global")
+A6API_STATION = "a6api"
+PRICE_CIRCUIT_TTL_S = 600.0
+HOLD_CIRCUIT_TTL_S = 3600.0
+PRICE_REASON_HINTS = ("price", "drift", "cost")
+FUND_REASON_HINTS = ("runway", "balance", "insufficient", "debt", "quota",
+                     "budget")
+DEFAULT_POLICY = {
+    "cross_model_allow": {"task": ["glm-5.3", "deepseek-v4.1-flash-1017", "glm-5.3-flash"]},
+    "price_evidence_ttl_s": 86400,
+    "balance_ttl_s": 7200,
+}
+# 候选语义：equivalent=wire 等价（同 id 或已登记别名）；variant=异模型/带日期变体
+CANDIDATE_SEMANTICS = ("equivalent", "variant")
+# 绑定定位辅助仅保留只读解析工具；roles.yml 模板写入已删除。
+from .switch_roles import (
+    EFFORT_SUFFIXES,
+    LOCATOR_KINDS,
+    SwitchError,
+    _split_value,
+    _split_ref,
+    _norm_effort,
+    _locator_parts,
+    _roles_scan,
+)
+
+
+def _norm_policy(raw) -> dict:
+    """policy 缺项回默认（计划 §4.1）：只认已登记键，类型错 → 明示失败不猜值。"""
+    out = dict(DEFAULT_POLICY)
+    out["cross_model_allow"] = {k: list(v) for k, v in DEFAULT_POLICY["cross_model_allow"].items()}
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        raise SwitchError("回退表 policy 非对象: {0!r}".format(raw))
+    for key in ("price_evidence_ttl_s", "balance_ttl_s", "circuit_price_ttl_s",
+                "circuit_hold_ttl_s", "circuit_fund_ttl_s"):
+        if key not in raw:
+            continue
+        val = raw[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+            raise SwitchError("回退表 policy.{0} 非法: {1!r}".format(key, val))
+        out[key] = int(val)
+    if "cross_model_allow" in raw:
+        allow = raw["cross_model_allow"]
+        if not isinstance(allow, dict):
+            raise SwitchError("回退表 policy.cross_model_allow 非对象: {0!r}".format(allow))
+        table = {}
+        for role, models in allow.items():
+            if not isinstance(models, list) or not all(isinstance(m, str) and m for m in models):
+                raise SwitchError(
+                    "回退表 policy.cross_model_allow[{0!r}] 非模型名列表: {1!r}".format(role, models))
+            table[str(role)] = list(models)
+        out["cross_model_allow"] = table
+    if "cross_model_roles" in raw:
+        # 与 billing_autopilot.layer_policy 同口径：声明了就以声明为准（空表 = 显式关闭）。
+        # 注意：该键只是**加载/外显契约**（gate/autopilot 的冷路径 L3 用），热 overlay 面
+        # 不再消费它——热 overlay 只接受 role="*"，任何具体 role 条目零写入失败。
+        roles = raw["cross_model_roles"]
+        if not isinstance(roles, (list, tuple)) or not all(
+                isinstance(r, str) and r.strip() for r in roles):
+            raise SwitchError("回退表 policy.cross_model_roles 非角色名列表: {0!r}".format(roles))
+        out["cross_model_roles"] = [r.strip() for r in roles]
+    # 其余键（未来扩展/人工注记）忽略：加载器只暴露已登记契约键
+    return out
+
+def load_fallback(path=None) -> dict:
+    """读 BILLGUARD 路由回退表（profiles/omp/billing-route-fallback.json）。"""
+    p = Path(path) if path is not None else REPO_ROOT / FALLBACK_REL
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise SwitchError("回退表不可读: {0}（{1}）".format(p, exc)) from exc
+    except ValueError as exc:
+        raise SwitchError("回退表非法 JSON: {0}（{1}）".format(p, exc)) from exc
+    if not isinstance(data, dict):
+        raise SwitchError("回退表顶层非对象: {0}".format(p))
+    raw_version = data.get("schema_version")
+    version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else 1
+    stations = data.get("stations")
+    staged = {}
+    if isinstance(stations, dict):
+        for sid, decl in stations.items():
+            if not isinstance(decl, dict):
+                raise SwitchError("回退表 stations[{0!r}] 非对象: {1!r}".format(sid, decl))
+            provider_ids = decl.get("provider_ids") or []
+            aliases = decl.get("aliases") or {}
+            if not isinstance(provider_ids, list) or not all(isinstance(x, str) for x in provider_ids):
+                raise SwitchError("回退表 stations[{0!r}].provider_ids 非法".format(sid))
+            if not isinstance(aliases, dict):
+                raise SwitchError("回退表 stations[{0!r}].aliases 非对象".format(sid))
+            clean_aliases = {}
+            for req_model, wires in aliases.items():
+                if not isinstance(wires, list) or not all(isinstance(x, str) and x for x in wires):
+                    raise SwitchError(
+                        "回退表 stations[{0!r}].aliases[{1!r}] 非 wire 列表".format(sid, req_model))
+                clean_aliases[str(req_model)] = list(wires)
+            staged[str(sid).lower()] = {
+                "provider_ids": list(provider_ids),
+                "aliases": clean_aliases,
+                "global_breakable": decl.get("global_breakable") is True,
+            }
+    roles = data.get("roles")
+    models = data.get("models")
+    denylist = {"stations": [], "suppliers": [], "channels": []}
+    if "denylist" in data:
+        raw_denylist = data["denylist"]
+        if not isinstance(raw_denylist, dict) or set(raw_denylist) - set(denylist):
+            raise SwitchError("回退表 denylist 须为 stations/suppliers/channels 对象")
+        for key in denylist:
+            values = raw_denylist.get(key, [])
+            if not isinstance(values, list):
+                raise SwitchError("回退表 denylist.{0} 非列表: {1!r}".format(key, values))
+            for value in values:
+                valid = (isinstance(value, int) and not isinstance(value, bool)
+                         and value > 0) if key == "channels" else (
+                             isinstance(value, str) and bool(value.strip()))
+                if not valid:
+                    raise SwitchError("回退表 denylist.{0} 非法值: {1!r}".format(key, value))
+            denylist[key] = list(values)
+    return {
+        "schema_version": version,
+        "migrated_from_v1": version < 2,
+        "roles": roles if isinstance(roles, dict) else {},
+        "models": models if isinstance(models, dict) else {},
+        "stations": staged,
+        "policy": _norm_policy(data.get("policy")),
+        "denylist": denylist,
+        "path": str(p),
+    }
+
+def _default_state_dir() -> Path:
+    """慢层状态目录：MAGPIE_BILLING_STATE_DIR（relay 同源）> ~/.local/share/magpie/billing-guard。"""
+    override = os.environ.get(STATE_DIR_ENV)
+    if override:
+        return Path(override).expanduser()
+    return Path.home().joinpath(*STATE_DIR_REL)
+
+def circuits_path(state_dir=None) -> Path:
+    """circuits.json 绝对路径（state_dir 可注入，测试零触碰真实 HOME）。"""
+    base = Path(state_dir).expanduser() if state_dir else _default_state_dir()
+    return base / CIRCUITS_NAME
+
+def _iso(ts: float) -> str:
+    """epoch 秒 → UTC ISO8601（秒级；relay Date.parse 可解析，跨时区稳定）。"""
+    return datetime.datetime.fromtimestamp(float(ts), datetime.timezone.utc).isoformat(
+        timespec="seconds")
+
+def _parse_time(value):
+    """ISO8601 / epoch（秒或毫秒）→ epoch 秒；非法 → None（不猜时间）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num / 1000.0 if num > 1e12 else num
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+def _nz(value):
+    """None/空串 → None；其余 → str（电路身份字段归一）。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+def _circuit_key(entry: dict) -> tuple:
+    """电路条目身份键：scope + 目标（契约 §5 的 entries 唯一性口径）。"""
+    channels = entry.get("channel_ids") or []
+    return (
+        str(entry.get("scope") or "").lower(),
+        _nz(entry.get("station_id")),
+        _nz(entry.get("provider_id")),
+        _nz(entry.get("model")),
+        _nz(entry.get("supplier_id")),
+        tuple(int(c) for c in channels if isinstance(c, int) and not isinstance(c, bool)),
+    )
+
+def _load_circuits(path: Path):
+    """circuits.json → dict；不存在 → None；损坏/形态非法 → SwitchError（禁止静默覆盖）。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SwitchError("circuits 不可读: {0}（{1}）".format(path, exc)) from exc
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        raise SwitchError(
+            "circuits 损坏（非法 JSON），拒绝覆盖已生效熔断: {0}".format(path)) from exc
+    if not isinstance(doc, dict):
+        raise SwitchError("circuits 顶层非对象: {0}".format(path))
+    if doc.get("schema_version") != CIRCUITS_SCHEMA_VERSION:
+        raise SwitchError("circuits schema_version 非 {0}: {1!r}".format(
+            CIRCUITS_SCHEMA_VERSION, doc.get("schema_version")))
+    revision = doc.get("revision")
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        raise SwitchError("circuits revision 非法: {0!r}".format(revision))
+    entries = doc.get("entries")
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise SwitchError("circuits entries 非法（须为对象列表）: {0}".format(path))
+    return doc
+
+def _atomic_write_json(path: Path, doc: dict, mode: int = 0o600) -> None:
+    """原子写 JSON：同目录 tmp（0600）→ os.replace；读者只会看到完整旧档或新档。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("{0}.tmp.{1}".format(path.name, os.getpid()))
+    try:
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+def _circuit_descriptor(entry: dict) -> dict:
+    """电路条目的 revert 描述（before.edits / revert 输入同形；kind=circuit 区分模板面）。"""
+    desc = {
+        "kind": "circuit",
+        "scope": str(entry.get("scope") or "").lower(),
+        "station_id": _nz(entry.get("station_id")),
+        "provider_id": _nz(entry.get("provider_id")),
+        "model": _nz(entry.get("model")),
+        "supplier_id": _nz(entry.get("supplier_id")),
+        "channel_ids": [c for c in (entry.get("channel_ids") or []) if isinstance(c, int)],
+        "state": _nz(entry.get("state")),
+        "reason": _nz(entry.get("reason")),
+        "evidence_ref": _nz(entry.get("evidence_ref")),
+        "expires_at": entry.get("expires_at"),
+    }
+    return desc
+
+def _is_price_reason(reason: str) -> bool:
+    """价差类理由（计划 §3.6：这类电路 10min 到期退 unverified_release）。"""
+    low = str(reason or "").lower()
+    return any(hint in low for hint in PRICE_REASON_HINTS)
+
+def _is_fund_reason(reason: str) -> bool:
+    """资金/额度类理由：同站新鲜正余额可提前 release，否则有界 TTL 后走 F11 观察。"""
+    low = str(reason or "").lower()
+    return any(hint in low for hint in FUND_REASON_HINTS)
+
+def _hold_circuit_ttl_s(policy: dict) -> float:
+    """非价格/非资金电路的保持期：policy 显式声明优先，缺省 HOLD_CIRCUIT_TTL_S。"""
+    raw = (policy or {}).get("circuit_hold_ttl_s")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return float(raw)
+    return HOLD_CIRCUIT_TTL_S
+
+def _price_circuit_ttl_s(policy: dict) -> float:
+    """价差电路 TTL：policy 显式声明优先，缺省 600s。"""
+    raw = (policy or {}).get("circuit_price_ttl_s")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return float(raw)
+    return PRICE_CIRCUIT_TTL_S
+
+FUND_CIRCUIT_TTL_S = 6 * 3600
+
+def _fund_circuit_ttl_s(policy: dict) -> float:
+    """资金类电路的有界保持期：不是「不到期」，否则一次误判 = 永久 429。"""
+    raw = (policy or {}).get("circuit_fund_ttl_s")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return float(raw)
+    return FUND_CIRCUIT_TTL_S
+
+def _circuit_expiry(spec: dict, policy: dict, now_ts: float, reason: str):
+    """expires_at 推导：action 显式 expires_at > action ttl_s > policy（价差类）> 不到期。"""
+    raw = spec.get("expires_at")
+    if raw not in (None, ""):
+        ts = _parse_time(raw)
+        if ts is None:
+            raise SwitchError("breaker expires_at 非法: {0!r}".format(raw))
+        return _iso(ts)
+    ttl = spec.get("ttl_s", spec.get("ttl"))
+    if ttl not in (None, ""):
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
+            raise SwitchError("breaker ttl_s 非法: {0!r}".format(ttl))
+        return _iso(now_ts + float(ttl))
+    if _is_price_reason(reason):
+        return _iso(now_ts + _price_circuit_ttl_s(policy))
+    if _is_fund_reason(reason):
+        return _iso(now_ts + _fund_circuit_ttl_s(policy))
+    return _iso(now_ts + _hold_circuit_ttl_s(policy))
+
+def _plan_circuits(path: Path, wanted: list[dict], *, now_ts: float):
+    """读 → 合并（同 scope+目标覆盖，同证据 open 幂等）→ 新档；**不写任何文件**。"""
+    prev = _load_circuits(path)
+    prev_revision = int(prev["revision"]) if prev else 0
+    entries = [dict(e) for e in (prev["entries"] if prev else [])]
+    changed = False
+    notes: list[str] = []
+    for entry in wanted:
+        key = _circuit_key(entry)
+        idx = next((i for i, e in enumerate(entries) if _circuit_key(e) == key), None)
+        label = _circuit_label(entry)
+        if idx is None:
+            entries.append(entry)
+            changed = True
+            notes.append("{0}：新增 open 电路".format(label))
+            continue
+        old = entries[idx]
+        if _same_open(old, entry, now_ts):
+            notes.append("{0}：已 open 且证据未变（幂等，不涨 revision）".format(label))
+            continue
+        entries[idx] = entry
+        changed = True
+        notes.append("{0}：{1} → open（覆盖同目标条目）".format(label, old.get("state") or "无"))
+    return {
+        "path": path,
+        "changed": changed,
+        "revision": prev_revision + 1 if changed else prev_revision,
+        "prev_revision": prev_revision,
+        "entries": entries,
+        "prev_entries": [dict(e) for e in (prev["entries"] if prev else [])],
+        "notes": notes,
+    }
+
+def _same_open(old: dict, new: dict, now_ts: float) -> bool:
+    """同目标条目是否已是「同一证据的生效 open」（幂等判据：不续期、不涨 revision）。"""
+    if str(old.get("state") or "").lower() != "open":
+        return False
+    if _nz(old.get("reason")) != _nz(new.get("reason")):
+        return False
+    if _nz(old.get("evidence_ref")) != _nz(new.get("evidence_ref")):
+        return False
+    expires = _parse_time(old.get("expires_at"))
+    new_expires = _parse_time(new.get("expires_at"))
+    if expires is None and new_expires is not None:
+        return False
+    return expires is None or expires > now_ts
+
+def _circuit_label(entry: dict) -> str:
+    """人读标签（journal/steps 用）：scope + 目标身份。"""
+    scope = str(entry.get("scope") or "").lower()
+    parts = [scope]
+    for field in ("station_id", "provider_id", "supplier_id", "model"):
+        val = _nz(entry.get(field))
+        if val is not None:
+            parts.append("{0}={1}".format(field, val))
+    channels = entry.get("channel_ids") or []
+    if channels:
+        parts.append("channel_ids={0}".format(list(channels)))
+    return " ".join(parts)
+
+def _apply_circuits(plan: dict, now_ts: float) -> None:
+    """落盘（仅在 plan["changed"] 时调用）；写完同进程读回断言。"""
+    doc = {
+        "schema_version": CIRCUITS_SCHEMA_VERSION,
+        "revision": plan["revision"],
+        "written_at": _iso(now_ts),
+        "entries": plan["entries"],
+    }
+    _atomic_write_json(plan["path"], doc)
+    _readback_circuits(plan)
+
+def _readback_circuits(plan: dict) -> list[str]:
+    """读回断言：revision 与每个目标条目的 state/reason 已落地，否则 SwitchError。"""
+    doc = _load_circuits(plan["path"])
+    if doc is None:
+        raise SwitchError("读回失败：circuits.json 未写出（{0}）".format(plan["path"]))
+    if doc["revision"] != plan["revision"]:
+        raise SwitchError("读回失败：circuits revision={0}，期望 {1}".format(
+            doc["revision"], plan["revision"]))
+    index = {_circuit_key(e): e for e in doc["entries"]}
+    problems = []
+    for want in plan["entries"]:
+        got = index.get(_circuit_key(want))
+        if got is None:
+            problems.append("{0}: 条目不在地".format(_circuit_label(want)))
+            continue
+        if str(got.get("state") or "").lower() != str(want.get("state") or "").lower():
+            problems.append("{0}: state={1}，期望 {2}".format(
+                _circuit_label(want), got.get("state"), want.get("state")))
+        elif _nz(got.get("reason")) != _nz(want.get("reason")):
+            problems.append("{0}: reason 未落地".format(_circuit_label(want)))
+    if problems:
+        raise SwitchError("电路读回断言失败：" + "; ".join(problems))
+    return ["读回 OK：circuits revision={0}（{1} 条）".format(doc["revision"], len(doc["entries"]))]
+
+def _plan_circuit_release(path: Path, targets: list[dict], *, now_ts: float):
+    """breaker revert：同 scope+目标置 state=released（保留历史条目，零模板写）。"""
+    prev = _load_circuits(path)
+    prev_revision = int(prev["revision"]) if prev else 0
+    entries = [dict(e) for e in (prev["entries"] if prev else [])]
+    changed = False
+    notes: list[str] = []
+    released: list[dict] = []
+    for target in targets:
+        key = _circuit_key(target)
+        idx = next((i for i, e in enumerate(entries) if _circuit_key(e) == key), None)
+        label = _circuit_label(target)
+        if idx is None:
+            notes.append("{0}：无对应电路条目（无需解除）".format(label))
+            continue
+        old = entries[idx]
+        if str(old.get("state") or "").lower() == "released":
+            notes.append("{0}：已是 released（幂等）".format(label))
+            continue
+        updated = dict(old)
+        updated["state"] = "released"
+        updated["released_at"] = _iso(now_ts)
+        entries[idx] = updated
+        released.append(updated)
+        changed = True
+        notes.append("{0}：open → released（保留历史条目）".format(label))
+    return {
+        "path": path,
+        "changed": changed,
+        "revision": prev_revision + 1 if changed else prev_revision,
+        "prev_revision": prev_revision,
+        "entries": entries,
+        "prev_entries": [dict(e) for e in (prev["entries"] if prev else [])],
+        "notes": notes,
+        "released": released,
+    }
+
+# roles.yml 模板写入已删除：billing guard 只保留只读绑定定位（switch_roles 解析）。
+
+def _provider_models(repo_root: Path) -> dict:
+    """models.yml + magpie/providers.json → {provider: {model_id}}（缺文件 → SwitchError）。"""
+    from ._host_bridge import get_native_providers, yaml_safe_load
+
+    np_mod = get_native_providers()
+    if np_mod is None:
+        raise SwitchError("缺少宿主 native_providers 模块")
+    extract_native_omp_blocks = np_mod.extract_native_omp_blocks
+    load_native_providers_doc = np_mod.load_native_providers_doc
+    safe_load = yaml_safe_load
+
+    path = repo_root / MODELS_REL
+    try:
+        data = safe_load(path.read_text(encoding="utf-8")) or {}
+    except OSError as exc:
+        raise SwitchError("models.yml 不可读: {0}（{1}）".format(path, exc)) from exc
+    provs = data.get("providers") if isinstance(data, dict) else None
+    if not isinstance(provs, dict):
+        raise SwitchError("models.yml 无 providers 块: {0}".format(path))
+    merged = dict(provs)
+    try:
+        native_blocks = extract_native_omp_blocks(load_native_providers_doc(repo_root))
+        for k, v in native_blocks.items():
+            merged.setdefault(k, v)
+    except (OSError, ValueError) as exc:
+        print(f"billing_switch: 忽略原生 providers.json 合并异常: {exc}", file=sys.stderr)
+    out: dict[str, set[str]] = {}
+    for name, blk in merged.items():
+        ids = set()
+        for m in (blk or {}).get("models") or []:
+            if isinstance(m, dict) and m.get("id"):
+                ids.add(str(m["id"]))
+        out[str(name)] = ids
+    return out
+
+def _env_base(env: str) -> str:
+    """composite env（如 home-online-gui）→ 模板定位用的 base 段（home）。"""
+    return str(env).split("-")[0].split("[")[0]
+
+def _config_files(repo_root: Path, env: str) -> list[Path]:
+    """只读定位 roles.yml 集中表（billing guard 不再写此文件）。"""
+    from ._host_bridge import get_roles_relpath
+
+    ROLES_RELPATH = get_roles_relpath()
+
+    path = Path(repo_root) / ROLES_RELPATH
+    if not path.is_file():
+        raise SwitchError("找不到角色路由集中表: {0}（env={1} 的 base）。".format(
+            ROLES_RELPATH, env))
+    return [path]
+
+def _effective_bindings(repo_root: Path, env: str) -> dict:
+    """有效角色绑定（**只读**）：load_role_routes 合并 common + envs.<base>。"""
+    from ._host_bridge import get_role_routes_error_type, load_role_routes
+
+    RoleRoutesError = get_role_routes_error_type()
+
+    try:
+        return dict(load_role_routes(Path(repo_root), _env_base(env)))
+    except RoleRoutesError as exc:
+        raise SwitchError("roles.yml 绑定读取失败: {0}".format(exc)) from exc
+    except OSError as exc:
+        raise SwitchError("roles.yml 不可读: {0}".format(exc)) from exc
+
+def _iter_bindings(repo_root: Path, env: str):
+    """yield (path, rel, binding)：有效绑定只读投影（**唯一读取面** = roles.yml 集中表，"""
+    path = _config_files(repo_root, env)[0]
+    rel = path.relative_to(Path(repo_root)).as_posix()
+    text = path.read_text(encoding="utf-8")
+    scan = _roles_scan(text.splitlines())
+    base = _env_base(env)
+    env_locs = scan["envs"].get(base, {})
+    common_locs = scan["common"]
+    for locator, value in sorted(_effective_bindings(repo_root, env).items()):
+        kind, name, parent = _locator_parts(locator)
+        provider, model, effort = _split_ref(value)
+        if locator in env_locs:
+            line, inherited = env_locs[locator], False
+        else:
+            line, inherited = common_locs.get(locator, -1), True
+        yield path, rel, {
+            "line": line, "indent": 0, "indent_str": "", "key": locator,
+            "kind": kind, "name": name, "parent": parent,
+            "value": value, "comment": "",
+            "provider": provider, "model": model, "effort": effort,
+            "path": path, "rel": rel, "writable": False,
+            "env_base": base, "inherited": inherited,
+        }
+
+def _default_live_config_dir(home: Path | None = None, xdg: str | None = None) -> Path:
+    """Magpie live 配置目录（与 `magpie_service.prepare_service_home` 同口径）。"""
+    base_home = Path(home) if home is not None else Path(os.path.expanduser("~"))
+    token = xdg if xdg is not None else (os.environ.get("XDG_CONFIG_HOME") or "")
+    base = Path(token) if token and os.path.isabs(token) else base_home / ".config"
+    return base / "magpie"
+
+def _resolve_env(env) -> str:
+    """env 缺省 → 上次 setup 记录的 env（不得猜测；**完整模式**原样返回）。"""
+    if env:
+        return str(env)
+    try:
+        from ._host_bridge import last_setup_env
+
+        resolved = str(last_setup_env() or "")
+    except Exception:  # noqa: BLE001 — 记录缺失/坏格式都按「未知」处理
+        resolved = ""
+    if not resolved:
+        raise SwitchError("env 未指定且读不到上次 setup 的 env（禁止猜测写错环境）")
+    return resolved
+
+def _operator_uid(provider: str) -> str:
+    """provider 块 → 运营商 uid（**单一口径**：复用 magpie_projection 的命名铁律）。"""
+    from ._host_bridge import get_magpie_projection
+
+    mp_mod = get_magpie_projection()
+    if mp_mod is None:
+        return str(provider).strip().lower()
+    uid = mp_mod._operator_uid
+
+    return uid(str(provider))
+
+def _gateway_model_key(provider: str, model: str) -> str:
+    """目标 → 网关模型键（`<uid>/<模型段末段裸名>`，与投影 `_canonical_names` 同契约）。"""
+    from ._host_bridge import get_magpie_projection
+
+    mp_mod = get_magpie_projection()
+    if mp_mod is None:
+        raise SwitchError("缺少宿主 magpie_projection 模块")
+    SUBSCRIPTION_UPSTREAM_IDS = mp_mod.SUBSCRIPTION_UPSTREAM_IDS
+    uid = mp_mod._operator_uid
+
+    provider = str(provider)
+    upstream = SUBSCRIPTION_UPSTREAM_IDS.get(provider) or uid(provider)
+    return "{0}/{1}".format(upstream, str(model).rsplit("/", 1)[-1])
+
+def _station_registry(repo_root: Path, fallback: dict, provider_models: dict | None = None) -> dict:
+    """station_id → {provider_ids, aliases, global_breakable}。"""
+    if provider_models is None:
+        provider_models = _provider_models(repo_root)
+    by_provider = {provider: _operator_uid(provider) for provider in provider_models}
+    reg: dict[str, dict] = {}
+    for provider, sid in by_provider.items():
+        reg.setdefault(sid, {"provider_ids": [], "aliases": {}, "global_breakable": False})
+        reg[sid]["provider_ids"].append(provider)
+    for sid, decl in (fallback.get("stations") or {}).items():
+        sid = str(sid).lower()
+        station = reg.setdefault(sid, {"provider_ids": [], "aliases": {}, "global_breakable": False})
+        for provider in decl.get("provider_ids") or []:
+            provider = str(provider)
+            owner = by_provider.get(provider)
+            if owner is None:
+                raise SwitchError(
+                    "回退表 stations[{0}].provider_ids 含 models.yml 未登记 provider: {1!r}".format(
+                        sid, provider))
+            if owner != sid:
+                raise SwitchError(
+                    "回退表 stations[{0}].provider_ids 与 models.yml 运营商分组不一致: "
+                    "{1} 属 {2}".format(sid, provider, owner))
+            if provider not in station["provider_ids"]:
+                station["provider_ids"].append(provider)
+        station["aliases"] = dict(decl.get("aliases") or {})
+        station["global_breakable"] = bool(decl.get("global_breakable"))
+    for station in reg.values():
+        station["provider_ids"].sort()
+    return reg
+
+def _match_station(raw, stations: dict):
+    """站名归一（大小写不敏感）→ station_id；未登记 → None（不猜）。"""
+    name = _nz(raw)
+    if name is None:
+        return None
+    low = name.lower()
+    return low if low in stations else None
+
+def _station_of(provider, stations: dict):
+    """provider 块 → station_id；未登记 → None。"""
+    for sid, decl in stations.items():
+        if str(provider) in decl["provider_ids"]:
+            return sid
+    return None
+
+def _resolve_provider_id(raw, stations: dict, provider_models: dict):
+    """provider 身份归一 → models.yml 块名；缺省 → None；不可解析的形态 → SwitchError。"""
+    name = _nz(raw)
+    if name is None:
+        return None
+    if name in provider_models:
+        return name
+    sid = _match_station(name, stations)
+    if sid is not None:
+        providers = list(stations[sid]["provider_ids"])
+        if len(providers) == 1:
+            return providers[0]
+        raise SwitchError("provider_id {0!r} 是 station {1!r}（含 {2} 个 provider 块: {3}），"
+                          "需给出 models.yml 块名".format(
+                              name, sid, len(providers), ", ".join(sorted(providers))))
+    for provider in provider_models:
+        if str(provider).lower() == name.lower():
+            return str(provider)
+    raise SwitchError("未知 provider_id {0!r}（models.yml 未登记该块，也不是唯一 provider 的 "
+                      "station uid）".format(name))
+
+def _wire_equivalent(provider: str, model: str, current_model: str, stations: dict) -> bool:
+    """wire 等价：同 id，或 stations[..].aliases[当前模型] 里**已登记**的明确别名。"""
+    if str(model) == str(current_model):
+        return True
+    sid = _station_of(provider, stations)
+    if sid is None:
+        return False
+    aliases = stations[sid].get("aliases") or {}
+    return str(model) in {str(a) for a in (aliases.get(str(current_model)) or [])}
+
+def _breaker_target(spec: dict, stations: dict, provider_models: dict) -> dict:
+    """breaker spec → 精确电路目标；缺字段/身份不可证 → SwitchError（零写入）。"""
+    scope = str(spec.get("scope") or "").strip().lower()
+    if scope not in BREAKER_SCOPES:
+        raise SwitchError("未知 breaker scope {0!r}（{1}）".format(scope, list(BREAKER_SCOPES)))
+    provider = _resolve_provider_id(spec.get("provider_id"), stations, provider_models)
+    owner = _station_of(provider, stations) if provider is not None else None
+    raw_station = _nz(spec.get("station_id"))
+    if raw_station is None and scope == "station":
+        raw_station = _nz(spec.get("supplier"))  # gate 旧形态：站名放在 supplier 位
+    station = _match_station(raw_station, stations) if raw_station is not None else None
+    if raw_station is not None and station is None:
+        raise SwitchError("未知 station {0!r}（models.yml/回退表 stations 均未登记；"
+                          "数字 supplier id 不是站身份）".format(raw_station))
+    if owner is not None:  # provider 归属即站身份（provider_id 也接受 station uid）
+        if station is not None and station != owner:
+            raise SwitchError("provider {0!r} 属 station {1!r}，与给定 station {2!r} 不符".format(
+                provider, owner, station))
+        station = owner
+    target = {"scope": scope, "station_id": station, "provider_id": None, "model": None,
+              "supplier_id": None, "channel_ids": [], "allow": []}
+    if scope == "station":
+        if station is None:
+            raise SwitchError("breaker scope=station 需 station_id（operator uid，如 a6api）")
+        return target
+    if scope == "model":
+        model = str(spec.get("model") or "").strip()
+        if not model:
+            raise SwitchError("breaker scope=model 需 model（模型级电路必须精确到模型）")
+        if provider is None:
+            raise SwitchError("breaker scope=model 需 provider_id（模型级电路必须精确到 provider）")
+        wire = _nz(spec.get("wire_model"))
+        if wire is not None:
+            if wire not in provider_models[provider]:
+                raise SwitchError("{0}: wire_model {1!r} 未在 models.yml 登记（禁止编造目标）".format(
+                    provider, wire))
+            tail, _, last = wire.rpartition("/")
+            if wire != model and last != model:
+                raise SwitchError("{0}: wire_model {1!r} 与请求面模型 {2!r} 无末段等价".format(
+                    provider, wire, model))
+        elif model not in provider_models[provider]:
+            raise SwitchError("{0}: models.yml 未登记模型 {1!r}（禁止编造目标）".format(provider, model))
+        target.update(station_id=station, provider_id=provider, model=model)
+        return target
+    if scope in ("channel", "supplier"):
+        if station != A6API_STATION:
+            raise SwitchError("breaker scope={0} 仅支持 A6API（只有本地快照能关联 "
+                              "channel/supplier）".format(scope))
+        target["station_id"] = A6API_STATION
+        supplier = _nz(spec.get("supplier_id", spec.get("supplier")))
+        if scope == "channel":
+            channels = spec.get("channel_ids")
+            if not isinstance(channels, list) or not channels:
+                raise SwitchError("breaker scope=channel 需非空 channel_ids")
+            if not all(isinstance(c, int) and not isinstance(c, bool) for c in channels):
+                raise SwitchError("breaker channel_ids 须为整数列表: {0!r}".format(channels))
+            target["channel_ids"] = list(channels)
+        if supplier is None:
+            raise SwitchError("breaker scope={0} 需 supplier_id".format(scope))
+        target["supplier_id"] = supplier
+        return target
+    allow = spec.get("allow")
+    if not allow:
+        allow = spec.get("allowlist")
+    allow_list = [str(x) for x in allow] if isinstance(allow, list) and allow else []
+    if station is not None and stations[station].get("global_breakable") is not True:
+        raise SwitchError("station {0!r} 未声明 global_breakable（回退表 stations 默认 false，"
+                          "不得擅自扩大 global 熔断面）".format(station))
+    if not allow_list:
+        if station is None:
+            raise SwitchError("breaker scope=global 需显式 allowlist 或可 global_breakable 的 station")
+        allow_list = ["station:{0}".format(station)]
+    target.update(station_id=station, allow=allow_list)
+    return target
+
+def _default_evidence_ref(target: dict) -> str:
+    """身份证据引用（与 gate `_ladder_action` 的 evidence_ref 同格式）。"""
+    scope = target["scope"]
+    if scope == "station":
+        return "supplier:{0}".format(target["station_id"])
+    if scope == "model":
+        return "model:{0}".format(target["model"])
+    if scope == "channel":
+        return "channel:{0}".format(",".join(str(c) for c in target["channel_ids"]))
+    if scope == "supplier":
+        return "supplier:{0}".format(target["supplier_id"])
+    return "global"
+
+def _circuit_entry(target: dict, spec: dict, policy: dict, now_ts: float) -> dict:
+    """精确目标 → circuits.json 条目（契约 §5；只写慢层，不碰 cache 快照）。"""
+    reason = str(spec.get("reason") or "").strip()
+    if not reason:
+        raise SwitchError("breaker action 缺 reason（电路必须带可审计理由）")
+    evidence = str(spec.get("evidence_ref") or "").strip() or _default_evidence_ref(target)
+    entry = {
+        "scope": target["scope"],
+        "station_id": target["station_id"],
+        "provider_id": target["provider_id"],
+        "model": target["model"],
+        "state": "open",
+        "reason": reason,
+        "evidence_ref": evidence,
+        "opened_at": _iso(now_ts),
+        "expires_at": _circuit_expiry(spec, policy, now_ts, reason),
+    }
+    if target["scope"] in ("channel", "supplier"):
+        entry["supplier_id"] = target["supplier_id"]
+        entry["channel_ids"] = list(target["channel_ids"])
+    if target["scope"] == "global":
+        entry["allow"] = list(target["allow"])
+    return entry
+
+def _describe_target(entries: list[dict], target: dict) -> dict:
+    """目标在给定 entries 里的条目描述；缺失 → state=None 的空描述（revert 可识别）。"""
+    key = _circuit_key(target)
+    for entry in entries:
+        if _circuit_key(entry) == key:
+            return _circuit_descriptor(entry)
+    desc = _circuit_descriptor(target)
+    desc["state"] = None
+    return desc
+
+def _circuit_surface(kind: str, mode: str, plan: dict, targets: list[dict]) -> dict:
+    """电路面计划（before/after 带 revision 与 kind=circuit 描述，供 revert 直接消费）。"""
+    scope = str(targets[0].get("scope") or "").lower() if targets else None
+    before = {"kind": kind, "env": None, "scope": scope, "mode": mode, "surface": "circuits",
+              "revision": plan["prev_revision"],
+              "edits": [_describe_target(plan["prev_entries"], t) for t in targets]}
+    after = {"kind": kind, "env": None, "scope": scope, "mode": mode, "surface": "circuits",
+             "revision": plan["revision"],
+             "edits": [_describe_target(plan["entries"], t) for t in targets]}
+    return {"kind": kind, "env": None, "scope": scope, "mode": mode, "surface": "circuits",
+            "edits": [], "circuit_targets": list(targets), "circuits": plan,
+            "notes": plan["notes"], "before": before, "after": after}
+
+def _plan_breaker(repo_root: Path, spec: dict, fallback: dict, *, state_dir=None,
+                  now_ts: float):
+    """breaker → 原子发布 circuits.json 的计划（零模板写、零 setup、零网络）。"""
+    provider_models = _provider_models(repo_root)
+    stations = _station_registry(repo_root, fallback, provider_models)
+    target = _breaker_target(spec, stations, provider_models)
+    entry = _circuit_entry(target, spec, fallback.get("policy") or {}, now_ts)
+    plan = _plan_circuits(circuits_path(state_dir), [entry], now_ts=now_ts)
+    return _circuit_surface("breaker", "switch", plan, [entry])
+
+def _overlay_target(entry) -> dict:
+    """overlay 条目的目标身份（before/after 快照的 `target`；与模板面 target 同观感）。"""
+    entry = entry if isinstance(entry, dict) else {}
+    fallbacks = []
+    raw = entry.get("fallback_targets")
+    for child in raw if isinstance(raw, list) else []:
+        child = child if isinstance(child, dict) else {}
+        fallbacks.append({"station_id": child.get("target_station"),
+                          "provider_id": child.get("target_provider"),
+                          "model": child.get("target_model"),
+                          "wire_model": child.get("target_wire")})
+    return {"carrier": entry.get("carrier"), "source_model": entry.get("source_model"),
+            "role": entry.get("role"),
+            "station_id": entry.get("target_station"),
+            "provider_id": entry.get("target_provider"),
+            "model": entry.get("target_model"), "wire_model": entry.get("target_wire"),
+            "canonical_model": entry.get("canonical_model"),
+            "fallbacks": fallbacks}
+
+def _overlay_signature(entries) -> str:
+    """overlay 条目集合的规范文本（幂等判据 + 发布后逐字段自证）。"""
+    from . import hot_route
+
+    items = [hot_route.normalize_entry(entry) for entry in entries or []
+             if isinstance(entry, dict)]
+    items.sort(key=lambda e: tuple(str(e.get(name) or "") for name in hot_route.KEY_FIELDS))
+    return json.dumps(items, sort_keys=True, ensure_ascii=False, default=str)
+
+def _overlay_state(path: Path) -> dict:
+    """读 overlay 档现状（**原始字节** + 解析结果；只读，不修复也不写）。"""
+    state = {"exists": False, "raw": None, "doc": None, "revision": None, "entries": None,
+             "error": None}
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return state
+    except OSError as exc:
+        state["exists"] = True
+        state["error"] = "不可读（{0}: {1}）".format(type(exc).__name__, exc)
+        return state
+    state["exists"] = True
+    state["raw"] = raw
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        state["error"] = "非法 JSON（{0}: {1}）".format(type(exc).__name__, exc)
+        return state
+    if not isinstance(doc, dict):
+        state["error"] = "顶层非对象"
+        return state
+    revision = doc.get("revision")
+    entries = doc.get("entries")
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        state["error"] = "revision 非法（{0!r}）".format(revision)
+        return state
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        state["error"] = "entries 非法（须为对象列表）"
+        return state
+    state["doc"] = doc
+    state["revision"] = revision
+    state["entries"] = entries
+    return state
+
+_CREDENTIAL_HEADERS = ("authorization", "x-api-key", "api-key", "x-goog-api-key")
+
+def _protocol_family(defn: dict) -> str:
+    """relay manifest 的模型定义 → 协议族（与 provider.mjs `pathFitsRoute`/`npmOf` 同判据面）。"""
+    fmt = str(defn.get("format") or "")
+    if fmt == "claude-code":
+        return "claude-code"
+    if fmt == "gemini-key":
+        return "gemini-key"
+    npm = str(defn.get("npm") or "")
+    if npm == "@ai-sdk/anthropic":
+        return "anthropic-messages"
+    if npm == "@ai-sdk/google":
+        return "gemini-key"
+    return "native"
+
+def _manifest_model(manifest: dict, names) -> tuple[str, dict] | None:
+    """在 manifest 里按「出向 id 优先，其次 manifest 键」定位模型 → (key, def)。"""
+    models = (manifest or {}).get("models")
+    models = models if isinstance(models, dict) else {}
+    wanted = [str(n) for n in names if n]
+    for key, defn in models.items():
+        if not isinstance(defn, dict):
+            continue
+        ident = str(defn.get("id") or "")
+        if ident and ident in wanted:
+            return key, defn
+    for key, defn in models.items():
+        if isinstance(defn, dict) and key in wanted:
+            return key, defn
+    for key, defn in models.items():
+        if isinstance(defn, dict) and str(defn.get("id") or "") == "" and key in wanted:
+            return key, defn
+    return None
+
+def _overlay_entry_problems(repo_root: Path, env: str, index, entry: dict,
+                            fallback: dict, stations: dict,
+                            provider_models: dict, *, label: str | None = None
+                            ) -> tuple[list[str], list[str]]:
+    """发布前逐条目标可达性读回（**零网络**）→ (steps, problems)。"""
+    steps: list[str] = []
+    problems: list[str] = []
+    label = label or "overlay_entries[{0}]".format(index)
+    carrier = str(entry.get("carrier") or "").strip()
+    source_model = str(entry.get("source_model") or "").strip()
+    station = str(entry.get("target_station") or "").strip()
+    provider_raw = str(entry.get("target_provider") or "").strip()
+    model = str(entry.get("target_model") or "").strip()
+    wire = str(entry.get("target_wire") or model).strip()
+    canonical = str(entry.get("canonical_model") or "").strip()
+    if not station or not provider_raw or not model:
+        return steps, ["{0}: target_station/target_provider/target_model 缺项".format(label)]
+    dirs = [d for d in _generated_dir(repo_root, env) if (d / "routes.json").is_file()]
+    if not dirs:
+        return steps, ["{0}: 找不到 setup 产物（magpie/generated/{1}/routes.json），"
+                       "无法证明目标可达".format(label, env)]
+    gen_dir = dirs[0]
+    projected = _generated_plugin_uids(gen_dir)
+    if station not in projected:
+        return steps, ["{0}: 目标站 {1} 未按 relay 插件投影（generated/{2}/plugins/），"
+                       "relay 读不到目标 manifest".format(label, station, env)]
+    target_manifest = _load_json(gen_dir / "plugins" / station / "manifest.json")
+    if not isinstance(target_manifest, dict) or not isinstance(
+            target_manifest.get("models"), dict):
+        return steps, ["{0}: 目标 manifest 缺失/坏档（{1}）".format(
+            label, gen_dir / "plugins" / station / "manifest.json")]
+    # 目录名只是路径；relay 实际用的是 manifest.id（`built.manifest.id` = 目标身份）。
+    # 两者不一致 ⇒ 热改派落到「我以为的站」以外的块（凭据/价格/记账全错），必须发布前判红。
+    target_id = str(target_manifest.get("id") or "").strip()
+    if target_id != station:
+        return steps, ["{0}: 目标 manifest.id {1!r} ≠ 目标站 {2!r}"
+                       "（relay 会按 manifest.id 认身份，热改派将落到非目标站）".format(
+                           label, target_id, station)]
+    target_models = target_manifest["models"]
+    # relay 的出向名是 def.id，**不是** manifest 键：entry.target_wire 必须逐字等于 def.id，
+    # 否则 relay 侧 `target_model_missing` 静默退回源路由（publish+readback 全绿但永不生效）。
+    # 决策面给的 wire 若只是键名/模型名而 def.id 不同 → 这里**改写**成解析出的 def.id 并外显。
+    target_seg = None
+    target_def = None
+    for key, defn in target_models.items():
+        if isinstance(defn, dict) and str(defn.get("id") or "") == wire:
+            target_seg, target_def = key, defn
+            break
+    if target_def is None:
+        for key, defn in target_models.items():
+            if not isinstance(defn, dict):
+                continue
+            if key in (model, wire) or str(defn.get("id") or "") == model:
+                resolved = str(defn.get("id") or "").strip()
+                if not resolved:
+                    break
+                target_seg, target_def = key, defn
+                steps.append("目标 wire 解析：{0!r} → def.id={1!r}（manifest 键 {2!r}）".format(
+                    wire, resolved, key))
+                entry["target_wire"] = resolved
+                wire = resolved
+                break
+    if target_def is None:
+        return steps, ["{0}: 目标 manifest 不含模型 {1}（wire={2}，实得 {3}）".format(
+            label, model, wire, sorted(target_models)[:8])]
+    steps.append("目标 manifest OK：{0} 含 {1}（wire={2}）".format(station, model, wire))
+
+    try:
+        provider = _resolve_provider_id(provider_raw, stations, provider_models)
+    except SwitchError as exc:
+        return steps, ["{0}: {1}".format(label, exc)]
+    if model not in provider_models.get(provider, set()):
+        return steps, ["{0}: target 未登记——models.yml 的 {1} 不提供模型 {2!r}".format(
+            label, provider, model)]
+    if not _wire_equivalent(provider, wire, model, stations):
+        return steps, ["{0}: wire {1!r} 不是 {2}/{3} 的已登记别名（stations[].aliases）".format(
+            label, wire, provider, model)]
+    steps.append("目标登记 OK：{0}/{1}（wire={2}）".format(provider, model, wire))
+
+    conn = target_def.get("conn") if isinstance(target_def.get("conn"), dict) else {}
+    headers = conn.get("headers") if isinstance(conn.get("headers"), dict) else {}
+    has_key = isinstance(conn.get("key"), str) and conn.get("key").strip() != ""
+    has_header = any(str(name).lower() in _CREDENTIAL_HEADERS for name in headers)
+    if not (has_key or has_header):
+        return steps, ["{0}: 目标模型 {1} 的 manifest 定义没有自有凭据"
+                       "（conn.key / 凭据头皆缺）——relay 会判 target_credential_missing".format(
+                           label, wire)]
+    steps.append("目标凭据 OK：{0}/{1} 自带凭据".format(station, wire))
+
+    # 协议族：目标不得是 gemini-key；同模型换站要求与源模型同族（路径互通）
+    target_family = _protocol_family(target_def)
+    if target_family == "gemini-key":
+        return steps, ["{0}: 目标是 gemini-key 协议（模型名在路径里），relay 必定拒绝".format(
+            label)]
+    src_station = _match_station(carrier, stations)
+    if src_station is None:
+        problems.append("{0}: carrier {1!r} 不是已登记 station（源身份不可证）".format(
+            label, carrier))
+    src_manifest = None
+    if src_station and src_station in projected:
+        # 源 manifest 的目录名是**插件 uid**（station id），不是条目里的展示名（A6API）。
+        src_manifest = _load_json(gen_dir / "plugins" / src_station / "manifest.json")
+    if isinstance(src_manifest, dict):
+        src_found = _manifest_model(src_manifest, (source_model,))
+        if src_found is None:
+            problems.append("{0}: 源 carrier manifest 不含 source_model {1!r}"
+                            "（relay 不会命中该 overlay 条目 → 发布即 no-op）".format(
+                                label, source_model))
+        else:
+            src_seg, src_def = src_found
+            src_family = _protocol_family(src_def)
+            if src_family != target_family:
+                problems.append("{0}: 协议族不互通（源 {1} vs 目标 {2}）".format(
+                    label, src_family, target_family))
+            declared = str(src_def.get("canonical_model") or src_seg).strip()
+            # 双端 canonical 实比（条目只能是 role="*"）：源模型解析出的 canonical 必须与
+            # 条目、目标 manifest 解析出的 canonical 三者逐字相等——relay 侧就是按这三串
+            # 判同模型的，任何一环不同都只会静默退回源路由。
+            target_canonical = str(target_def.get("canonical_model") or target_seg).strip()
+            if declared != canonical:
+                problems.append(
+                    "{0}: 源模型 canonical 必须与条目逐字相等（源 {1!r} ≠ 条目 "
+                    "{2!r}）".format(label, declared, canonical))
+            elif target_canonical != declared:
+                problems.append(
+                    "{0}: 目标 canonical {1!r} ≠ 源 canonical {2!r}"
+                    "（relay 会判不同模型 → 不命中）".format(
+                        label, target_canonical, declared))
+            # 能力兼容（同模型换站不得比源更窄）：上限/工具/图片 —— 目标更窄会把请求打成
+            # 上游 400（relay 的 pathFitsRoute 只看协议面，看不到这些）。
+            src_limit = src_def.get("limit") if isinstance(src_def.get("limit"), dict) else {}
+            tgt_limit = (target_def.get("limit")
+                         if isinstance(target_def.get("limit"), dict) else {})
+            for key in ("context", "output"):
+                src_cap = src_limit.get(key)
+                tgt_cap = tgt_limit.get(key)
+                if isinstance(src_cap, (int, float)) and isinstance(tgt_cap, (int, float)) \
+                        and not isinstance(src_cap, bool) and not isinstance(tgt_cap, bool) \
+                        and tgt_cap < src_cap:
+                    problems.append("{0}: 目标 {1} 上限 {2} < 源 {3}（能力更窄）".format(
+                        label, key, tgt_cap, src_cap))
+            if src_def.get("tool_call") is True and target_def.get("tool_call") is False:
+                problems.append("{0}: 目标不支持 tool_call（源支持）".format(label))
+            src_mod = (src_def.get("modalities") or {}).get("input") \
+                if isinstance(src_def.get("modalities"), dict) else None
+            tgt_mod = (target_def.get("modalities") or {}).get("input") \
+                if isinstance(target_def.get("modalities"), dict) else None
+            if isinstance(src_mod, list) and isinstance(tgt_mod, list):
+                missing = [m for m in src_mod if m not in tgt_mod]
+                if missing:
+                    problems.append("{0}: 目标缺输入模态 {1}".format(label, missing))
+            steps.append("源 manifest OK：{0} 含 {1}（族 {2}）".format(
+                src_station, source_model, src_family))
+    elif src_station is not None:
+        problems.append("{0}: 源 carrier {1} 未按 relay 插件投影（overlay 永远命中不了）".format(
+            label, src_station))
+
+    # 身份闭环（条目只能是同模型 role="*"）：目标 wire 必须登记在**源站**块的别名里
+    # （同名除外），否则换路后 served 会被算成源站 unknown → 自造 identity mismatch。
+    if src_station is not None and wire != source_model:
+        aliases = (stations[src_station].get("aliases") or {})
+        registered = {str(a) for a in (aliases.get(source_model) or [])}
+        if wire not in registered:
+            problems.append(
+                "{0}: 身份闭环缺登记——stations[{1}].aliases[{2}] 不含 wire {3!r}"
+                "（overlay 换路后 served 会被算成源站 unknown → 自造 identity mismatch）".format(
+                    label, src_station, source_model, wire))
+        else:
+            steps.append("身份闭环 OK：{0}.aliases[{1}] ∋ {2}".format(
+                src_station, source_model, wire))
+    return steps, problems
+
+def _plan_overlay(spec: dict, fallback: dict, *, repo_root: Path, env: str,
+                  state_dir=None, now_ts: float):
+    """热 overlay 面 → 只发布 state_dir/hot-route.json 的计划（零模板写、零 setup、零电路）。"""
+    from . import hot_route
+
+    raw = spec.get("overlay_entries")
+    if not isinstance(raw, list) or not raw:
+        raise SwitchError("surface={0} 需 overlay_entries 非空条目列表（当前 {1!r}）".format(
+            OVERLAY_SURFACE, raw))
+    kind = str(spec.get("kind") or "").strip()
+    if not kind:
+        raise SwitchError("surface={0} 需 kind（审计标签：本次热 overlay 的动作种类）".format(
+            OVERLAY_SURFACE))
+    problems: list[str] = []
+    for idx, entry in enumerate(raw):
+        problems.extend("overlay_entries[{0}]: {1}".format(idx, problem)
+                        for problem in hot_route.validate_entry(entry))
+    # 身份键唯一是发布契约的第一不变量（hot_route.publish 也会拒，但计划面必须先拦：
+    # 重复键的动作连 before/after 快照都不成立，且不该先付目标读回的代价）。
+    seen_keys: dict[tuple, int] = {}
+    for idx, entry in enumerate(raw):
+        key = hot_route.entry_key(entry)
+        if key in seen_keys:
+            problems.append(
+                "overlay_entries[{0}]: 身份键重复 {1!r}（与 overlay_entries[{2}] 相同；"
+                "(carrier, source_model, role) 必须唯一）".format(idx, key, seen_keys[key]))
+            continue
+        seen_keys[key] = idx
+    if problems:
+        raise SwitchError("hot overlay 条目非法（零写入）：{0}".format("；".join(problems)))
+
+    # 浅拷贝条目 + 深拷贝备用子项：解析目标 def.id 时会就地改写 target_wire（主目标改写
+    # 条目副本本身，备用改写子项），绝不能把调用方 spec 里的对象改掉。
+    entries = []
+    for entry in raw:
+        item = dict(entry)
+        children = item.get("fallback_targets")
+        if isinstance(children, list):
+            item["fallback_targets"] = [dict(child) if isinstance(child, dict) else child
+                                        for child in children]
+        entries.append(item)
+    try:
+        stations = _station_registry(repo_root, fallback)
+        provider_models = _provider_models(repo_root)
+    except (SwitchError, OSError) as exc:
+        raise SwitchError("hot overlay 目标读回不可用（零写入）：{0}: {1}".format(
+            type(exc).__name__, exc)) from None
+    steps: list[str] = []
+    for idx, entry in enumerate(entries):
+        entry_steps, entry_problems = _overlay_entry_problems(
+            repo_root, env, idx, entry, fallback, stations, provider_models)
+        steps.extend(entry_steps)
+        problems.extend(entry_problems)
+        children = entry.get("fallback_targets")
+        for j, child in enumerate(children if isinstance(children, list) else []):
+            if not isinstance(child, dict):
+                continue   # 形状问题已由 hot_route.validate_entry 判红
+            child_label = "overlay_entries[{0}].fallback_targets[{1}]".format(idx, j)
+            probe = {name: value for name, value in entry.items()
+                     if name != "fallback_targets"}
+            probe.update({name: child[name] for name in child
+                          if name in ("target_station", "target_provider",
+                                      "target_model", "target_wire")})
+            child_steps, child_problems = _overlay_entry_problems(
+                repo_root, env, None, probe, fallback, stations, provider_models,
+                label=child_label)
+            resolved_wire = probe.get("target_wire")
+            if isinstance(resolved_wire, str) and resolved_wire.strip():
+                child["target_wire"] = resolved_wire.strip()
+            steps.extend("{0}: {1}".format(child_label, step) for step in child_steps)
+            problems.extend(child_problems)
+    if problems:
+        raise SwitchError("hot overlay 目标不可达（零写入）：{0}".format("；".join(problems)))
+    # wire 可能已被解析改写（seg/模型名 → manifest def.id）：发布前按终态再校验一遍契约，
+    # 绝不让「解析后的条目」绕过 hot_route 的字段/身份规则。
+    for idx, entry in enumerate(entries):
+        problems.extend("overlay_entries[{0}]（解析后）: {1}".format(idx, problem)
+                        for problem in hot_route.validate_entry(entry))
+    if problems:
+        raise SwitchError("hot overlay 条目非法（零写入）：{0}".format("；".join(problems)))
+    # 按落盘形态规范化（去空白、丢空 fallback_targets）：published doc / before-after 快照 /
+    # 幂等签名三处必须看同一份文本，否则带空白的 spec 会在快照里显示成「另一个目标」。
+    entries = [hot_route.normalize_entry(entry) for entry in entries]
+
+    loaded = hot_route.load(state_dir)
+    before_entries = hot_route.active_entries(loaded["doc"], now=now_ts)
+    # 但**旧档里已不合契约的条目必须被剔除**（典型：契约收紧前发布的具体 role 条目）：
+    # 原样保留等于把已被拒绝的条目重新写回去，发布成功就成了「偷偷续命」。
+    fresh_keys = {hot_route.entry_key(entry): idx for idx, entry in enumerate(entries)}
+    merged: list[dict] = []
+    replaced: list[dict] = []
+    dropped: list[tuple[dict, list[str]]] = []
+    duplicates: list[dict] = []
+    kept_keys: set[tuple] = set()
+    for old in before_entries:
+        key = hot_route.entry_key(old)
+        if key in fresh_keys:
+            replaced.append(old)
+            continue
+        stale = hot_route.validate_entry(old)
+        if stale:
+            dropped.append((old, stale))
+            continue
+        if key in kept_keys:
+            duplicates.append(old)
+            continue
+        kept_keys.add(key)
+        merged.append(dict(old))
+    merged.extend(entries)
+    # 热 overlay 不按 scope 归类（relay 命中键是 carrier+source_model+role），只有调用方
+    # 显式给出才记录，绝不从一个条目反推电路 scope。
+    scope = str(spec.get("scope") or "").strip().lower() or None
+
+    notes = ["hot overlay：{0} 条新条目 → {1}（合并后 {2} 条；零模板写、零 setup、零电路）"
+             .format(len(entries), hot_route.overlay_path(state_dir), len(merged))]
+    if replaced:
+        notes.append("同身份键替换 {0} 条（{1}）".format(
+            len(replaced), ", ".join("{0}/{1}/{2}".format(
+                e.get("carrier"), e.get("source_model"), e.get("role"))
+                for e in replaced)))
+    if dropped:
+        # 旧档里已不合契约的条目被剔除（不外显就等于静默续命）
+        notes.append("剔除 {0} 条不合契约的现存条目（{1}）".format(
+            len(dropped), "；".join("{0}/{1}/{2}: {3}".format(
+                e.get("carrier"), e.get("source_model"), e.get("role"),
+                "；".join(problems)) for e, problems in dropped)))
+    if duplicates:
+        # 外显去重：静默丢掉一条现存条目 = 悄悄把别人的换路撤销而不留证据
+        notes.append("去重 {0} 条重复身份键的现存条目（保留首条，relay 首命中语义；{1}）".format(
+            len(duplicates), ", ".join("{0}/{1}/{2}".format(
+                e.get("carrier"), e.get("source_model"), e.get("role"))
+                for e in duplicates)))
+    if not loaded["ok"] and Path(loaded["path"]).exists():
+        notes.append("现有 overlay 不可用（{0}）：按 revision 从 1 重新发布".format(
+            loaded["error"]))
+    notes.extend(steps)
+    for entry in entries:
+        notes.append("overlay {0}/{1} role=* → {2}/{3}/{4}{5}（同模型热 overlay）".format(
+            entry.get("carrier"), entry.get("source_model"),
+            entry.get("target_station"), entry.get("target_provider"),
+            entry.get("target_model"),
+            "" if entry.get("target_wire") == entry.get("target_model")
+            else " wire={0}".format(entry.get("target_wire"))))
+        for child in entry.get("fallback_targets") or []:
+            if not isinstance(child, dict):
+                continue
+            notes.append("overlay 备用 {0}/{1} → {2}/{3}/{4}{5}（同模型次选）".format(
+                entry.get("carrier"), entry.get("source_model"),
+                child.get("target_station"), child.get("target_provider"),
+                child.get("target_model"),
+                "" if child.get("target_wire") == child.get("target_model")
+                else " wire={0}".format(child.get("target_wire"))))
+
+    before = {"kind": kind, "env": env or None, "scope": scope, "mode": OVERLAY_MODE,
+              "surface": OVERLAY_SURFACE,
+              "target": _overlay_target(before_entries[0]) if before_entries else None,
+              "entries": before_entries}
+    after = {"kind": kind, "env": env or None, "scope": scope, "mode": OVERLAY_MODE,
+             "surface": OVERLAY_SURFACE, "target": _overlay_target(entries[0]),
+             "entries": merged}
+    return {"kind": kind, "env": env or None, "scope": scope, "mode": OVERLAY_MODE,
+            "surface": OVERLAY_SURFACE, "entries": merged,
+            "edits": [], "circuit_targets": [], "circuits": None, "notes": notes,
+            "before": before, "after": after}
+
+def _plan_revert(repo_root: Path, env_in, spec: dict, *, state_dir=None, now_ts: float):
+    """回滚面：仅 circuit revert（roles.yml 模板回滚已删除）。"""
+    entries = spec.get("revert")
+    if not isinstance(entries, list) or not entries:
+        raise SwitchError("revert spec 缺 revert 编辑清单（无可回滚目标）")
+    circuits: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise SwitchError("revert 编辑项形态错误: {0!r}".format(entry))
+        if str(entry.get("kind") or "") != "circuit":
+            raise SwitchError("roles.yml 模板面回滚已删除（只支持 circuit revert）")
+        circuits.append(entry)
+    kind = str(spec.get("kind") or "revert")
+    plan = _plan_circuit_release(circuits_path(state_dir), circuits, now_ts=now_ts)
+    return _circuit_surface(kind, "revert", plan, circuits)
+
+def _plan_switch(repo_root: Path, env_in, spec: dict, *, state_dir=None, now_ts: float):
+    """spec → 计划（**不写任何文件**）；仅支持 circuits / hot_route 落地面。
+
+    模板面（roles.yml）与 role_swap 已删除：billing guard 不再修改角色模型配置。
+    """
+    spec = spec or {}
+    kind = str(spec.get("kind") or "")
+    if spec.get("revert"):
+        return _plan_revert(repo_root, env_in, spec, state_dir=state_dir, now_ts=now_ts)
+    if str(spec.get("surface") or "") == OVERLAY_SURFACE:
+        # 热 overlay 面在 kind 分派**之前**收口：它不是模板动作（kind 只作审计标签），
+        # 绝不落到任何角色配置写入路径。
+        return _plan_overlay(spec, load_fallback(repo_root / FALLBACK_REL),
+                             repo_root=repo_root,
+                             env=_resolve_env(str(env_in) if env_in else None),
+                             state_dir=state_dir, now_ts=now_ts)
+    if kind == "role_swap":
+        raise SwitchError("role_swap 已删除：billing guard 不再修改角色模型配置")
+    if kind not in SWITCH_KINDS:
+        raise SwitchError("未知 switch kind {0!r}（支持 {1}）".format(kind, list(SWITCH_KINDS)))
+    fallback = load_fallback(repo_root / FALLBACK_REL)
+    if kind == "breaker":
+        return _plan_breaker(repo_root, spec, fallback, state_dir=state_dir, now_ts=now_ts)
+    raise SwitchError("station_swap 模板面已删除：只支持 surface=hot_route 热 overlay")
+
+def _load_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+def _generated_dir(repo_root: Path, env: str) -> list[Path]:
+    """setup 产物候选目录（env 全名优先，其次 env_base）。"""
+    bases = [env]
+    base = _env_base(env)
+    if base and base != env:
+        bases.append(base)
+    return [repo_root / "magpie" / "generated" / b for b in bases]
+
+def _generated_plugin_uids(gen_dir: Path) -> set[str]:
+    """generated 目录里**已投影为 relay 插件**的 carrier uid 集合。"""
+    uids: set[str] = set()
+    doc = _load_json(gen_dir / "plugins.json")
+    entries = doc.get("plugins") if isinstance(doc, dict) else None
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        options = entry.get("options") if isinstance(entry.get("options"), dict) else {}
+        for raw in (options.get("manifest"), entry.get("spec")):
+            text = str(raw or "").replace("\\", "/").rstrip("/")
+            if not text:
+                continue
+            if text.endswith("/manifest.json"):
+                text = text[: -len("/manifest.json")]
+            marker = "/plugins/"
+            if marker in text:
+                tail = text.split(marker, 1)[1].split("/", 1)[0]
+                if tail:
+                    uids.add(tail)
+    plugins_dir = gen_dir / "plugins"
+    if plugins_dir.is_dir():
+        for child in plugins_dir.iterdir():
+            if child.is_dir():
+                uids.add(child.name)
+    return uids
+
+def _trash_command() -> str | None:
+    """可用废纸篓命令（与 `billing_autopilot.TRASH_COMMANDS` **同一候选序**）。"""
+    from .billing_autopilot import TRASH_COMMANDS
+
+    for candidate in TRASH_COMMANDS:
+        if os.path.isabs(candidate):
+            if os.path.exists(candidate):
+                return candidate
+            continue   # 绝对路径候选不存在时继续往后找（Linux 无 /usr/bin/trash）
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+def _trash_state_file(path: Path) -> str | None:
+    """把失败发布/不再需要的状态档移入系统废纸篓（删除红线：绝不 `rm`/`unlink`）。"""
+    path = Path(path)
+    command = _trash_command()
+    if command is None:
+        return "no_trash_cli（无可用 trash 命令，档保留未删）"
+    try:
+        proc = subprocess.run([command, str(path)], capture_output=True, text=True,
+                              check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "{0}: {1}".format(type(exc).__name__, exc)
+    if proc.returncode != 0:
+        detail = ((proc.stderr or "") or (proc.stdout or "")).strip()[-200:]
+        return "{0} rc={1}: {2}".format(Path(command).name, proc.returncode, detail)
+    if path.exists():
+        return "{0} rc=0 但 {1} 仍在原处".format(Path(command).name, path.name)
+    return None
+
+def _overlay_restore(path: Path, prior: dict, *, planned_entries, published_rev,
+                     state_dir, now_ts: float, steps: list[str], trash=None
+                     ) -> tuple[bool, str | None]:
+    """热 overlay 读回未通过后的**前态恢复**（本模块侧 fail-closed；零网络、零模板写）。"""
+    from . import hot_route
+
+    current = _overlay_state(path)
+    prior_raw = prior.get("raw")
+    if not current["exists"] and prior_raw is None:
+        steps.append("overlay 前态恢复：磁盘无档（与发布前一致），无需动作")
+        return True, None
+    if prior_raw is not None and current["raw"] == prior_raw:
+        steps.append("overlay 前态恢复：磁盘仍是发布前字节（本次未落地），无需动作")
+        return True, None
+    if not current["exists"]:
+        steps.append("overlay 前态恢复：发布后的档已不在磁盘（外部删除），不重建也不覆盖")
+        return True, None
+    cur_rev = current["revision"]
+    if cur_rev is not None and published_rev is not None and cur_rev > published_rev:
+        reason = "并发写者已推进 revision（本次 {0} → 现值 {1}），不覆盖更新状态".format(
+            published_rev, cur_rev)
+        steps.append("overlay 前态未恢复：" + reason)
+        return False, reason
+    if cur_rev is not None and _overlay_signature(current["entries"]) != \
+            _overlay_signature(planned_entries):
+        reason = "现档内容与本次计划不同（外部写者），不覆盖"
+        steps.append("overlay 前态未恢复：" + reason)
+        return False, reason
+    if prior.get("doc") is not None:
+        keep: list[dict] = []
+        seen: set[tuple] = set()
+        skipped: list[str] = []
+        for entry in prior["entries"]:
+            problems = hot_route.validate_entry(entry)
+            if problems:
+                skipped.append("{0}/{1}/{2}: {3}".format(
+                    entry.get("carrier"), entry.get("source_model"), entry.get("role"),
+                    "；".join(problems)))
+                continue
+            key = hot_route.entry_key(entry)
+            if key in seen:
+                skipped.append("{0}/{1}/{2}: 身份键重复".format(
+                    entry.get("carrier"), entry.get("source_model"), entry.get("role")))
+                continue
+            seen.add(key)
+            keep.append(entry)
+        try:
+            repub = hot_route.publish(keep, state_dir=state_dir, now=now_ts)
+        except Exception as exc:  # noqa: BLE001 — 恢复面兜底：异常一律按恢复失败外显
+            repub = {"ok": False, "readback_ok": False,
+                     "errors": ["{0}: {1}".format(type(exc).__name__, exc)]}
+        if not repub.get("ok") or not repub.get("readback_ok"):
+            reason = "前向补偿发布失败：{0}".format(
+                "；".join(repub.get("errors") or []) or "unknown")
+            steps.append("overlay 前态恢复失败：" + reason)
+            return False, reason
+        back = _overlay_state(path)
+        if _overlay_signature(back["entries"] or []) != _overlay_signature(keep):
+            reason = "读回条目与重发的前态不符（可能被并发覆盖）"
+            steps.append("overlay 前态恢复失败：" + reason)
+            return False, reason
+        steps.append("overlay 前态已恢复：revision {0} 重新发布 {1} 条前态条目{2}".format(
+            repub.get("revision"), len(keep),
+            "" if not skipped else "（{0} 条不可重发的前态条目已剔除：{1}）".format(
+                len(skipped), "；".join(skipped))))
+        return True, None
+    mover = trash if trash is not None else _trash_state_file
+    trashed = True
+    try:
+        error = mover(path)
+    except FileNotFoundError:   # 档已不在（外部删除）→ 与恢复目标一致，但不算「已移入」
+        error, trashed = None, False
+    except (OSError, subprocess.SubprocessError) as exc:
+        error = "{0}: {1}".format(type(exc).__name__, exc)
+    if error:
+        reason = "本次落地的 {0} 未能移入废纸篓（{1}）；档保留在原处".format(path.name, error)
+        steps.append("overlay 前态恢复失败：" + reason)
+        return False, reason
+    if _overlay_state(path)["exists"]:
+        reason = "本次落地的 {0} 仍存在".format(path.name)
+        steps.append("overlay 前态恢复失败：" + reason)
+        return False, reason
+    steps.append("overlay 前态已恢复：发布前无可用前态（{0}）→ {1}（relay 视为无 overlay，"
+                 "回到源路由）".format(
+                     prior.get("error") or "无档",
+                     "本次落地的 {0} 已移入废纸篓".format(path.name) if trashed
+                     else "本次落地的 {0} 已不在磁盘".format(path.name)))
+    return True, None
+
+def make_switch_fn(repo_root=None, env=None, run_setup=True, dry_run=False, *,
+                   extra_env=None, python=None, timeout=600, state_dir=None, now=None,
+                   live_config_dir=None, consumer_models_path=None, readback_skip=(),
+                   trash=None):
+    """生产 switch_fn 工厂（零网络；模板面改模板+setup+读回，电路面只写 circuits.json，"""
+    root = Path(repo_root).resolve() if repo_root else REPO_ROOT
+    py = str(python or sys.executable)
+    child_env = dict(extra_env or {})
+    env_in = str(env) if env else None
+    sdir = str(state_dir) if state_dir else None
+    home_dir = Path(child_env.get("HOME") or os.environ.get("HOME")
+                    or os.path.expanduser("~"))
+    live_dir = (Path(live_config_dir) if live_config_dir else
+                _default_live_config_dir(home_dir, child_env.get("XDG_CONFIG_HOME")))
+    consumer_models = (Path(consumer_models_path) if consumer_models_path
+                       else home_dir / ".omp" / "agent" / "models.yml")
+    skip_readback = tuple(str(s) for s in (readback_skip or ()))
+
+    def _result(ok, steps, error, before, after, *, changed=False, readback_ok=False):
+        """统一返回（三件套同源）：`applied = ok ∧ changed ∧ readback_ok`。"""
+        return {"ok": bool(ok), "steps": steps, "error": error,
+                "before": before, "after": after,
+                "changed": bool(changed), "readback_ok": bool(readback_ok),
+                "applied": bool(ok and changed and readback_ok)}
+
+    def switch_fn(spec):
+        steps: list[str] = []
+        now_ts = float(now) if now is not None else time.time()
+        try:
+            plan = _plan_switch(root, env_in, spec, state_dir=sdir, now_ts=now_ts)
+        except SwitchError as exc:
+            return _result(False, steps, str(exc), None, None)
+        except Exception as exc:  # noqa: BLE001 — 执行面兜底：任何异常落 ok=False
+            return _result(False, steps,
+                           "{0}: {1}".format(type(exc).__name__, exc), None, None)
+
+        before, after = plan["before"], plan["after"]
+        steps.extend(plan["notes"])
+        if plan["surface"] == "circuits":
+            return _run_circuits(plan, steps, before, after, now_ts, dry_run)
+        if plan["surface"] == OVERLAY_SURFACE:
+            return _run_overlay(plan, steps, before, after, now_ts, dry_run)
+        return _result(False, steps, "模板写入已删除：billing guard 不再改 roles.yml", before, after)
+
+    def _run_circuits(plan, steps, before, after, now_ts, dry_run):
+        """电路面：只写 circuits.json（零模板写、零 setup、零网络）。"""
+        circ = plan["circuits"]
+        if not circ["changed"]:
+            steps.append("已是目标态：零写入（circuits revision 不变，不记 applied）")
+            return _result(True, steps, None, before, after)
+        if dry_run:
+            steps.append("dry_run：仅计划（circuits {0} 条变更、revision {1}→{2}，"
+                         "零写入、零 setup）".format(len(circ["entries"]),
+                                                     circ["prev_revision"], circ["revision"]))
+            return _result(True, steps, None, before, after)
+        try:
+            _apply_circuits(circ, now_ts)
+        except (SwitchError, OSError) as exc:
+            msg = str(exc) if isinstance(exc, SwitchError) else "circuits 写入失败: {0}".format(exc)
+            # 已尝试写入（可能部分落地/读回未过）→ changed=True 供审计，applied 恒 False。
+            return _result(False, steps, msg, before, after, changed=True)
+        steps.append("circuits 已发布：revision {0}（{1} 条条目，{2}）".format(
+            circ["revision"], len(circ["entries"]), circ["path"]))
+        return _result(True, steps, None, before, after, changed=True, readback_ok=True)
+
+    def _run_overlay(plan, steps, before, after, now_ts, dry_run):
+        """热 overlay 面：只发布 state_dir/hot-route.json（零模板写、零 setup、零电路）。"""
+        from . import hot_route
+
+        entries = plan["entries"]
+        if _overlay_signature(entries) == _overlay_signature(before.get("entries") or []):
+            steps.append("已是目标态：零写入（overlay 条目未变，revision 不变，不记 applied）")
+            return _result(True, steps, None, before, after)
+        if dry_run:
+            steps.append("dry_run：仅计划（overlay {0} 条条目，零写入、零 setup）".format(
+                len(entries)))
+            return _result(True, steps, None, before, after)
+        # state_dir=None 时由 hot_route 自己解析默认目录（与 relay 同源，含
+        # BILLING_GUARD_STATE_DIR）；执行器绝不另解析一份，否则 relay 读不到。
+        path = hot_route.overlay_path(sdir)
+        prior = _overlay_state(path)
+
+        def _fail(error, published_rev):
+            """失败收口：先恢复前态，再落 ok=False/changed=False（不占成功冷却）。"""
+            restored, reason = _overlay_restore(path, prior, planned_entries=entries,
+                                                published_rev=published_rev,
+                                                state_dir=sdir, now_ts=now_ts,
+                                                steps=steps, trash=trash)
+            if not restored:
+                error = "{0}（前态恢复失败：{1}；须人工核对 {2}）".format(
+                    error, reason or "原因未明", path)
+            return _result(False, steps, error, before, after)
+
+        try:
+            pub = hot_route.publish(entries, state_dir=sdir, now=now_ts)
+        except Exception as exc:  # noqa: BLE001 — 发布面兜底：异常一律 ok=False
+            return _fail("hot_route publish failed: {0}: {1}".format(
+                type(exc).__name__, exc), None)
+        if not pub.get("ok") or not pub.get("readback_ok"):
+            detail = "；".join(pub.get("errors") or []) or "unknown"
+            # 读回没通过 = 没证据证明 relay 真能按新 overlay 路由 → 恢复前态后落
+            # changed=False（不占成功冷却、不进执行台账）。
+            return _fail("hot_route publish failed: {0}".format(detail), pub.get("revision"))
+        # 发布面自身的读回只比 revision/条数/身份键（不算 payload）。overlay 是**合并**
+        # 发布：同键不同目标的并发写/手工 revision_source 能让身份键序列一致而内容不同 →
+        # 这里再逐字段自证一次（payload 签名必须等于计划里的合并结果），否则不算 applied。
+        back = hot_route.active_entries(hot_route.load(sdir)["doc"], now=now_ts)
+        if _overlay_signature(back) != _overlay_signature(entries):
+            return _fail("hot-route 内容读回不一致：发布后的条目与计划不逐字段相同"
+                         "（可能被并发发布覆盖）", pub.get("revision"))
+        steps.append("hot-route 已发布 revision={0}（{1} 条条目，{2}）".format(
+            pub["revision"], len(entries), pub["path"]))
+        return _result(True, steps, None, before, after, changed=True,
+                       readback_ok=pub["readback_ok"])
+
+    return switch_fn
+
+def _cli_locator(raw: str) -> dict:
+    """`role:<name>` / `agent:<parent>:<name>` → role_locator（坏形态 → SwitchError）。"""
+    parts = [p for p in str(raw).split(":")]
+    if len(parts) < 2 or parts[0] not in LOCATOR_KINDS or not parts[1]:
+        raise SwitchError("--locator 需 role:<name> 或 agent:<parent>:<name>: {0!r}".format(raw))
+    if parts[0] == "agent" and (len(parts) < 3 or not parts[2]):
+        raise SwitchError("--locator agent 需 parent: agent:<parent>:<name>: {0!r}".format(raw))
+    if parts[0] == "role" and len(parts) > 2:
+        raise SwitchError("--locator role 不接受 parent: {0!r}".format(raw))
+    return {"kind": parts[0], "name": parts[-1],
+            "parent": parts[1] if parts[0] == "agent" else None}
+
+def main(argv=None) -> int:
+    """CLI（调试/人工验证用）。"""
+    usage = ("用法: billing_switch.py plan|apply <env> <kind> [model] [--scope S] "
+             "[--station ID] [--provider P] [--supplier S] [--channel ID] "
+             "[--reason R] [--state-dir D] [--to PROVIDER/MODEL] "
+             "[--locator role:<name>|agent:<parent>:<name>]")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) < 3:
+        print(usage)
+        return 2
+    mode, argv = argv[0], argv[1:]
+    env, kind = argv[0], argv[1]
+    rest = argv[2:]
+    opts = {"model": None, "supplier": None, "scope": None, "station_id": None,
+            "provider_id": None, "channel_ids": [], "reason": None, "state_dir": None,
+            "to": None, "locator": None}
+    flags = {"--scope": "scope", "--supplier": "supplier", "--station": "station_id",
+             "--provider": "provider_id", "--reason": "reason",
+             "--state-dir": "state_dir", "--to": "to", "--locator": "locator"}
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--channel" and i + 1 < len(rest):
+            opts["channel_ids"].append(int(rest[i + 1]))
+            i += 2
+            continue
+        if tok in flags and i + 1 < len(rest):
+            opts[flags[tok]] = rest[i + 1]
+            i += 2
+            continue
+        if opts["model"] is None and not tok.startswith("--"):
+            opts["model"] = tok
+        i += 1
+    spec = {"kind": kind, "model": opts["model"], "supplier": opts["supplier"],
+            "scope": opts["scope"], "station_id": opts["station_id"],
+            "provider_id": opts["provider_id"], "channel_ids": opts["channel_ids"],
+            "reason": opts["reason"] or "manual", "evidence_ref": "manual"}
+    try:
+        if opts["to"]:
+            provider, _, to_model = str(opts["to"]).partition("/")
+            if not provider or not to_model:
+                raise SwitchError("--to 需 PROVIDER/MODEL: {0!r}".format(opts["to"]))
+            spec["target"] = {"provider_id": provider, "model": to_model}
+        if opts["locator"]:
+            spec["role_locator"] = _cli_locator(opts["locator"])
+    except SwitchError as exc:
+        print("{0}\n{1}".format(exc, usage))
+        return 2
+    fn = make_switch_fn(env=env, dry_run=(mode != "apply"), state_dir=opts["state_dir"])
+    res = fn(spec)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    return 0 if res.get("ok") else 1
+
+if __name__ == "__main__":
+    raise SystemExit(main())

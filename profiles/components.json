@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "standalone": true,
+  "description": "Minimal workspace marker for standalone A6API Router CLI entrypoints."
+}

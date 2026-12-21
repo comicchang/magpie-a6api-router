@@ -1,0 +1,49 @@
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+profiles/common/
+profiles/omp/models.yml
+profiles/magpie/subscriptions.json
+profiles/magpie/plugin-auth.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Runtime state and generated data
+.cache/
+.state/
+.pytest-state/
+page/usage-data.js
+*.jsonl
+*.sqlite
+*.db
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Node / Bun
+node_modules/
+bun.lock
+bun.lockb
+package-lock.json
+yarn.lock
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,1812 @@
+#!/usr/bin/env python3
+"""route_catalog — 候选路由目录（统一账单控制 / 亲和负载均衡 · 契约一）。
+职责：把本地证据（渠道快照/回退表/生成 routes.json/models.yml/余额/价目观测/实测命中/
+订阅声明）收敛成候选目录，按 canonical model + 兼容请求类排序（复用 channel_ranker 数学），
+产出 selectable/observable_only/unavailable 与 exclusion_reasons，原子发布
+<state-dir>/route-candidates.json（revision 严格递增；route_id 重复 ⇒ 中止并保留上一份）。
+只读、零网络、零凭据；state dir 唯一真值 = 预算账本目录（billing_events.state_dir，读方
+可用 MAGPIE_ROUTE_CANDIDATES_PATH 覆盖）。
+分类：unavailable = 已证不能派发；observable_only = 证据不足但未被证伪；selectable =
+证据齐全、过全部门且落在规划成本边界（第 5 便宜合格报价）内的前 ≤5 名。
+未知一律不当作合格：缺证据的能力/质量/价目写 0/False 占位并由 exclusion_reasons 标注，
+绝不能把占位 0 读成「已声明为 0」或「免费」；可计费上限 = 价目上限 ∧ 尝试上限（未证
+→ observable_only，绝不拿常量 1 冒充）。
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+from decimal import ROUND_CEILING, Decimal
+from pathlib import Path
+
+try:
+    from . import find_repo_root as _find_repo_root
+except ImportError:
+    def _find_repo_root(start: str | Path | None = None) -> Path:
+        cur = Path(start or __file__).resolve()
+        cur = cur.parent if cur.is_file() else cur
+        for cand in (cur, *cur.parents):
+            if (cand / "profiles" / "components.json").is_file():
+                return cand
+        raise FileNotFoundError(f"未找到仓库根目录（缺少 profiles/components.json），起点: {cur}")
+
+REPO_ROOT = _find_repo_root(__file__)
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from . import billing_autopilot  # noqa: E402
+from .billing_events import state_dir as ledger_state_dir  # noqa: E402
+from .cache_hit_rate import file_lock  # noqa: E402
+from .channel_ranker import (DEFAULT_WEIGHTS, DuplicateChannelRows, Workload,  # noqa: E402
+                                         load_channel_rows, prices, rank_channels,
+                                         short_context_excluded)
+from ._host_bridge import get_yaml_compat as _get_yaml_compat  # noqa: E402
+from .a6api_measured_hits import MEASURED_HIT_MIN_EVENTS  # noqa: E402
+
+yaml = _get_yaml_compat()
+
+# 快照发布、节流单调读取、新鲜度判定与清单报告已抽离至 catalog_publish.py。
+from .catalog_publish import (
+    BALANCE_TTL_S,
+    BILLING_METERED,
+    BILLING_SUBSCRIPTION,
+    CLASS_OBSERVABLE,
+    CLASS_SELECTABLE,
+    CLASS_UNAVAILABLE,
+    CLASSES,
+    CONTROL_ENDPOINT,
+    CONTROL_OPAQUE,
+    PUBLISH_LOCK_NAME,
+    QUALITY_TTL_S,
+    READ_MIN_INTERVAL_S,
+    ROUTE_FIELDS,
+    SCHEMA_VERSION,
+    SNAPSHOT_ENV,
+    SNAPSHOT_NAME,
+    TARIFF_TTL_S,
+    _READ_STATE,
+    _inventory_entry,
+    _iso,
+    _load_json,
+    _memory_revision,
+    _parse_ts,
+    _previous_revision,
+    _publish_locked,
+    _snapshot_problem,
+    _throttled_result,
+    evidence_freshness,
+    load_snapshot,
+    publish_catalog,
+    report_from_catalog,
+    snapshot_path,
+    usable_routes,
+)
+
+POOL_TARGET_MIN = 3        # 可选路 <3 ⇒ pool_thin:<n>
+POOL_TARGET_N = 8          # 基准池宽 = top N（用户裁定 2026-11-20：取 top N 左右）
+POOL_RANGE_BAND = 0.10     # 范围阈值：成本 ≤ top N 价 ×(1+10%) ⇒ 视作「相似价格」全部包进
+CACHE_MIN_SAMPLES = 20     # 同渠道 24h 实测缓存证据最少样本
+# 内网/场景固定站：可选经 `MAGPIE_INTERNAL_STATIONS`（逗号分隔）声明；默认空集。
+# 对这些站：无站方观测通道，registry 价即权威锚，余额门不适用。
+def _csv_env_set(name: str) -> frozenset[str]:
+    raw = os.environ.get(name) or ""
+    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
+def _json_env_dict(name: str) -> dict:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+INTERNAL_STATIONS = _csv_env_set("MAGPIE_INTERNAL_STATIONS")
+
+# 场景分层：同一 canonical 模型的候选按「环境 → 站优先级」分层排序，层内按评分排序；
+# 可经 `MAGPIE_STATION_PRIORITY`（JSON 对象 `{env: [station, ...]}`）覆盖。
+_DEFAULT_STATION_PRIORITY = {
+    "primary": ("a6api",),
+    "secondary": ("a6api",),
+    "remote": ("a6api",),
+    "home": ("a6api",),
+}
+SCENARIO_STATION_PRIORITY = {
+    k: tuple(str(x) for x in v)
+    for k, v in _json_env_dict("MAGPIE_STATION_PRIORITY").items()
+    if isinstance(v, (list, tuple))
+} or dict(_DEFAULT_STATION_PRIORITY)
+
+
+def _scenario_env(env) -> str | None:
+    """环境名归一：`primary-online-gui`/`secondary-offline-gui` → `primary`/`secondary`。"""
+    text = str(env or "").strip().lower()
+    if not text:
+        return None
+    base = re.sub(r"-(online|offline)-gui$", "", text)
+    base = re.sub(r"-gui$", "", base)
+    return base if base in SCENARIO_STATION_PRIORITY else None
+
+
+def _scenario_tier(station_id, env) -> int:
+    """站 → 场景层号（越小越优先）；未列出的站排在所有已列出站之后。"""
+    base = _scenario_env(env)
+    order = SCENARIO_STATION_PRIORITY.get(base or "", ())
+    try:
+        return order.index(str(station_id))
+    except ValueError:
+        return len(order)
+
+# 评分权重唯一真源 = channel_ranker.DEFAULT_WEIGHTS（.50 cost + .10 cache + .35 stability
+# + .05 speed）；本模块不另立权重，也不做跨模型比分数。
+WEIGHTS = dict(DEFAULT_WEIGHTS)
+
+# CLASS_* / BILLING_* / CONTROL_* / ROUTE_FIELDS 定义于 catalog_publish.py 并于顶部 re-export。
+
+# 已知订阅 provider：本地没有逐模型授权证据时只能 observable_only。
+# 真源：`profiles/magpie/subscriptions.json`（带模型清单）+ `docs/providers.md`
+# （OpenCode Go 登记）+ `profiles/magpie/plugins.json`（auth 插件，运行时动态补充）。
+KNOWN_SUBSCRIPTIONS = {
+    "opencode-go": {"magpie_provider": "opencode-go", "evidence": "docs/providers.md"},
+}
+A6API_STATION = "a6api"
+
+
+
+_INVISIBLE = "\u200b\u200c\u200d\u2060\ufeff\u00a0\u3000"
+
+
+def _text(value) -> str | None:
+    """去空白字符串；空串/None/纯不可见字符 → None。
+
+    零宽/BOM/NBSP/全角空格一并视作空白（否则会造出「看起来一样、比较却不等」的 route_id）。
+    """
+    if value is None:
+        return None
+    text = str(value).strip().strip(_INVISIBLE).strip()
+    return text or None
+
+
+def _num(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _ceil_micros(usd_per_million) -> int | None:
+    """USD/1M → 整数 micro-USD/1M，**向上取整**（金额一律整数 µUSD，绝不向下取整）。"""
+    value = _num(usd_per_million)
+    if value is None or value < 0:
+        return None
+    return int(Decimal(str(value)).scaleb(6).to_integral_value(rounding=ROUND_CEILING))
+
+
+def _slug(text) -> str:
+    raw = _text(text) or "unknown"
+    cleaned = []
+    for char in raw:
+        cleaned.append(char if (char.isalnum() or char in "._:+@/-") else "_")
+    out = "".join(cleaned).strip("-_")
+    while "--" in out:      # 分隔符是 `--`：名字内部双横线会被压成单横线，保持可解析
+        out = out.replace("--", "-")
+    return out or "unknown"
+
+
+def route_id_for(station_id, provider_id, wire, account_alias, channel_id=None) -> str:
+    """契约一的 route_id：station--provider--wire--account_alias[--ch<id>]。
+
+    渠道段只在渠道可被证实为可选路时出现；账号别名恒为非秘密标识。
+    """
+    parts = [_slug(station_id), _slug(provider_id), _slug(wire), _slug(account_alias)]
+    if channel_id is not None:
+        parts.append("ch{0}".format(int(channel_id)))
+    return "--".join(parts)
+
+
+BALANCE_FAILURES_NAME = "balance-failures.jsonl"
+# 观测到的「上游余额类拒绝」在 6h 内把该站从路由候选中摘除（证据来自真实请求回执，
+# relay 在 402/403 + 余额措辞时落账；到期即自动恢复，站方充值后无需手工改配置）。
+BALANCE_FAILURE_TTL_S = 6 * 3600
+# 跨站改派的 4xx/5xx（relay `route-failures.jsonl`）按 **route_id** 有界排除 1h：
+# 非余额类失败（如 403 access denied）没有站级钱包含义，但这条具体路由该被摘掉。
+ROUTE_FAILURES_NAME = "route-failures.jsonl"
+ROUTE_FAILURE_TTL_S = 3600
+
+
+def load_balance_failures(state_dir=None, *, now=None,
+                          ttl_s: float = BALANCE_FAILURE_TTL_S) -> dict[str, dict]:
+    """<state-dir>/balance-failures.jsonl → {station_id: 最新一条新鲜记录}。
+
+    由 relay 在真实上游 402/403 时追加；只认 TTL 内条目，缺档/坏行/过期一律忽略。
+    """
+    path = Path(ledger_state_dir(state_dir)) / BALANCE_FAILURES_NAME
+    now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
+    out: dict[str, dict] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        station = _text(row.get("station"))
+        at = _parse_ts(row.get("at"))
+        if not station or at is None or (now_ts - at) > ttl_s:
+            continue
+        # 只有**跨站改派**的余额拒绝才证明「该目标站的钱包不可用」；同站（A6API 内部商家
+        # /分组 token）的余额拒绝作用域是渠道/账号，不能据此摘掉整站——那类走
+        # `a6api_quarantine` 的渠道级黑名单。
+        provider = _text(row.get("provider"))
+        cross = row.get("cross_station")
+        if not isinstance(cross, bool):
+            # 兼容 2026-11-21 之前的历史行（当时没有该字段）：记录站≠源 provider 就是
+            # 跨站改派的实证；同站（A6API 内部商家/分组）的余额拒绝不在此列。
+            cross = bool(provider) and station != provider
+        if cross is not True:
+            continue
+        seen = out.get(station)
+        if seen is None or at > seen["at"]:
+            out[station] = {"at": at, "provider": _text(row.get("provider")),
+                            "model": _text(row.get("model")), "status": row.get("status")}
+    return out
+
+
+def load_route_failures(state_dir=None, *, now=None,
+                        ttl_s: float = ROUTE_FAILURE_TTL_S) -> dict[str, dict]:
+    """`<state-dir>/route-failures.jsonl` → {route_id: 最新一条新鲜记录}。"""
+    path = Path(ledger_state_dir(state_dir)) / ROUTE_FAILURES_NAME
+    now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
+    out: dict[str, dict] = {"ids": {}, "pairs": {}}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        rid = _text(row.get("route_id"))
+        station = _text(row.get("station"))
+        wire = _text(row.get("wire"))
+        at = _parse_ts(row.get("at"))
+        if at is None or (now_ts - at) > ttl_s:
+            continue
+        entry = {"at": at, "station": station, "status": row.get("status")}
+        if rid:
+            seen = out["ids"].get(rid)
+            if seen is None or at > seen["at"]:
+                out["ids"][rid] = entry
+        elif station and wire:
+            # 热 overlay 没有目录 route_id：用 (站, wire) 定位目标。
+            pair = (station, wire)
+            seen = out["pairs"].get(pair)
+            if seen is None or at > seen["at"]:
+                out["pairs"][pair] = entry
+    return out
+
+
+def _channels_snapshot_path(root) -> Path:
+    """自动刷新写本机缓存；缓存缺失才读仓库快照（避免跟踪文件被脚本改写）。"""
+    local = Path.home() / ".local" / "share" / "magpie" / "pricing-evidence" / "a6api.channels.json"
+    return local if local.is_file() else Path(root) / "docs/pricing-evidence/a6api.channels.json"
+
+
+def _load_yaml(path) -> dict:
+    try:
+        doc = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+
+def _station_of(fallback: dict) -> dict:
+    """provider 块名 → 站 uid（回退表 `stations.<sid>.provider_ids` 唯一真源）。"""
+    out: dict[str, str] = {}
+    for sid, decl in ((fallback or {}).get("stations") or {}).items():
+        if not isinstance(decl, dict):
+            continue
+        for pid in decl.get("provider_ids") or []:
+            out.setdefault(str(pid), str(sid))
+    return out
+
+
+def _wire_to_canonical(fallback: dict) -> dict:
+    """已登记 wire（小写）→ canonical model；未登记别名绝不剥着猜。"""
+    out: dict[str, str] = {}
+    for decl in ((fallback or {}).get("stations") or {}).values():
+        aliases = decl.get("aliases") if isinstance(decl, dict) else None
+        if not isinstance(aliases, dict):
+            continue
+        for canonical, wires in aliases.items():
+            for wire in ([wires] if isinstance(wires, str) else wires or []):
+                if isinstance(wire, str) and wire.strip():
+                    out.setdefault(wire.strip().lower(), str(canonical))
+    return out
+
+
+MODEL_GROUPS_KEY = "model_groups"
+
+class ModelGroupInvalid(ValueError):
+    """`model_groups` 声明不自洽：目录构建**报错**（fail-closed），绝不猜归属。"""
+
+def pool_model_map(decl) -> dict:
+    """model_groups 声明 → {成员模型: 池名}（组键自身也是成员）。
+
+    形状 {组名: [成员...]}；任一违反（非对象/空名/跨组）即 ModelGroupInvalid，绝不降级为
+    「忽略该组」（静默忽略会让候选池悄悄变窄）。同一模型不得跨组：池归属必须唯一。
+    """
+    if decl is None:
+        return {}
+    if not isinstance(decl, dict):
+        raise ModelGroupInvalid("model_groups_must_be_object:{0}".format(type(decl).__name__))
+    out: dict[str, str] = {}
+    owner: dict[str, str] = {}
+    for raw_name, raw_members in decl.items():
+        if not isinstance(raw_name, str):
+            raise ModelGroupInvalid("model_group_name_invalid")
+        name = _text(raw_name)
+        if not name:
+            raise ModelGroupInvalid("model_group_name_invalid")
+        members = [raw_members] if isinstance(raw_members, str) else raw_members
+        if members is None:
+            members = []
+        if not isinstance(members, (list, tuple)):
+            raise ModelGroupInvalid("model_group_members_invalid:{0}".format(name))
+        for raw_member in [name, *members]:
+            if not isinstance(raw_member, str):
+                raise ModelGroupInvalid("model_group_member_invalid:{0}".format(name))
+            member = _text(raw_member)
+            if not member:
+                raise ModelGroupInvalid("model_group_member_invalid:{0}".format(name))
+            previous = owner.get(member)
+            if previous is not None and previous != name:
+                raise ModelGroupInvalid(
+                    "model_in_two_groups:{0}:{1}:{2}".format(member, previous, name))
+            owner[member] = name
+            out[member] = name
+    return out
+
+PRIVATE_DOMAIN_STATIONS = _csv_env_set("MAGPIE_PRIVATE_STATIONS")
+PRIVATE_MODEL_PREFIX = (os.environ.get("MAGPIE_PRIVATE_MODEL_PREFIX") or "").strip().lower()
+
+
+def _privacy_of(fallback: dict, models_doc: dict, sid: str, pid: str,
+                wire: str | None = None) -> str:
+    """隐私域：只在配置**显式声明**时给出取值，否则 `unknown`（绝不按品牌猜）。"""
+    decl = ((fallback or {}).get("stations") or {}).get(sid)
+    providers = (models_doc or {}).get("providers")
+    block = providers.get(pid) if isinstance(providers, dict) else None
+    for source in (decl, block):
+        if isinstance(source, dict):
+            value = _text(source.get("privacy") or source.get("privacy_domain"))
+            if value:
+                return value
+    # 若显式配置了私有模型前缀与私有站集合，仅在这些站上认定对应私有域。
+    if PRIVATE_MODEL_PREFIX and isinstance(wire, str) \
+            and wire.lower().startswith(PRIVATE_MODEL_PREFIX) \
+            and str(sid).lower() in PRIVATE_DOMAIN_STATIONS:
+        return PRIVATE_MODEL_PREFIX.rstrip("/") or "private"
+    return "unknown"
+
+
+# console/provider_status 站键与路由/候选 station_id 的别名映射（可选经
+# `MAGPIE_BALANCE_STATION_ALIASES` JSON 对象配置，默认空字典）。
+BALANCE_STATION_ALIASES: dict[str, str] = {
+    str(k): str(v)
+    for k, v in _json_env_dict("MAGPIE_BALANCE_STATION_ALIASES").items()
+}
+
+
+def _balance_map(doc) -> dict:
+    """余额快照 → {站: {at, usd}}（usd 未知保持 None，绝不当 0）。
+
+    两种形态都认：整份档 {"stations": {...}} 与已解析的 {站: entry} 映射。
+    """
+    out: dict[str, dict] = {}
+    if not isinstance(doc, dict):
+        return out
+    stations = doc.get("stations") if isinstance(doc.get("stations"), dict) else doc
+    for sid, slot in (stations or {}).items():
+        if not isinstance(slot, dict):
+            continue
+        out[str(sid)] = {"at": _parse_ts(slot.get("imported_at") or slot.get("at")),
+                         "usd": _num(slot.get("balance_usd", slot.get("usd")))}
+    for route_sid, console_sid in BALANCE_STATION_ALIASES.items():
+        if route_sid not in out and console_sid in out:
+            out[route_sid] = dict(out[console_sid])
+    return out
+
+
+def _measured(report) -> tuple[dict, dict, dict]:
+    """实测命中报告（measured_hit_evidence 形态）→ (hits, samples, missing)。
+
+    只认 (model, channel) 级同渠道 24h 实测；扁平 floats/面板声明值/跨渠道聚合一律不算。
+    `missing` = {model: {channel_id: cache_read 缺失率}}（完整报告才有，旧裸
+    hits dict 无此面 → {}）；与 hits 解耦透传，诊断面据此盖缺失率章。
+    """
+    if not isinstance(report, dict):
+        return {}, {}, {}
+    hits = report.get("hits") if isinstance(report.get("hits"), dict) else {}
+    missing = report.get("missing") if isinstance(report.get("missing"), dict) else {}
+    groups = report.get("groups") if isinstance(report.get("groups"), list) else []
+    samples: dict[tuple[str, int], int] = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        model = _text(group.get("model"))
+        cid = group.get("channel_id")
+        if model is None or isinstance(cid, bool) or not isinstance(cid, int):
+            continue
+        samples[(model, cid)] = int(_num(group.get("events")) or 0)
+    return hits, samples, missing
+
+
+def _price_observations(events) -> dict:
+    """价目观测事件 → {(station, model): 行} 与 {(station, provider, model): 行}。
+
+    与 observation_price_rows 同口径：只吃真实实测（configured 跳过）；input/output 缺一即
+    整行不出（半价是错误证据）；同槽只留最新 observed_at。
+    """
+    by_station: dict[tuple[str, str], dict] = {}
+    by_provider: dict[tuple[str, str, str], dict] = {}
+    for event in events or ():
+        if not isinstance(event, dict):
+            continue
+        if event.get("source") == "price_observation":
+            price_source = str(event.get("price_source") or "observation")
+        elif event.get("source") == "charge_event":
+            price_source = "bill"
+        else:
+            continue
+        if price_source == "configured":
+            continue
+        payload = event.get("reported_prices")
+        if not isinstance(payload, dict):
+            continue
+        station = _text(event.get("station_id") or event.get("provider_id"))
+        model = _text(event.get("model"))
+        ts = _parse_ts(event.get("occurred_at"))
+        if station is None or model is None or ts is None:
+            continue
+        inp = _num(payload.get("input_price_micros"))
+        out = _num(payload.get("output_price_micros"))
+        if inp is None or out is None:
+            continue
+        row = {"station_id": station, "model": model, "observed_at": ts,
+               "source": "price_observation:{0}".format(price_source),
+               "input": int(math.ceil(inp)), "output": int(math.ceil(out)),
+               "cache_read": None, "cache_write": None}
+        for field in ("cache_read", "cache_write"):
+            raw = _num(payload.get("{0}_price_micros".format(field)))
+            row[field] = int(math.ceil(raw)) if raw is not None else None
+        key = (station, model)
+        if key not in by_station or by_station[key]["observed_at"] < ts:
+            by_station[key] = row
+        provider = _text(event.get("provider_id"))
+        if provider is not None:
+            pkey = (station, provider, model)
+            if pkey not in by_provider or by_provider[pkey]["observed_at"] < ts:
+                by_provider[pkey] = row
+    return {"by_station": by_station, "by_provider": by_provider}
+
+
+
+def _cap_bool(value) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("image", "images", "vision", "true"):
+            return True
+        if text in ("text", "none", "false"):
+            return False
+    return None
+
+
+def _capabilities(item: dict, *, protocol: str | None) -> dict:
+    """注册条目 → 能力包；缺声明保持 None（绝不用默认值冒充声明）。"""
+    def _limit(key):
+        value = item.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        value = int(value)
+        return value if value > 0 else None
+
+    inputs = item.get("input")
+    images = None
+    if isinstance(inputs, list) and inputs:
+        kinds = {str(x).strip().lower() for x in inputs}
+        images = "image" in kinds
+    thinking = item.get("thinking")
+    mode = thinking.get("mode") if isinstance(thinking, dict) else None
+    return {"context_window": _limit("contextWindow"), "max_output": _limit("maxTokens"),
+            "images": images, "tools": None,
+            "effort": bool(mode) if mode is not None else None,
+            "protocol": protocol}
+
+
+def _required_envelopes(models_doc: dict, fallback: dict) -> dict:
+    """canonical model → 必需能力包线（该模型注册声明，池必须服务得了的最大请求）。
+
+    池里任何一路都必须承载该模型自己声明的上下文/输出/模态，否则长请求会被静默截断；
+    缺声明保持 None（只标 requirement_*_unknown，绝不猜）。
+    """
+    out: dict[str, dict] = {}
+    providers = (models_doc or {}).get("providers") or {}
+    wires = _wire_to_canonical(fallback)
+    for block in providers.values():
+        if not isinstance(block, dict):
+            continue
+        protocol = _text(block.get("api"))
+        for item in block.get("models") or []:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            canonical = wires.get(str(item["id"]).lower(), str(item["id"]))
+            caps = _capabilities(item, protocol=protocol)
+            slot = out.setdefault(canonical, dict(caps))
+            for key, value in caps.items():
+                if slot.get(key) is None and value is not None:
+                    slot[key] = value
+    return out
+
+
+def _relay_map(routes: list) -> dict:
+    """生成路由 → {(站 uid, 模型名): True}；生成物里没有这条路由 ⇒ 缺键（unknown）。
+
+    只投影真实存在的按量路由；private 照常投影（数据域属性不改变承载事实）。订阅不投影。
+    缺键绝不写 False 冒充「不可用」——unavailable 只给已证不承载的结论。
+    """
+    out: dict[tuple[str, str], bool] = {}
+    for row in routes or ():
+        if not isinstance(row, dict) or row.get("subscription"):
+            continue
+        station = _text(row.get("upstream"))
+        model = _text(row.get("model"))
+        if station is None or model is None:
+            continue
+        out[(station, model)] = True
+    return out
+
+
+def _blocked_reasons(denylist, model: str) -> list[str]:
+    """名单门（同模型 hold/blacklist 组合）→ 硬排除原因；没有证据 = 空（不猜）。"""
+    if not isinstance(denylist, dict):
+        return []
+    deny = denylist.get("deny") or set()
+    if any(str(entry_model) == model for entry_model, _cid in deny):
+        return ["denylist_hold"]
+    return []
+
+
+def _quality_profile(route_events, fallback: dict, now: float, sid, pid, model) -> dict:
+    """质量画像：复用 billing_autopilot.target_quality（单一实现，不另算一套）。
+
+    失败尝试计入分母，客户端取消单独计数（绝不进分母），与 runner 质量门同口径。
+    """
+    ctx = {"usage": route_events, "fallback": fallback, "now": now}
+    profile = billing_autopilot.target_quality(ctx, sid, pid, model, now=now,
+                                              window_s=QUALITY_TTL_S)
+    requests = int(_num(profile.get("requests")) or 0)
+    cancels = int(_num(profile.get("cancellations")) or 0)
+    return {"observations": requests,
+            "success_rate": profile.get("success_rate"),
+            "partial_stream_rate": profile.get("partial_rate"),
+            "client_cancel_rate": (cancels / float(requests)) if requests else None,
+            "ttft_p50_ms": profile.get("p50_ms"),
+            "at": profile.get("last_ts")}
+
+
+def _evidence_row(**fields) -> dict:
+    fields.setdefault("blocked", [])
+    return fields
+
+
+def _cache_evidence(hits: dict, samples: dict, model: str, channel_id) -> dict:
+    """同渠道 24h 实测缓存证据：样本 <20 或没有该渠道行 ⇒ 无证据（hit_rate=None）。"""
+    if channel_id is None:
+        return {"hit_rate": None, "samples": 0, "at": None}
+    scoped = hits.get(model)
+    hit = scoped.get(channel_id) if isinstance(scoped, dict) else None
+    count = int(samples.get((model, channel_id)) or 0)
+    if hit is None or count < CACHE_MIN_SAMPLES:
+        return {"hit_rate": None, "samples": count, "at": None}
+    return {"hit_rate": float(hit), "samples": count, "at": None}
+
+
+def _configured_tariff(item: dict, *, sid: str, pid: str, model: str, observed_at,
+                       observations: dict) -> dict:
+    """价目证据优先级：真实观测（station/provider/model 精确）> 配置价（非观测证据）。
+
+    配置锚只解释价目，不是「价格被观测过」的证据，分类阶段标 tariff_source_configured。
+    """
+    obs = observations.get("by_provider", {}).get((sid, pid, model)) \
+        or observations.get("by_station", {}).get((sid, model))
+    if isinstance(obs, dict):
+        inp, out = int(obs["input"]), int(obs["output"])
+        return {"input": inp, "output": out,
+                "cache_read": int(obs["cache_read"]) if obs.get("cache_read") is not None else inp,
+                "cache_write": int(obs["cache_write"]) if obs.get("cache_write") is not None else inp,
+                "peak_multiplier_max": 1.0, "tier_note": None,
+                "source": obs["source"], "observed_at": obs["observed_at"]}
+    cost = item.get("cost") if isinstance(item.get("cost"), dict) else {}
+    inp = _ceil_micros(_num(cost.get("input")))
+    out = _ceil_micros(_num(cost.get("output")))
+    if not inp or not out:
+        return {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+                "peak_multiplier_max": 1.0, "tier_note": None,
+                "source": "missing", "observed_at": None}
+    read = _ceil_micros(_num(cost.get("cacheRead")))
+    write = _ceil_micros(_num(cost.get("cacheWrite")))
+    note = None
+    if not read:
+        read, note = inp, "cache_read_zero_or_missing_use_input_price"
+    if not write:
+        write = inp
+        note = (note + "; " if note else "") + "cache_write_zero_or_missing_use_input_price"
+    return {"input": inp, "output": out, "cache_read": read, "cache_write": write,
+            "peak_multiplier_max": 1.0, "tier_note": note,
+            "source": "configured", "observed_at": observed_at}
+
+
+
+class OfflineEnvRejected(RuntimeError):
+    """非法离线组合（env 名显式 offline 而 location 不是 work）。
+
+    库面绝不 sys.exit：SystemExit 会穿透调用方的 except Exception 杀掉 runner tick；
+    故闸抛普通异常，退出码由 CLI 决定。
+    """
+
+
+def refuse_offline_env(env) -> None:
+    """非法离线组合闸：显式 offline 且 location 不是 work ⇒ 抛 OfflineEnvRejected。
+
+    这类组合没有运行时投影，继续 build/publish 只会发布永远无人消费的快照。
+    判定复用既有文法（env_is_offline / orchestrator.reject_offline_env），不新写解析、
+    不探测连通性；只把 SystemExit 转成异常，文案/文法零复制。
+    """
+    name = str(env or "").strip()
+    if not name:
+        return                     # 未指定/空 env：不构成组合，交给调用方处理
+    from ._host_bridge import env_is_offline, reject_offline_env
+
+    if not env_is_offline(name):
+        return
+    try:
+        reject_offline_env(name)   # location=work（唯一合法档）直接返回
+    except SystemExit as exc:
+        raise OfflineEnvRejected(f"offline 档只支持 work profile（env={name!r}）") from exc
+
+
+
+def _identity_channel_rows(rows: list[dict]) -> tuple[list[dict], int]:
+    """→ (有渠道身份的行, 无身份行数)；排序/派生门槛/计费上限的唯一合法输入。
+
+    无 channel_id 行是跨站挂牌行（market 面），喂给 rank_channels 会抛 KeyError 拖垮整份
+    诊断面。判定与 channel_ranker.load_channels 一致（channel_id 为 str/int）。
+    """
+    kept = [r for r in rows if isinstance(r.get("channel_id"), (str, int))]
+    return kept, len(rows) - len(kept)
+
+
+def collect_inputs(*, now=None, env: str | None = None, models_doc: dict | None = None,
+                   fallback: dict | None = None, routes: list | None = None,
+                   channels: list | dict | str | Path | None = None, balances=None,
+                   measured_hits=None,
+                   events: list | None = None, subscriptions: dict | None = None,
+                   plugins: dict | None = None, denylist: dict | None = None,
+                   relay_coverage: dict | None = None, peak_profile=None,
+                   repo_root=None, generated_dir=None, routes_path=None,
+                   state_dir=None) -> dict:
+    """本地证据 → 候选证据行 + 清单/覆盖/漂移/A6API 诊断（零网络、零凭据）。
+
+    所有输入都可注入；state_dir 只用于读 charge_snapshot.json 的尝试上限证据。
+    返回 {rows, inventory_only, coverage, drift, a6api, required, notes}。
+    """
+    # 非法离线组合（`home-offline-gui` 等）在读任何证据、派生任何行之前就拒绝：没有运行时
+    # 投影这个 env，产出只能是误导性的清单/快照。`work-offline-gui` 与非 offline 名照常。
+    refuse_offline_env(env)
+    root = Path(repo_root) if repo_root is not None else REPO_ROOT
+    now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
+    notes: list[str] = []
+    doc = models_doc if isinstance(models_doc, dict) else \
+        _load_yaml(root / "profiles/omp/models.yml")
+    fb = fallback if isinstance(fallback, dict) else \
+        _load_json(root / "profiles/omp/billing-route-fallback.json")
+    fb = fb if isinstance(fb, dict) else {}
+    # 模型等价组：在读任何证据之前校验（不自洽 = 目录构建错误，绝不静默忽略该组）。
+    groups = fb.get(MODEL_GROUPS_KEY)
+    pool_models = pool_model_map(groups)
+    subs = subscriptions if isinstance(subscriptions, dict) else \
+        _load_json(root / "profiles/magpie/subscriptions.json")
+    subs = subs if isinstance(subs, dict) else {}
+    plug = plugins if isinstance(plugins, dict) else _load_json(root / "profiles/magpie/plugins.json")
+    plug = plug if isinstance(plug, dict) else {}
+    # 渠道快照的形状/去重口径唯一真源 = channel_ranker.load_channel_rows（此前这里是
+    # 第三套解析：只认裸数组、非对象行静默丢弃、不查重）。裸数组与 `{channels: [...]}`
+    # 等价；非对象/缺 `model_name` 行由该入口跳过并计数；同一 `(model_name, channel_id)`
+    # 重复 = 快照自相矛盾，原样上抛 `DuplicateChannelRows`（绝不静默取一行当价目）。
+    # 注入面既可能是已加载的 doc/数组，也可能是一个路径（与 `_load_json` 习惯一致）。
+    channel_doc = _load_json(channels) if isinstance(channels, (str, Path)) else channels
+    if channel_doc is None:
+        channel_doc = _load_json(_channels_snapshot_path(root))
+    try:
+        channel_rows, channels_skipped = load_channel_rows(channel_doc)
+    except DuplicateChannelRows:
+        raise                      # 矛盾快照是错误，不是「无快照」
+    except ValueError:
+        channel_rows, channels_skipped = [], 0   # 既非数组也无 channels 数组 → 降级
+    if channels_skipped:
+        notes.append("channel_rows_skipped:{0}".format(channels_skipped))
+    # 跨站挂牌行（无 `channel_id`）只属于守卫的 market 观测面：排名/门槛派生/计费上限
+    # 只吃有渠道身份的行，否则 `rank_channels` 会以未处理的 KeyError 杀掉整轮构建。
+    rankable_rows, identityless = _identity_channel_rows(channel_rows)
+    if identityless:
+        notes.append("channel_rows_without_identity:{0}".format(identityless))
+    route_rows = [r for r in routes or () if isinstance(r, dict)] \
+        if isinstance(routes, list) else []
+    if routes is None and env:
+        # 生成路由清单：覆盖段与 relay 承载面都以它为准（runner 会直接注入本轮已读的那份）
+        env_dir = Path(generated_dir) if generated_dir else Path(root) / "magpie/generated"
+        for name in (str(env), _env_base(env)):
+            if not name:
+                continue
+            loaded = _load_json(env_dir / name / "routes.json")
+            if isinstance(loaded, list):
+                route_rows = [r for r in loaded if isinstance(r, dict)]
+                break
+        else:
+            notes.append("generated_routes_missing:{0}".format(env))
+    balance_map = _balance_map(balances)
+    hits, samples, missing = _measured(measured_hits)
+    diag_measured = measured_hits if isinstance(measured_hits, dict) \
+        and isinstance(measured_hits.get("hits"), dict) else \
+        ({"hits": hits, "missing": missing, "groups": [], "skipped": {},
+          "min_events": MEASURED_HIT_MIN_EVENTS} if (hits or missing) else hits)
+    observations = _price_observations(events)
+    route_events = [e for e in (events or ()) if isinstance(e, dict)
+                    and e.get("source") == "route_event"]
+
+    stations = _station_of(fb)
+    wires = _wire_to_canonical(fb)
+    # 质量证据按 canonical 分桶：`target_quality` 每路都会扫一遍输入行，全量喂给它会让
+    # 「路数 × 事件数」二次爆炸；按模型先分桶**不改变判据**（它本身也按模型过滤），
+    # 只把每次扫描的输入缩到该模型自己的事件。wire 别名也归到 canonical 桶里。
+    quality_events: dict[str, list[dict]] = {}
+    for event in route_events:
+        name = _text(event.get("model"))
+        if name is None:
+            continue
+        canonical = wires.get(name.lower(), name)
+        quality_events.setdefault(canonical, []).append(event)
+        if canonical != name:
+            quality_events.setdefault(name, []).append(event)
+    try:
+        models_mtime = (root / "profiles/omp/models.yml").stat().st_mtime
+    except OSError:
+        models_mtime = None
+    required = _required_envelopes(doc, fb)
+    relay = _relay_map(route_rows)
+    # 生成物承载面（{站 uid: {模型: bool}}）：注入时以它为准（false = 已证不承载）。
+    coverage_map = relay_coverage if isinstance(relay_coverage, dict) else None
+
+    quality_cache: dict[tuple, dict] = {}
+
+    def quality_for(sid, pid, model):
+        key = (sid, pid, model)
+        if key not in quality_cache:
+            quality_cache[key] = _quality_profile(quality_events.get(str(model)) or [], fb,
+                                                  now_ts, sid, pid, model)
+        return quality_cache[key]
+
+    def relay_state(sid, wire, canonical):
+        if coverage_map is not None:
+            scoped = coverage_map.get(str(sid))
+            if isinstance(scoped, dict):
+                for name in (wire, canonical):
+                    value = scoped.get(str(name))
+                    if isinstance(value, bool):
+                        return value
+        return relay.get((str(sid), str(wire)), relay.get((str(sid), str(canonical))))
+
+    rows: list[dict] = []
+    seen_models: set[tuple] = set()
+    providers = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
+    for pid, block in sorted(providers.items()):
+        if not isinstance(block, dict):
+            continue
+        sid = stations.get(str(pid))
+        if sid is None:
+            notes.append("station_unmapped:{0}".format(pid))
+            continue
+        if sid == A6API_STATION:
+            # A6API 只能是不透明单目标（`control=opaque_pool`，no-pin）：渠道级价目走
+            # `_a6api_rows` 的计费上界，绝不在这里再出一条「按渠道可选的 endpoint 路」，
+            # 否则同一 (站/块/模型/别名) 会生成两条同 route_id 的路（发布会被中止）。
+            continue
+        protocol = _text(block.get("api"))
+        for item in block.get("models") or []:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            wire = str(item["id"])
+            if (sid, str(pid), wire) in seen_models:
+                # models.yml 同块里同一模型 id 重复登记（历史遗留）：身份相同的第二条不产生
+                # 第二条 route（否则 route_id 重复会让整份快照失效），只外显一次。
+                _add_reason(notes, "duplicate_model_entry:{0}:{1}".format(pid, wire))
+                continue
+            seen_models.add((sid, str(pid), wire))
+            canonical = wires.get(wire.lower(), wire)
+            privacy = _privacy_of(fb, doc, sid, str(pid), wire)
+            rows.append(_evidence_row(
+                station_id=sid, provider_id=str(pid), account_alias=str(pid),
+                canonical_model=canonical, wire=wire, protocol=protocol,
+                privacy_domain=privacy, billing_kind=BILLING_METERED,
+                control=CONTROL_ENDPOINT,
+                capabilities=_capabilities(item, protocol=protocol),
+                tariff=_configured_tariff(item, sid=sid, pid=str(pid), model=canonical,
+                                          observed_at=models_mtime,
+                                          observations=observations),
+                balance=balance_map.get(sid),
+                quality=quality_for(sid, str(pid), canonical),
+                cache=_cache_evidence(hits, samples, canonical, None),
+                quota=None, relay=relay_state(sid, wire, canonical),
+                blocked=_blocked_reasons(denylist, canonical)))
+
+    # 诊断面（推荐/平台合格/计费上限）只吃有渠道身份的行：挂牌行会让 rank_channels 抛
+    # KeyError（见 `_identity_channel_rows`）。漂移面照旧看全量（挂牌行也带 official_price）。
+    a6api_diag = _a6api_diagnostics(rankable_rows, doc, fb, diag_measured, denylist, peak_profile,
+                                    notes)
+    rows.extend(_a6api_rows(a6api_diag, doc, fb, quality_for, balance_map, relay_state,
+                            denylist))
+
+    sub_rows, inventory_only = _subscription_rows(subs, plug, route_rows, quality_for, notes)
+    rows.extend(sub_rows)
+
+    coverage = _coverage(env=env, routes=route_rows, root=root,
+                         routes_path=routes_path, generated_dir=generated_dir)
+    drift = _drift(doc, channel_rows, root, notes)
+    return {"rows": rows, "inventory_only": inventory_only, "coverage": coverage,
+            "drift": drift, "drift_archive": _drift_archive(doc, root),
+            "a6api": a6api_diag, "required": required,
+            "model_groups": groups, "pool_models": pool_models,
+            "notes": notes, "generated_at": _iso(now_ts)}
+
+
+# 站 → 本地存档证据文件（`docs/pricing-evidence/`）。只在**能复算归一价**时才自动比价；
+# 其余显式记 `comparable=false` + 原因，绝不半猜一个换算去指控价目漂移。
+ARCHIVE_FILES = {
+    "A6API": ("docs/pricing-evidence/a6api.channels.json", True,
+              "official_price_per_channel_row"),
+}
+
+
+def _drift_archive(models_doc, root) -> list[dict]:
+    """每个已配置 provider 的存档证据面：有档 / 可比 / 不可比原因（只报告）。
+
+    计价面（分组/时段倍率/内嵌表）与 registry 挂牌价不构成一一映射，硬比会产出假漂移。
+    """
+    out: list[dict] = []
+    providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
+    for block in sorted(providers):
+        prefix = str(block).split("-")[0]
+        entry = ARCHIVE_FILES.get(str(block)) or ARCHIVE_FILES.get(prefix)
+        if entry is None:
+            out.append({"provider_id": str(block), "archive": None, "present": False,
+                        "comparable": False, "reason": "no_local_archive"})
+            continue
+        relative, comparable, basis = entry
+        out.append({"provider_id": str(block), "archive": relative,
+                    "present": (Path(root) / relative).exists(),
+                    "comparable": bool(comparable), "basis": basis,
+                    "reason": None if comparable else basis})
+    return out
+
+
+
+def _a6api_diagnostics(channel_rows, models_doc, fallback, measured_hit, denylist,
+                       peak_profile, notes) -> dict:
+    """A6API 逐模型三宽度诊断：推荐（我方 ≤10 ID）/ 平台合格（derive_pool_gates）。
+
+    只读预览，绝不写平台；推荐面复用 rank_pin_candidates、合格集复用 derive_pool_gates。
+    """
+    try:
+        from . import a6api_pool_gates as route_pin
+    except (ImportError, ValueError) as exc:   # pragma: no cover - 缺模块时降级为「无证据」
+        notes.append("route_pin_unavailable:{0}".format(type(exc).__name__))
+        return {}
+    profile = peak_profile if peak_profile is not None else None
+    # 决议 A7（2026-11-27 会诊）：不再从文件加载峰谷画像——价格判定恒当前挂牌价；
+    # peak 画像数据管道已删除，仅兼容外部注入参数（Step B 观察期后再清理参数链）。
+    # 注册面恒参与诊断：渠道快照缺失时模型仍必须有**一条**不透明路（不设证据门槛），
+    # 绝不能因为「没有渠道行」就凭空消失。
+    providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
+    block = providers.get("A6API") if isinstance(providers, dict) else None
+    registered = {str(m["id"]) for m in (block or {}).get("models") or []
+                  if isinstance(m, dict) and m.get("id")} if isinstance(block, dict) else set()
+    models = sorted({_text(r.get("model_name")) for r in channel_rows} - {None} | registered)
+    out: dict[str, dict] = {}
+    for model in models:
+        banned = short_context_excluded(model)
+        selection = route_pin.rank_pin_candidates(channel_rows, model,
+                                                  measured_hit=measured_hit or None,
+                                                  denylist=denylist)
+        candidates = [c for c in (selection.get("candidates") or [])
+                      if c.get("channel_id") not in banned]
+        gate = route_pin.derive_pool_gates(channel_rows, model, measured_hit=measured_hit or None)
+        platform = [int(c) for c in (gate or {}).get("channels") or []]
+        ceiling = _a6api_ceiling(channel_rows, model, candidates=candidates,
+                                 platform_eligible=platform, peak_profile=profile,
+                                 route_pin=route_pin)
+        out[model] = {"recommended": [int(c["channel_id"]) for c in candidates],
+                      "platform_eligible": platform if gate else None,
+                      "platform_gate": ({k: gate.get(k) for k in
+                                         ("max_ratio", "min_cache_hit_rate_bps", "count")}
+                                        if gate else None),
+                      "platform_reason": None if gate else "platform_gate_not_derivable",
+                      "local_selectable": None,   # build_catalog 回填
+                      "ceiling": ceiling.get("tariff"),
+                      "ceiling_channels": ceiling.get("channels", 0),
+                      "excluded": selection.get("excluded") or []}
+    return out
+
+
+def _a6api_ceiling(channel_rows, model, *, candidates, platform_eligible, peak_profile,
+                   route_pin) -> dict:
+    """不透明目标的计费上限：可达价目逐字段最大值 × 24h 最坏峰谷倍率。
+
+    platform_eligible 是提案集（⊆ 生效可达集），故 basis 如实写 platform_pool_gates(proposed)，
+    更宽口径退到 ranked_candidates。任何可达行价目不可评/无可达渠道 ⇒ 未证（tariff=None
+    + gap），绝不拿其余行冒充全平台上限。
+    """
+    by_cid = {int(r["channel_id"]): r for r in channel_rows
+              if r.get("channel_id") is not None}
+    eligible_ids = [int(c) for c in platform_eligible or []]
+    basis = "platform_pool_gates" if eligible_ids else "ranked_candidates"
+    pool = eligible_ids or [int(c["channel_id"]) for c in candidates]
+    ceilings = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    peak_max = 1.0
+    observed_max = None
+    used = 0
+    for cid in pool:
+        row = by_cid.get(cid)
+        if row is None:
+            continue
+        try:
+            price_row, _flags = prices(row)
+        except (TypeError, ValueError):
+            # 可达集里有一行的价目不可评 ⇒ 上限证不出来：保守返回未证，不用其余行冒充上限。
+            return {"tariff": None, "channels": used, "basis": basis,
+                    "gap": "unparseable_reachable_channel"}
+        peak = 1.0  # 决议 A7：判定恒当前价，不再乘峰谷画像（字段保留恒 1.0 兼容 wire）
+        for field, key in (("input", "input"), ("output", "output"),
+                           ("cache_read", "read"), ("cache_write", "write")):
+            micros = _ceil_micros(price_row[key] * peak)
+            if micros is not None and micros > ceilings[field]:
+                ceilings[field] = micros
+        peak_max = max(peak_max, peak)
+        ts = _parse_ts(row.get("observed_at"))
+        if ts is not None and (observed_max is None or ts > observed_max):
+            observed_max = ts
+        used += 1
+    if not used:
+        return {"tariff": None, "channels": 0, "basis": basis}
+    tariff = dict(ceilings)
+    tariff.update({"peak_multiplier_max": round(peak_max, 6),
+                   "tier_note": "opaque_pool_ceiling:n={0};basis={1}{2}".format(
+                       used, basis,
+                       "" if basis != "platform_pool_gates" else "(proposed;live_gate_superset)"),
+                   "source": "a6api_marketplace_ceiling",
+                   "observed_at": observed_max})
+    return {"tariff": tariff, "channels": used, "basis": basis}
+
+
+def _a6api_rows(diagnostics, models_doc, fallback, quality_for, balance_map,
+                relay_state, denylist) -> list[dict]:
+    """A6API 不透明目标 → 每 canonical model 一条证据行（no-pin，单目标）。"""
+    rows: list[dict] = []
+    providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
+    block = providers.get("A6API")
+    block = block if isinstance(block, dict) else {}
+    protocol = _text(block.get("api"))
+    items = {str(m["id"]): m for m in (block.get("models") or [])
+             if isinstance(m, dict) and m.get("id")}
+    for model, diag in sorted((diagnostics or {}).items()):
+        row_item = items.get(model) or {}
+        tariff = diag.get("ceiling") or {"input": 0, "output": 0, "cache_read": 0,
+                                         "cache_write": 0, "peak_multiplier_max": 1.0,
+                                         "tier_note": None, "source": "missing",
+                                         "observed_at": None}
+        rows.append(_evidence_row(
+            station_id=A6API_STATION, provider_id="A6API", account_alias="A6API",
+            canonical_model=model, wire=model, protocol=protocol,
+            privacy_domain=_privacy_of(fallback, models_doc, A6API_STATION, "A6API"),
+            billing_kind=BILLING_METERED, control=CONTROL_OPAQUE,
+            capabilities=_capabilities(row_item, protocol=protocol),
+            tariff=tariff, balance=balance_map.get(A6API_STATION),
+            quality=quality_for(A6API_STATION, "A6API", model),
+            cache={"hit_rate": None, "samples": 0, "at": None},
+            quota=None, relay=relay_state(A6API_STATION, model, model),
+            blocked=_blocked_reasons(denylist, model)))
+    return rows
+
+
+
+def _subscription_rows(subscriptions, plugins, routes, quality_for, notes
+                       ) -> tuple[list[dict], list[dict]]:
+    """订阅面 → (证据行, 仅清单条目)。
+
+    正向证据 = 生成路由里存在该订阅 provider 的该模型；缺证据 → no_model_entitlement_evidence，
+    配额语义未知 → quota_overage_unproven（overage_enforced 写 null）。
+    """
+    rows: list[dict] = []
+    inventory_only: list[dict] = []
+    providers = subscriptions.get("providers") if isinstance(subscriptions, dict) else None
+    covered: set[str] = set()
+    members: dict[tuple[str, str], int] = {}
+    for row in routes or ():
+        if not isinstance(row, dict) or not row.get("subscription"):
+            continue
+        upstream, model = _text(row.get("upstream")), _text(row.get("model"))
+        if upstream and model:
+            members[(upstream, model)] = members.get((upstream, model), 0) + 1
+    for key, decl in sorted((providers or {}).items()):
+        if not isinstance(decl, dict):
+            continue
+        magpie_provider = _text(decl.get("magpieProvider")) or str(key)
+        covered.add(magpie_provider)
+        for model, item in sorted((decl.get("models") or {}).items()):
+            if not isinstance(item, dict):
+                continue
+            protocol = _text(item.get("api")) or "unknown"
+            caps = _capabilities(item, protocol=protocol)
+            cost = item.get("cost") if isinstance(item.get("cost"), dict) else {}
+            inp = _ceil_micros(_num(cost.get("input"))) or 0
+            out = _ceil_micros(_num(cost.get("output"))) or 0
+            tariff = {"input": inp, "output": out,
+                      "cache_read": _ceil_micros(_num(cost.get("cacheRead"))) or inp,
+                      "cache_write": _ceil_micros(_num(cost.get("cacheWrite"))) or inp,
+                      "peak_multiplier_max": 1.0, "tier_note": "subscription_reference_price",
+                      "source": "subscription_catalog", "observed_at": None}
+            rows.append(_evidence_row(
+                station_id=str(key), provider_id=magpie_provider,
+                account_alias=str(key), canonical_model=str(model), wire=str(model),
+                protocol=protocol, privacy_domain="unknown",
+                billing_kind=BILLING_SUBSCRIPTION, control=CONTROL_ENDPOINT,
+                capabilities=caps, tariff=tariff, balance=None,
+                quality=quality_for(str(key), magpie_provider, str(model)),
+                cache={"hit_rate": None, "samples": 0, "at": None},
+                quota={"overage_enforced": None, "reset_at": None},
+                relay=None, blocked=[],
+                entitlement=bool(members.get((magpie_provider, str(model))))))
+    # auth 插件（WorkBuddy / Trae …）与已登记订阅（OpenCode Go）：本地没有逐模型清单。
+    for spec in ((plugins or {}).get("plugins") or []):
+        if not isinstance(spec, dict):
+            continue
+        name = _text(spec.get("spec")) or ""
+        if "-auth" not in name:
+            continue
+        provider = name.split("/")[-1].split("@")[0]
+        provider = provider.replace("opencode-", "").replace("-auth", "")
+        if not provider or provider in covered:
+            continue
+        covered.add(provider)
+        inventory_only.append({"station_id": provider, "provider_id": provider,
+                               "billing_kind": BILLING_SUBSCRIPTION,
+                               "control": CONTROL_ENDPOINT, "account_alias": provider,
+                               "evidence": name,
+                               "reason": "no_model_entitlement_evidence"})
+    for provider, decl in sorted(KNOWN_SUBSCRIPTIONS.items()):
+        magpie_provider = str(decl.get("magpie_provider") or provider)
+        if magpie_provider in covered:
+            continue
+        covered.add(magpie_provider)
+        inventory_only.append({"station_id": provider, "provider_id": magpie_provider,
+                               "billing_kind": BILLING_SUBSCRIPTION,
+                               "control": CONTROL_ENDPOINT, "account_alias": provider,
+                               "evidence": decl.get("evidence"),
+                               "reason": "no_model_entitlement_evidence"})
+    if inventory_only:
+        notes.append("subscription_inventory_only:{0}".format(len(inventory_only)))
+    return rows, inventory_only
+
+
+
+def _env_base(env: str | None) -> str | None:
+    text = _text(env)
+    return text.split("-")[0] if text else None
+
+
+def _coverage(*, env, routes, root, routes_path=None, generated_dir=None) -> dict:
+    """已配置客户端路由 → 经共享 Magpie 网关 / 绕开（集中表 + 生成路由推导）。
+
+    判据：该绑定在生成 routes.json 里有没有对应行（source = roles.yml#<locator>）。
+    有行 = 受 relay 面保护；无行 = 绕开（账单守卫看不见）。绑定真源 = roles.yml 集中表。
+    """
+    base = _env_base(env)
+    sources = {str(row.get("source")) for row in routes or ()}
+    managed: list[dict] = []
+    bypass: list[dict] = []
+    bindings: list[tuple[str, str]] = []
+    if base:
+        from ._host_bridge import get_roles_relpath, load_role_routes
+
+        ROLES_RELPATH = get_roles_relpath()
+
+        for locator, value in sorted(load_role_routes(Path(root), base).items()):
+            bindings.append((locator, value))
+    for locator, value in bindings:
+        entry = {"source": "{0}#{1}".format(ROLES_RELPATH, locator), "binding": value}
+        (managed if entry["source"] in sources else bypass).append(entry)
+    opencode = _load_json(Path(root) / "profiles/opencode/providers.json")
+    if isinstance(opencode, dict):
+        for provider in sorted(opencode):
+            entry = {"source": "profiles/opencode/providers.json#{0}".format(provider),
+                     "binding": provider}
+            (managed if entry["source"] in sources else bypass).append(entry)
+    # CLI 客户端（Codex/Claude）**不经生成路由**：它们的端点在各自 config 里，判据是
+    # base URL 是否指向本机网关（loopback）。非 loopback = 直连 provider，账单守卫看不见；
+    # 端点解析不出（占位符/缺字段）= unknown，既不宣称受保护也不宣称绕开。
+    unknown: list[dict] = []
+    for entry in _client_endpoints(root):
+        state = entry.pop("local_gateway")
+        entry["coverage"] = ("managed" if state is True else
+                             "bypass" if state is False else "unknown")
+        {"managed": managed, "bypass": bypass, "unknown": unknown}[entry["coverage"]].append(entry)
+    base_dir = Path(generated_dir) if generated_dir else Path(root) / "magpie/generated"
+    return {"env": env, "env_base": base,
+            "manifest": str(routes_path) if routes_path else str(base_dir),
+            "managed": managed, "bypass": bypass, "unknown": unknown,
+            "generated_routes": len([r for r in routes or ()])}
+
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def _client_endpoints(root) -> list[dict]:
+    """Codex/Claude CLI 的 provider 端点（base_url）→ 覆盖条目（带 local_gateway）。
+
+    只读配置文本、绝不读凭据字段；端点解析不出 → 记为绕开（宁可少报覆盖，不谎称受保护）。
+    """
+    out: list[dict] = []
+    toml_path = Path(root) / "profiles/codex/config.toml"
+    if toml_path.exists():
+        try:
+            from ._host_bridge import get_toml_compat
+
+            tomllib = get_toml_compat()
+
+            doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, ImportError) as _exc:   # 坏档 = 无证据
+            doc = {}
+        providers = doc.get("model_providers") if isinstance(doc, dict) else None
+        for name, block in sorted((providers or {}).items()):
+            if not isinstance(block, dict):
+                continue
+            base_url = _text(block.get("base_url"))
+            out.append({"source": "profiles/codex/config.toml#model_providers.{0}.base_url"
+                                  .format(name),
+                        "binding": str(block.get("wire_api") or name),
+                        "endpoint_host": _host_of(base_url),
+                        "local_gateway": _gateway_state(base_url)})
+    settings = _load_json(Path(root) / "profiles/claude/settings.json")
+    env_block = settings.get("env") if isinstance(settings, dict) else None
+    for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL"):
+        value = _text((env_block or {}).get(key)) if isinstance(env_block, dict) else None
+        if value is None:
+            continue
+        out.append({"source": "profiles/claude/settings.json#env.{0}".format(key),
+                    "binding": key, "endpoint_host": _host_of(value),
+                    "local_gateway": _gateway_state(value)})
+    if not any(e["source"].startswith("profiles/claude/") for e in out):
+        # 档案里没有 base URL：**profile 不路由它**，但 live 状态不可证 ⇒ unknown。
+        out.append({"source": "profiles/claude/settings.json#env.ANTHROPIC_BASE_URL",
+                    "binding": "ANTHROPIC_BASE_URL", "endpoint_host": None,
+                    "local_gateway": None,
+                    "reason": "no_base_url_in_profile"})
+    return out
+
+
+def _host_of(url) -> str | None:
+    from urllib.parse import urlsplit
+
+    text = _text(url)
+    if text is None:
+        return None
+    try:
+        return (urlsplit(text).hostname or None)
+    except ValueError:
+        return None
+
+
+def _gateway_state(url) -> bool | None:
+    """端点是否指向本机网关：True/False/None（None = 解析不出，绝不当绕开）。"""
+    host = _host_of(url)
+    if not host:
+        return None
+    return host in _LOOPBACK_HOSTS
+
+
+def _drift(models_doc, channel_rows, root, notes) -> list[dict]:
+    """registry 价目 vs 本地存档证据的漂移（只报告，绝不修改）。
+
+    当前仅对比 A6API 的 official_price（厂商挂牌价，与按量参考价是口径差不是账错）。
+    """
+    out: list[dict] = []
+    providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
+    a6 = providers.get("A6API")
+    if isinstance(a6, dict):
+        official: dict[str, dict] = {}
+        for row in channel_rows or ():
+            payload = row.get("official_price")
+            model = _text(row.get("model_name"))
+            if model is None or not isinstance(payload, dict):
+                continue
+            official.setdefault(model, payload)
+        for item in a6.get("models") or []:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            model = str(item["id"])
+            archive = official.get(model)
+            if not isinstance(archive, dict):
+                continue
+            cost = item.get("cost") if isinstance(item.get("cost"), dict) else {}
+            for field, key in (("input", "input"), ("output", "output"),
+                               ("cache_read", "cacheRead"), ("cache_write", "cacheWrite")):
+                registered = _ceil_micros(_num(cost.get(key)))
+                evidenced = _num(archive.get("{0}_price_micros".format(field)))
+                if registered is None or evidenced is None or evidenced <= 0:
+                    continue
+                if int(registered) != int(math.ceil(evidenced)):
+                    out.append({"station_id": A6API_STATION, "model": model, "field": field,
+                                "registered_micros": int(registered),
+                                "evidence_micros": int(math.ceil(evidenced)),
+                                "basis": "registered_channel_reference_vs_official_list",
+                                "evidence": "docs/pricing-evidence/a6api.channels.json"})
+    if not out:
+        notes.append("drift_none_comparable_or_zero")
+    return out
+
+
+
+def _add_reason(bucket: list[str], reason: str) -> None:
+    if reason and reason not in bucket:
+        bucket.append(reason)
+
+
+def _gate_capabilities(route, raw_caps: dict, required: dict, *, hard, soft, gap) -> None:
+    """能力门：必需字段双端显式；可选字段只在需求面声明后约束。
+
+    必需 = protocol/images/context_window/max_output（缺就只提案）；可选 = tools/effort/
+    privacy（未声明不约束，也不因目标缺口失格）。
+    """
+    for field in ("context_window", "max_output", "images"):
+        if raw_caps.get(field) is None:
+            _add_reason(soft, "capability_{0}_unknown".format(field))
+    if not required:
+        _add_reason(soft, "requirement_unknown")
+        return
+    need_protocol = required.get("protocol")
+    if need_protocol:
+        if route["protocol"] != need_protocol:
+            # 协议**不是硬门**（用户裁定 2026-11-20）：目标站用自己的 formatter 发它的协议，
+            # 跨协议同模型是合法的池成员；排序面同协议优先（relay `route_balancer`）。
+            _add_reason(gap, "protocol_variant")
+    else:
+        _add_reason(soft, "requirement_protocol_unknown")
+    for field in ("context_window", "max_output"):
+        need = required.get(field)
+        if need is None:
+            _add_reason(soft, "requirement_{0}_unknown".format(field))
+        elif raw_caps.get(field) is not None and raw_caps[field] < need:
+            _add_reason(hard, "capability_{0}_insufficient".format(field))
+    if required.get("images") is True and raw_caps.get("images") is False:
+        _add_reason(hard, "capability_images_insufficient")
+    for field in ("tools", "effort"):
+        need = required.get(field)
+        if need is None:
+            continue
+        have = raw_caps.get(field)
+        if have is None:
+            _add_reason(gap, "capability_{0}_target_unknown".format(field))
+        elif bool(have) != bool(need):
+            _add_reason(hard, "capability_{0}_mismatch".format(field))
+    need_privacy = required.get("privacy")
+    if need_privacy:
+        if route["privacy_domain"] == "unknown":
+            _add_reason(gap, "capability_privacy_target_unknown")
+        elif route["privacy_domain"] != need_privacy:
+            _add_reason(hard, "capability_privacy_mismatch")
+
+
+def _gate_quality(row: dict, *, policy: dict, now: float, soft, gap) -> None:
+    """质量门（复用 `billing_autopilot._quality_rejection`：20 观测 / 90% / 10% / 2h）。"""
+    quality = row.get("quality") if isinstance(row.get("quality"), dict) else {}
+    observations = int(_num(quality.get("observations")) or 0)
+    at = _parse_ts(quality.get("at"))
+    success = _num(quality.get("success_rate"))
+    partial = _num(quality.get("partial_stream_rate"))
+    profile = {"requests": observations, "success_rate": success,
+               "partial_rate": partial, "last_ts": at,
+               "fresh": bool(at is not None and (now - at) <= QUALITY_TTL_S)}
+    rejection, _canary = billing_autopilot._quality_rejection(profile, policy)
+    if observations <= 0 or at is None:
+        _add_reason(gap, "quality_unknown")
+        return
+    if rejection == "quality_stale":
+        # 同 balance_stale：过期质量证据不得再算 selectable（relay evidence_expired）。
+        _add_reason(soft, "quality_stale")
+    elif rejection == "quality_insufficient_samples":
+        _add_reason(gap, "quality_insufficient_samples:{0}".format(observations))
+    elif rejection == "quality_success_low":
+        _add_reason(soft, "quality_success_low:{0:.4f}".format(float(success or 0.0)))
+    elif rejection == "quality_partial_streams":
+        _add_reason(soft, "quality_partial_streams:{0:.4f}".format(float(partial or 0.0)))
+
+
+def _gate_tariff(route: dict, *, now: float, soft, gap) -> None:
+    tariff = route["tariff"]
+    at = _parse_ts(tariff.get("observed_at"))
+    if tariff.get("source") in (None, "missing"):
+        _add_reason(soft, "tariff_missing")
+        return
+    if not tariff.get("input") or not tariff.get("output"):
+        _add_reason(soft, "tariff_unpriceable")
+        return
+    if tariff.get("source") == "configured":
+        # 配置锚不是观测证据（§3.1）：可以解释价目，不能作为自动选路的定价依据。
+        # 例外=内网公司站：没有站方观测通道，registry 就是权威锚（见 INTERNAL_STATIONS）。
+        if route.get("station_id") not in INTERNAL_STATIONS:
+            _add_reason(gap, "tariff_source_configured")
+    if at is None:
+        _add_reason(gap, "tariff_observed_at_unknown")
+        return
+    if (now - at) > TARIFF_TTL_S and tariff.get("source") != "configured":
+        _add_reason(soft, "tariff_stale")
+
+
+def _gate_balance(row: dict, *, now: float, hard, soft, gap) -> None:
+    if str(row.get("station_id")) in INTERNAL_STATIONS:
+        # 内网公司站没有余额读数面（不是预付钱包）：缺余额不是「证据缺口」。
+        return
+    balance = row.get("balance") if isinstance(row.get("balance"), dict) else None
+    if balance is None:
+        _add_reason(gap, "balance_missing")
+        return
+    usd, at = _num(balance.get("usd")), _parse_ts(balance.get("at"))
+    if usd is None:
+        _add_reason(gap, "balance_missing")
+        return
+    if usd <= 0:
+        _add_reason(hard, "balance_insufficient")
+        return
+    if at is None:
+        _add_reason(gap, "balance_observed_at_unknown")
+        return
+    if (now - at) > BALANCE_TTL_S:
+        # 与 relay 同口径：过期余额证据 ⇒ observable_only（不是「诊断缺口仍可选」）。
+        # 此前 Python 报 selectable、relay 却按 evidence_expired 跳过，同一快照三种可用性。
+        _add_reason(soft, "balance_stale")
+
+
+def _gate_membership(route: dict, row: dict, *, hard, soft, gap) -> None:
+    if route["billing_kind"] == BILLING_METERED:
+        relay = row.get("relay")
+        if relay is False:
+            _add_reason(hard, "relay_coverage_false")
+        elif relay is None:
+            _add_reason(gap, "relay_coverage_missing")
+        return
+    if row.get("entitlement") is not True:
+        _add_reason(soft, "no_model_entitlement_evidence")
+    quota = row.get("quota") if isinstance(row.get("quota"), dict) else {}
+    if quota.get("overage_enforced") is not True:
+        _add_reason(soft, "quota_overage_unproven")
+
+
+def _quality_entry(row: dict) -> dict:
+    quality = row.get("quality") if isinstance(row.get("quality"), dict) else {}
+    return {"observations": int(_num(quality.get("observations")) or 0),
+            "success_rate": float(_num(quality.get("success_rate")) or 0.0),
+            "partial_stream_rate": float(_num(quality.get("partial_stream_rate")) or 0.0),
+            "client_cancel_rate": _num(quality.get("client_cancel_rate")),
+            "ttft_p50_ms": _num(quality.get("ttft_p50_ms"))}
+
+
+def _tariff_entry(row: dict) -> dict:
+    tariff = row.get("tariff") if isinstance(row.get("tariff"), dict) else {}
+    peak = _num(tariff.get("peak_multiplier_max"))
+    return {"input": int(_num(tariff.get("input")) or 0),
+            "output": int(_num(tariff.get("output")) or 0),
+            "cache_read": int(_num(tariff.get("cache_read")) or 0),
+            "cache_write": int(_num(tariff.get("cache_write")) or 0),
+            "peak_multiplier_max": max(1.0, peak) if peak is not None else 1.0,
+            "tier_note": _text(tariff.get("tier_note")),
+            "source": _text(tariff.get("source")) or "missing",
+            "observed_at": _iso(_parse_ts(tariff.get("observed_at")))}
+
+
+def _quota_entry(row: dict) -> dict | None:
+    quota = row.get("quota")
+    if not isinstance(quota, dict):
+        return None
+    enforced = quota.get("overage_enforced")
+    return {"overage_enforced": enforced if isinstance(enforced, bool) else None,
+            "reset_at": _iso(_parse_ts(quota.get("reset_at")))}
+
+
+def _freshness_entry(row: dict) -> dict:
+    tariff = row.get("tariff") if isinstance(row.get("tariff"), dict) else {}
+    balance = row.get("balance") if isinstance(row.get("balance"), dict) else {}
+    quality = row.get("quality") if isinstance(row.get("quality"), dict) else {}
+    cache = row.get("cache") if isinstance(row.get("cache"), dict) else {}
+    return {"tariff_at": _iso(_parse_ts(tariff.get("observed_at"))),
+            "balance_at": _iso(_parse_ts(balance.get("at"))),
+            "quality_at": _iso(_parse_ts(quality.get("at"))),
+            "cache_at": _iso(_parse_ts(cache.get("at")))}
+
+
+def _ranker_row(route: dict, row: dict) -> dict:
+    """契约 route → `channel_ranker` 认的行（只翻译键，不重算数学）。"""
+    cache = row.get("cache") if isinstance(row.get("cache"), dict) else {}
+    hit = _num(cache.get("hit_rate"))
+    samples = int(_num(cache.get("samples")) or 0)
+    quality = route["quality"]
+    # `model_name` 必须是**池名**：`channel_ranker.rank_channels` 按 `model_name` 逐字
+    # 过滤候选，只改外层分组键而不改这里，异名成员会被整段丢掉（甚至全组 ranker_ineligible）。
+    rank = {"channel_id": route["route_id"], "model_name": route["pool_model"],
+            "pricing_currency": "USD", "pricing_unit": "per_1m_tokens",
+            "charge_type": "per_token",
+            "input_price_micros": route["tariff"]["input"],
+            "output_price_micros": route["tariff"]["output"],
+            "cache_read_price_micros": route["tariff"]["cache_read"],
+            "cache_write_price_micros": route["tariff"]["cache_write"],
+            "recent_success_rate": int(round(quality["success_rate"] * 10000)),
+            "sample_count": quality["observations"],
+            "last_sample_at": _parse_ts(route["freshness"]["quality_at"]),
+            "authenticity_guaranteed": row.get("authenticity_guaranteed") is True,
+            "listing_availability": 1}
+    if hit is None or samples < CACHE_MIN_SAMPLES:
+        # 无同渠道 24h 实测 ⇒ 缓存收益按 0 计（声明命中只展示、绝不计分）。
+        rank["cache_hit_state"] = "no_data"
+    else:
+        rank["cache_hit_state"] = "rate"
+        rank["cache_hit_rate_24h"] = int(round(hit * 10000))
+    if quality.get("ttft_p50_ms") is not None:
+        rank["p50_ttft_ms"] = quality["ttft_p50_ms"]
+    return rank
+
+
+def _entry(row: dict, *, now: float, policy: dict, required: dict,
+           pool_models: dict | None = None,
+           balance_blocked: frozenset[str] = frozenset(),
+           failed_routes: frozenset[str] = frozenset(),
+           failed_pairs: frozenset[tuple[str, str]] = frozenset()) -> dict:
+    """证据行 → {route(契约字段恰好), hard[], soft[], ranker|None}。"""
+    hard: list[str] = []
+    soft: list[str] = []
+    raw_caps = row.get("capabilities") if isinstance(row.get("capabilities"), dict) else {}
+    control = row.get("control") if row.get("control") in (CONTROL_ENDPOINT, CONTROL_OPAQUE) \
+        else CONTROL_ENDPOINT
+    canonical = _text(row.get("canonical_model")) or "unknown"
+    route = {
+        "route_id": row.get("route_id") or route_id_for(
+            row.get("station_id"), row.get("provider_id"), row.get("wire"),
+            row.get("account_alias"), row.get("channel_id")),
+        "station_id": _text(row.get("station_id")) or "unknown",
+        "provider_id": _text(row.get("provider_id")) or "unknown",
+        "canonical_model": canonical,
+        # 池归属：已声明等价组的成员共用一个池名（组名），未声明 ⇒ 逐字等于 canonical。
+        # `canonical_model` 恒保留成员自己的身份（能力包线、协议、wire 都按它查）。
+        "pool_model": (pool_models or {}).get(canonical, canonical),
+        "wire": _text(row.get("wire")) or "unknown",
+        "protocol": _text(row.get("protocol")) or "unknown",
+        "privacy_domain": _text(row.get("privacy_domain")) or "unknown",
+        "billing_kind": row.get("billing_kind") if row.get("billing_kind") in
+        (BILLING_METERED, BILLING_SUBSCRIPTION) else BILLING_METERED,
+        "control": control,
+        "capabilities": {"context_window": int(raw_caps.get("context_window") or 0)
+                         if isinstance(raw_caps.get("context_window"), (int, float))
+                         and not isinstance(raw_caps.get("context_window"), bool) else 0,
+                         "max_output": int(raw_caps.get("max_output") or 0)
+                         if isinstance(raw_caps.get("max_output"), (int, float))
+                         and not isinstance(raw_caps.get("max_output"), bool) else 0,
+                         "images": _cap_bool(raw_caps.get("images")) is True,
+                         "tools": _cap_bool(raw_caps.get("tools")) is True,
+                         "effort": _cap_bool(raw_caps.get("effort")) is True},
+        "freshness": _freshness_entry(row),
+        "quality": _quality_entry(row),
+        "tariff": _tariff_entry(row),
+        "quota": _quota_entry(row),
+        "exclusion_reasons": [],
+        # 证据缺口（不排除）：未知质量/缺余额读数/配置锚价/能力面未知。用户裁定（2026-11-20）：
+        # 这些不足以把同模型的路踢出池——否则池永远凑不出 5–10 条；缺口只用于排序靠后。
+        "evidence_gaps": [],
+        "classification": CLASS_SELECTABLE,
+        # 评分/别名字段：score 由池排序回填（未进成本边界 = null），别名取自身份行，
+        # 缓存域只有**已证实**时才写（其余 null，绝不用声明值冒充实测）。
+        "score": None,
+        "account_alias": _text(row.get("account_alias")),
+        "cache_domain": _text(row.get("cache_domain")),
+    }
+    def _positive(value):
+        number = _num(value)
+        return number if number is not None and number > 0 else None
+
+    caps_for_gate = {"context_window": _positive(raw_caps.get("context_window")),
+                     "max_output": _positive(raw_caps.get("max_output")),
+                     "images": _cap_bool(raw_caps.get("images")),
+                     "tools": _cap_bool(raw_caps.get("tools")),
+                     "effort": _cap_bool(raw_caps.get("effort"))}
+    if not _text(row.get("canonical_model")) or not _text(row.get("wire")):
+        # 模型身份不全 = 目录里不可派发（绝不写一条 "unknown" 路由冒充可用）。
+        _add_reason(hard, "canonical_model_unknown")
+    gap: list[str] = []
+    _gate_capabilities(route, caps_for_gate, required, hard=hard, soft=soft, gap=gap)
+    _gate_tariff(route, now=now, soft=soft, gap=gap)
+    if route["billing_kind"] == BILLING_METERED:
+        _gate_balance(row, now=now, hard=hard, soft=soft, gap=gap)
+    _gate_membership(route, row, hard=hard, soft=soft, gap=gap)
+    _gate_quality(row, policy=policy, now=now, soft=soft, gap=gap)
+    for reason in row.get("blocked") or ():
+        text = _text(reason)
+        if text:
+            _add_reason(hard, text)
+    if route["route_id"] in failed_routes \
+            or (route["station_id"], route["wire"]) in failed_pairs:
+        # 跨站改派被真实上游拒绝（含 403 access denied 等非余额失败）：摘这条路由。
+        _add_reason(hard, "route_failed_upstream")
+    if route["station_id"] in balance_blocked:
+        # 真实上游 402/403 + 余额措辞（relay 账本）：该站在 TTL 内不可派发。
+        _add_reason(hard, "balance_observed_upstream")
+    route["exclusion_reasons"] = list(hard) + [r for r in soft if r not in hard]
+    route["evidence_gaps"] = [r for r in gap if r not in hard and r not in soft]
+    route["classification"] = (CLASS_UNAVAILABLE if hard else
+                               CLASS_OBSERVABLE if soft else CLASS_SELECTABLE)
+    ranker = None if (hard or soft) else _ranker_row(route, row)
+    return {"route": route, "hard": hard, "soft": soft, "gap": gap, "ranker": ranker}
+
+
+def _class_key(entry: dict) -> tuple:
+    """兼容请求类：计费类型 / 协议 / 隐私域不同的路不可比（绝不跨类打分）。
+
+    能力差异由能力门逐条裁决，不由队列拆分承担（否则同价同协议会被拆成碎片）；
+    订阅必须与按量分队列，绝不占主池「前 ≤5」名额。
+    """
+    route = entry["route"]
+    # 协议不进队列键（用户裁定 2026-11-20）：跨协议同模型可比、可入同一池；同协议只是
+    # relay 排序偏好（`protocol_variant` 软原因）。计费类型与隐私域仍是硬分组边界。
+    return (route["billing_kind"], route["privacy_domain"])
+
+
+def _adaptive_width(costs: list[float]) -> int:
+    """top N + 范围阈值定池宽：取最低 N 条为基准，再把价格在第 N 条 ×(1+band) 以内的
+    合格报价一并纳入（同价段整段展开而非被 N 截断），不设宽度硬上限。
+
+    绝不为凑数纳入超过阈值的贵路；调用方按「场景分层 → 评分」排序取前 width 条。
+    """
+    top = sorted(float(c) for c in costs)
+    if not top:
+        return 0
+    if len(top) <= POOL_TARGET_MIN:
+        return len(top)
+    base = min(POOL_TARGET_N, len(top))
+    boundary = top[base - 1]
+    limit = boundary * (1.0 + POOL_RANGE_BAND)
+    limit += abs(limit) * 1e-9      # 浮点安全：阈值边界本身必须可含
+    width = sum(1 for c in top if c <= limit)
+    return max(POOL_TARGET_MIN, width)
+
+
+def _quantile(sorted_values: list[float], q: float) -> float:
+    """线性插值分位数（输入必须已升序；空列表不可调用）。"""
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    pos = (len(sorted_values) - 1) * q
+    low = int(math.floor(pos))
+    high = int(math.ceil(pos))
+    if low == high:
+        return sorted_values[low]
+    return sorted_values[low] + (sorted_values[high] - sorted_values[low]) * (pos - low)
+
+
+def _dominant_protocol(cohort: list[dict]) -> str | None:
+    """队列的主协议（仅作报告面标注；协议不再是分组边界）。"""
+    counts: dict[str, int] = {}
+    for entry in cohort:
+        proto = entry["route"].get("protocol")
+        if isinstance(proto, str) and proto:
+            counts[proto] = counts.get(proto, 0) + 1
+    if not counts:
+        return None
+    return max(sorted(counts), key=lambda k: counts[k])
+
+
+def _rank_cohort(cohort: list[dict], *, model: str, class_key: tuple, workload,
+                 weights: dict | None, env=None) -> dict:
+    """一个 (pool_model, 兼容类) 队列：场景分层 → 层内评分 → 按价格分布定宽。
+
+    model 是池名；组内成员各自的 canonical_model 列在 canonical_models 里。
+    """
+    pool = {"pool_model": model,
+            "canonical_model": model,
+            "canonical_models": sorted({e["route"]["canonical_model"] for e in cohort}),
+            "request_class": {"billing_kind": class_key[0],
+                              "privacy_domain": class_key[1],
+                              "protocol": _dominant_protocol(cohort)},
+            "candidates": len(cohort), "eligible": 0, "selectable": 0,
+            "boundary_usd": None, "scores": [], "reason": None}
+    candidates = [e for e in cohort if e["ranker"] is not None]
+    pool["eligible"] = len(candidates)
+    if not candidates:
+        return pool
+    try:
+        ranked = rank_channels([e["ranker"] for e in candidates], model, workload,
+                               weights or WEIGHTS)
+    except ValueError as exc:
+        pool["reason"] = "ranker_ineligible:{0}".format(exc)
+        for entry in candidates:
+            # ranker 剔除（停用/不可售/价目不可评）：既不 selectable，也不当「不存在」。
+            entry["soft"].append("ranker_ineligible")
+            entry["route"]["exclusion_reasons"].append("ranker_ineligible")
+            entry["route"]["classification"] = CLASS_OBSERVABLE
+            entry["ranker"] = None
+        pool["eligible"] = 0
+        return pool
+    costs = sorted(r["cost_usd"] for r in ranked["ranking"])
+    width = _adaptive_width(costs)
+    by_id = {e["route"]["route_id"]: e for e in candidates}
+    # 排序 = 场景分层 → 层内评分（含成本权重）→ 成本 → route_id。
+    # 场景固定站/订阅站永远排在计费中转之前：价格只在中转站之间做寻优。
+    ordered = sorted(
+        ranked["ranking"],
+        key=lambda r: (
+            _scenario_tier((by_id.get(str(r["channel_id"])) or {}).get(
+                "route", {}).get("station_id"), env),
+            -float(r["score"]), float(r["cost_usd"]), str(r["channel_id"])))
+    chosen = ordered[:width]
+    boundary = max((float(r["cost_usd"]) for r in chosen), default=0.0)
+    tolerance = max(abs(boundary), 1e-12) * 1e-9
+    inside = [r for r in ordered if float(r["cost_usd"]) <= boundary + tolerance]
+    # 边界内**每条**合格路都落评分：`score` 是「该池排序分」，读方既能复核前 N 的顺序，
+    # 也能看到被截断者的分。
+    for item in inside:
+        entry = by_id.get(str(item["channel_id"]))
+        if entry is not None:
+            entry["route"]["score"] = round(float(item["score"]), 6)
+    chosen_ids: set[str] = set()
+    for item in chosen:
+        entry = by_id.get(str(item["channel_id"]))
+        if entry is None:      # pragma: no cover - ranker 只回传输入里的 channel_id
+            continue
+        chosen_ids.add(entry["route"]["route_id"])
+        entry["route"]["classification"] = CLASS_SELECTABLE
+        pool["scores"].append({"route_id": entry["route"]["route_id"],
+                               "score": round(float(item["score"]), 6),
+                               "effective_cost_usd": round(float(item["cost_usd"]), 9),
+                               "cache_scored": round(float(item["claimed_hit_rate"]), 6)})
+    for entry in candidates:
+        if entry["route"]["route_id"] in chosen_ids:      # 初分类即 SELECTABLE 的也必须核验
+            continue
+        # 合格但没进本轮前 ≤5（越出成本边界或被截断）：不是「不合格」，只是不在本轮
+        # 规划队列里。绝不能因为是「初始无软因」就保留 SELECTABLE——那会让没评分、
+        # 也没进 chosen 的路冒充可选（10→5 截断时的真实缺陷）。
+        entry["soft"].append("outside_planning_boundary")
+        entry["route"]["exclusion_reasons"].append("outside_planning_boundary")
+        entry["route"]["classification"] = CLASS_OBSERVABLE
+    pool["selectable"] = len(chosen)
+    pool["boundary_usd"] = round(float(boundary), 9)
+    return pool
+
+
+def build_snapshot(rows: list[dict], *, now=None, policy: dict | None = None,
+                   workload=None, weights: dict | None = None,
+                   required: dict | None = None, env=None,
+                   model_groups=None, state_dir=None) -> dict:
+    """证据行 → {"routes": [...], "pools": [...]}（除余额账本外零 IO、零写盘）。
+
+    池分组/ranker/pool_thin 按 pool_model，能力包线仍按成员自己的 canonical_model 查（组
+    只放宽同池竞争）。state_dir 给出时读 balance-failures.jsonl，TTL 内有上游余额拒绝的站
+    全部硬排除 balance_observed_upstream；None = 纯函数路径（不隐式读本机状态）。
+    """
+    now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
+    pol = policy if isinstance(policy, dict) else billing_autopilot.DEFAULT_LAYER_POLICY
+    req = required if isinstance(required, dict) else {}
+    pool_models = pool_model_map(model_groups)
+    blocked_stations = (frozenset(load_balance_failures(state_dir, now=now_ts))
+                        if state_dir is not None else frozenset())
+    failures = (load_route_failures(state_dir, now=now_ts)
+                if state_dir is not None else {"ids": {}, "pairs": {}})
+    failed_routes = frozenset(failures["ids"])
+    failed_pairs = frozenset(failures["pairs"])
+    w = workload or Workload()
+    entries = [_entry(row, now=now_ts, policy=pol,
+                      required=req.get(str(row.get("canonical_model"))) or {},
+                      pool_models=pool_models,
+                      balance_blocked=blocked_stations,
+                      failed_routes=failed_routes,
+                      failed_pairs=failed_pairs)
+               for row in rows or () if isinstance(row, dict)]
+    by_model: dict[str, list[dict]] = {}
+    for entry in entries:
+        by_model.setdefault(entry["route"]["pool_model"], []).append(entry)
+    pools: list[dict] = []
+    selectable_count: dict[str, int] = {}
+    for model in sorted(by_model):
+        classes: dict[tuple, list[dict]] = {}
+        for entry in by_model[model]:
+            classes.setdefault(_class_key(entry), []).append(entry)
+        for class_key in sorted(classes, key=lambda k: tuple(str(x) for x in k)):
+            pool = _rank_cohort(classes[class_key], model=model, class_key=class_key,
+                                workload=w, weights=weights, env=env)
+            pools.append(pool)
+            if class_key[0] == BILLING_METERED:
+                # 主池宽度只数**按量**可选路：订阅只作 fallback 层，绝不把主池「凑宽」。
+                selectable_count[model] = selectable_count.get(model, 0) + pool["selectable"]
+    for model in sorted(by_model):
+        count = selectable_count.get(model, 0)
+        if count < POOL_TARGET_MIN:
+            # pool_thin 描述的是**池**而不是单条路：该模型每条候选都带上，读者才不会
+            # 因为只看到其中一条就误判池子够宽（分类仍是各条自己的结论）。
+            reason = "pool_thin:{0}".format(count)
+            for entry in by_model[model]:
+                _add_reason(entry["route"]["exclusion_reasons"], reason)
+    routes = [entry["route"] for entry in sorted(
+        entries, key=lambda e: (e["route"]["canonical_model"], e["route"]["route_id"]))]
+    return {"routes": routes, "pools": pools}
+
+
+# 快照发布、读取与清单报告已抽离至 catalog_publish.py 并于顶部 re-export。
+
+
+def build_catalog(*, now=None, policy=None, workload=None, weights=None,
+                  **collect_kwargs) -> dict:
+    """收集 → 分类/排序 → 报告（不发布）：collect_kwargs 原样透传 collect_inputs。"""
+    now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
+    inputs = collect_inputs(now=now_ts, **collect_kwargs)
+    built = build_snapshot(inputs["rows"], now=now_ts, policy=policy,
+                           workload=workload, weights=weights,
+                           required=inputs.get("required"),
+                           env=collect_kwargs.get("env"),
+                           model_groups=inputs.get("model_groups"),
+                           state_dir=collect_kwargs.get("state_dir"))
+    catalog = {"routes": built["routes"], "pools": built["pools"], "inputs": inputs,
+               "a6api": inputs.get("a6api") or {},
+               "inventory_only": inputs.get("inventory_only") or [],
+               "generated_at": _iso(now_ts)}
+    catalog["report"] = report_from_catalog(catalog, snapshot=None)
+    return catalog
+
+
+def build_and_publish(*, now=None, state_dir=None, path=None, reset_revision: bool = False,
+                      allow_revision_drop: bool = False, **kwargs) -> dict:
+    """收集 → 构建 → 发布；返回 {"status", "revision", "path", "catalog", "report"}。
+
+    state_dir 同时用于发布落点与尝试上限证据（读的账本目录与写的快照目录必须同一个）。
+    发布失败绝不影响调用方本轮（runner 只记日志并保留上一份）。
+    """
+    now_ts = float(now if now is not None else datetime.datetime.now().timestamp())
+    catalog = build_catalog(now=now_ts, state_dir=state_dir, **kwargs)
+    published = publish_catalog(catalog, state_dir=state_dir, path=path, now=now_ts,
+                                reset_revision=reset_revision,
+                                allow_revision_drop=allow_revision_drop)
+    catalog["report"] = report_from_catalog(catalog, snapshot=published)
+    return {"status": published.get("status"), "revision": published.get("revision"),
+            "path": published.get("path"), "published": published,
+            "catalog": catalog, "report": catalog["report"]}
