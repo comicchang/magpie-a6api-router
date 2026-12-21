@@ -365,6 +365,9 @@ def test_p0_1_internal_and_preserve_uid_excluded_from_balance_alias_reversal(mon
                     "corp-alias": "corp-main",
                 },
                 "preserve_uid_stations": ["corp-solo"],
+                "internal_stations": ["corp-ext"],
+                "private_domain_stations": ["corp-ext"],
+                "no_price_optimization_stations": ["corp-ext"],
                 "stations": [
                     {
                         "id": "relay-a",
@@ -399,6 +402,9 @@ def test_p0_1_internal_and_preserve_uid_excluded_from_balance_alias_reversal(mon
     assert "corp-remote" not in loaded["balance_aliases"]
     assert "corp-solo-alt" not in loaded["balance_aliases"]
     assert "corp-solo" in loaded["preserve_uid_stations"]
+    assert "corp-ext" in loaded["internal_stations"]
+    assert "corp-ext" in loaded["private_stations"]
+    assert "corp-ext" in loaded["no_price_optimization_stations"]
 
     rev = bg._build_console_to_route_aliases(
         loaded["balance_aliases"],

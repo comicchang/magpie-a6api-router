@@ -359,8 +359,29 @@ def load_stations_overlay(env: Mapping[str, str] | None = None) -> dict[str, Any
                 provider_domains[ks] = vs
 
     internal_set: set[str] = set()
-    no_price_opt_set: set[str] = set()
-    private_set: set[str] = set()
+    raw_internal = meta.get("internal_stations")
+    if isinstance(raw_internal, (list, tuple)):
+        for entry in raw_internal:
+            s = str(entry).strip().lower()
+            if s:
+                internal_set.add(s)
+
+    no_price_opt_set: set[str] = set(internal_set)
+    raw_no_price_opt = meta.get("no_price_optimization_stations")
+    if isinstance(raw_no_price_opt, (list, tuple)):
+        for entry in raw_no_price_opt:
+            s = str(entry).strip().lower()
+            if s:
+                no_price_opt_set.add(s)
+
+    private_set: set[str] = set(internal_set)
+    raw_private = meta.get("private_domain_stations")
+    if isinstance(raw_private, (list, tuple)):
+        for entry in raw_private:
+            s = str(entry).strip().lower()
+            if s:
+                private_set.add(s)
+
     preserve_uid_set: set[str] = set()
     raw_preserve_uid = meta.get("preserve_uid_stations")
     if isinstance(raw_preserve_uid, (list, tuple)):

@@ -51,6 +51,21 @@
           "items": { "type": "string", "minLength": 1 },
           "description": "Station/provider IDs whose hyphenated uid must be preserved verbatim (not folded to the first hyphen segment) and excluded from balance_aliases reverse mapping."
         },
+        "internal_stations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Additional internal station IDs (exempt from price optimization and balance_aliases reverse folding)."
+        },
+        "private_domain_stations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Station IDs participating in private-domain model isolation."
+        },
+        "no_price_optimization_stations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Station IDs excluded from automatic price-optimization swaps."
+        },
         "extra_model_prefixes": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 },
@@ -95,7 +110,8 @@
               "station_id": { "type": "string", "minLength": 1 },
               "label": { "type": "string", "minLength": 1 },
               "pricing_file": { "type": "string", "minLength": 1 },
-              "rmb_per_usd": { "type": "number", "exclusiveMinimum": 0 }
+              "rmb_per_usd": { "type": "number", "exclusiveMinimum": 0 },
+              "basis": { "type": "string" }
             }
           }
         },
