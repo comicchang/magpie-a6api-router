@@ -47,8 +47,9 @@ from typing import Any
 
 # 与 billing_events.STATE_DIR_ENV_VARS 同序（那边 import 会拖起 a6api 抓取面，本模块只做
 # 一个 JSON 档的读写，故在此重复声明而不是 import 那份重型依赖）。
-STATE_DIR_ENV_VARS = ("MAGPIE_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR")
+STATE_DIR_ENV_VARS = ("MAGPIE_BILLING_STATE_DIR", "DOTAI_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR")
 DEFAULT_STATE_DIR = Path("~/.local/share/magpie/billing-guard").expanduser()
+LEGACY_STATE_DIR = Path("~/.local/share/dotai/billing-guard").expanduser()
 SNAPSHOT_FILENAME = "usage-snapshots.json"
 LOCK_FILENAME = "usage-snapshots.lock"
 SCHEMA_VERSION = 1
@@ -74,6 +75,10 @@ def state_dir(override: str | Path | None = None) -> Path:
         value = (os.environ.get(name) or "").strip()
         if value:
             return Path(value).expanduser()
+    if DEFAULT_STATE_DIR.exists():
+        return DEFAULT_STATE_DIR
+    if LEGACY_STATE_DIR.exists():
+        return LEGACY_STATE_DIR
     return DEFAULT_STATE_DIR
 
 

@@ -22,13 +22,17 @@ import {
   bindHostShutdown,
   createCsrfToken,
   defaultCacheBaseDir,
+  envGet,
   extractPluginEnv,
   findWorkspaceRoot,
   injectCsrfMeta,
   isLoopbackHost,
   isLoopbackOrigin,
+  killSwitchPaths,
   listenWithRetry,
+  loadStationsOverlay,
   pyCmd as sharedPyCmd,
+  resolveCachePath,
   verifyCsrfToken,
 } from "./vendor/magpie-shared/runtime.mjs"
 import {
@@ -150,7 +154,7 @@ export const STATUS_STALE_AFTER_S = 30 * 60
 export function statusSnapshotPath(options = {}) {
   return options?.statusSnapshotPath
     || process.env.A6API_ROUTER_STATUS_SNAPSHOT
-    || join(defaultCacheBaseDir(), "a6api-router", "status.json")
+    || resolveCachePath(["a6api-router", "status.json"])
 }
 
 /** 一键优化冷却：同一台机器 10 分钟内只允许一次全量成员收敛，防手动连点。 */
@@ -487,7 +491,7 @@ export function appendCompletion(entry, dir = COMPLETIONS_DIR) {
 
 /** 单飞 tick（可注入 run/log/record 供测试）：上一轮未完直接跳过；kill switch 在场直接停用。 */
 export function makeTick(job, deps) {
-  const { run, log = console, now = Date.now, record, killSwitchDir = KILL_SWITCH_DIR } = deps
+  const { run, log = console, now = Date.now, record, killSwitchDir = null } = deps
   let running = false
   return async function tick() {
     if (running) {
@@ -498,11 +502,14 @@ export function makeTick(job, deps) {
     const t0 = now()
     let r
     try {
-      // 任务级 kill switch（`~/.cache/magpie/<job>.disabled`）：文件在场即不 spawn，
-      // 落一条 disabled 完成（不刷成功水位——停用不是「刚巡检过且健康」）。
-      // 与脚本自带的同名开关是同一个文件，两侧口径一致，不构成旁路。
-      if (job.killSwitch && existsSync(join(killSwitchDir, job.killSwitch))) {
-        r = { code: 0, disabled: true, kill_switch: join(killSwitchDir, job.killSwitch) }
+      // 任务级 kill switch（优先新目录 `~/.cache/magpie/<job>.disabled`，兼容旧目录 `~/.cache/dotai/<job>.disabled`）：
+      // 文件在场即不 spawn，落一条 disabled 完成（不刷成功水位——停用不是「刚巡检过且健康」）。
+      const ksCandidates = job.killSwitch
+        ? (killSwitchDir ? [join(killSwitchDir, job.killSwitch)] : killSwitchPaths(job.killSwitch))
+        : []
+      const hitKs = ksCandidates.find((p) => existsSync(p))
+      if (hitKs) {
+        r = { code: 0, disabled: true, kill_switch: hitKs }
         log.log(`[a6api-sched] ${job.name} 已停用（kill switch）：${r.kill_switch}`)
         if (record) record(completionRecord(job, r, t0, now() - t0))
         return r
@@ -541,10 +548,10 @@ export function makeTick(job, deps) {
 
 /** 启动整组周期任务；返回 timers（测试可 clearInterval 清场）。 */
 export function startScheduler(options = {}, deps = {}) {
-  if (options?.scheduleOff || process.env.MAGPIE_A6_JOBS === "0") return []
+  if (options?.scheduleOff || envGet(["MAGPIE_A6_JOBS", "DOTAI_A6_JOBS"]) === "0") return []
   const { run, log = console, timers = { setTimeout, setInterval }, jitter = 30_000 } = deps
   const repo = deps.repo ?? findRepo()
-  const runner = run ?? ((job) => (repo ? runPython(repo, job.script, job.args, job.timeoutMs, options) : Promise.resolve({ error: "workspace repo not found（设 MAGPIE_WORKSPACE）" })))
+  const runner = run ?? ((job) => (repo ? runPython(repo, job.script, job.args, job.timeoutMs, options) : Promise.resolve({ error: "workspace repo not found（设 MAGPIE_WORKSPACE 或 DOTAI_REPO）" })))
   const record = deps.record ?? appendCompletion
   const out = []
   let spread = 0
@@ -568,14 +575,14 @@ export function startScheduler(options = {}, deps = {}) {
 // 零 spawn、零远端：只读本地 ~/.local/share/magpie/billing-guard（stations.json /
 // circuits.json）。鉴权/同源沿用本插件既有形态（只监听 127.0.0.1，无 token 面）。
 
-/** 账单防护状态目录：options.billingStateDir > MAGPIE_BILLING_STATE_DIR > 共享默认/覆盖。 */
+/** 账单防护状态目录：options.billingStateDir > MAGPIE_BILLING_STATE_DIR > DOTAI_BILLING_STATE_DIR > 共享默认/覆盖。 */
 export function billingStateDir(options = {}) {
-  return options?.billingStateDir || process.env.MAGPIE_BILLING_STATE_DIR || sharedBillingStateDir()
+  return options?.billingStateDir || envGet(["MAGPIE_BILLING_STATE_DIR", "DOTAI_BILLING_STATE_DIR"]) || sharedBillingStateDir()
 }
 
 /** A6API 视角的账单防护数据（纯本地读，可单测）：无 a6api 条目 = station:null，不报错。 */
 export function readA6apiProtection({ stateDir = null, now = Date.now() } = {}) {
-  const dir = stateDir || process.env.MAGPIE_BILLING_STATE_DIR || sharedBillingStateDir()
+  const dir = stateDir || envGet(["MAGPIE_BILLING_STATE_DIR", "DOTAI_BILLING_STATE_DIR"]) || sharedBillingStateDir()
   const base = readBillingProtection({ stateDir: dir, now, stationFilter: "a6api" })
   return {
     ok: true,
@@ -867,7 +874,10 @@ function serve(port, options) {
               .end(JSON.stringify({ ok: false, error: "forbidden: token required for domain=all" }))
             return
           }
-          const domain = ["a6api", "relay", "all"].includes(rawDomain) ? rawDomain : "a6api"
+          const overlayDomains = new Set(Object.values(loadStationsOverlay().providerDomains || {}))
+          const domain = ["a6api", "relay", "all"].includes(rawDomain) || overlayDomains.has(rawDomain)
+            ? rawDomain
+            : "a6api"
           const { js } = renderDomainUsageScript({ domain })
           res.writeHead(200, {
             "content-type": "text/javascript; charset=utf-8",

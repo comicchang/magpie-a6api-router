@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/comicchang/magpie-a6api-router/blob/main/docs/stations.schema.json",
+  "title": "Magpie A6API Router Stations Overlay",
+  "description": "External user-local station overlay configuration (loaded via MAGPIE_STATIONS_FILE / DOTAI_STATIONS_FILE or auto-detected at ~/.config/magpie/stations.json). Contains only non-secret metadata and environment variable names—never raw API keys or cookies.",
+  "oneOf": [
+    {
+      "type": "array",
+      "description": "Legacy bare array of station definitions.",
+      "items": { "$ref": "#/$defs/station" }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1,
+          "default": 1
+        },
+        "default_fx_rmb_per_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 6.72,
+          "description": "Default FX rate used to convert RMB-denominated station face values to USD."
+        },
+        "private_model_prefix": {
+          "type": "string",
+          "description": "Optional model wire prefix (e.g. \"internal/\") restricted to private/internal stations."
+        },
+        "scenario_priority": {
+          "type": "object",
+          "description": "Per-environment station ordering for canonical model routing. Accepts canonical keys (primary, secondary, remote, home) and legacy aliases (work, worklite, wfh).",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        },
+        "balance_aliases": {
+          "type": "object",
+          "description": "Mapping from route/carrier station IDs to console/balance station IDs.",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "provider_domains": {
+          "type": "object",
+          "description": "Optional mapping from Magpie provider IDs to usage dashboard domain names.",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "stations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/station" }
+        }
+      },
+      "required": ["stations"]
+    }
+  ],
+  "$defs": {
+    "station": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Canonical lowercase station identifier."
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-readable station name."
+        },
+        "family": {
+          "type": "string",
+          "description": "Station family / adapter kind (e.g. newapi, sub2api, custom, private)."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Alias for family."
+        },
+        "api_base": {
+          "type": "string",
+          "description": "Inference / billing API base URL (without /v1/models suffix)."
+        },
+        "base_url": {
+          "type": "string",
+          "description": "Alias for api_base."
+        },
+        "console_base": {
+          "type": "string",
+          "description": "Console web/API base URL; defaults to api_base."
+        },
+        "balance_url": {
+          "type": "string",
+          "description": "Optional explicit balance/usage URL override."
+        },
+        "api_key_env": {
+          "type": "string",
+          "description": "Single environment variable name holding the API key (merged into key_envs)."
+        },
+        "key_envs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Ordered list of environment variable names for API keys."
+        },
+        "usage_key_envs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Optional environment variable names used for /v1/usage billing reads."
+        },
+        "group_source": {
+          "type": "string",
+          "description": "Description of where group ratios/multipliers are sourced."
+        },
+        "price_rule": {
+          "type": "string",
+          "description": "Human-readable price normalization rule."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Operator notes for this station."
+        },
+        "billing_protocol": {
+          "type": "string",
+          "enum": ["newapi_billing", "sub2api_usage", "custom_usage", "unsupported"],
+          "default": "newapi_billing"
+        },
+        "billing_note": {
+          "type": "string",
+          "description": "Explanation when billing_protocol is unsupported or custom."
+        },
+        "recharge_k": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.0,
+          "description": "Station recharge multiplier K used in USD = face * K / rmb_per_usd."
+        },
+        "rmb_per_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Optional per-station FX rate overriding default_fx_rmb_per_usd."
+        },
+        "aliases": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Alternative station/provider IDs that map to this station."
+        },
+        "internal": {
+          "type": "boolean",
+          "default": false,
+          "description": "Mark as an internal/fixed-scenario station (no balance gate, registry price authoritative)."
+        },
+        "no_price_optimization": {
+          "type": "boolean",
+          "default": false,
+          "description": "Skip automatic price optimization for this station."
+        },
+        "no_bill": {
+          "type": "boolean",
+          "default": false,
+          "description": "Exclude this station from prepaid budget tracking."
+        },
+        "private_model_prefix": {
+          "type": "string",
+          "description": "Optional private model wire prefix scoped to this station."
+        },
+        "domain": {
+          "type": "string",
+          "description": "Optional usage panel domain name for this station and its aliases."
+        }
+      }
+    }
+  }
+}

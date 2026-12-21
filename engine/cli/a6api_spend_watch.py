@@ -209,8 +209,10 @@ JOB_NAME = "spend-watch"
 ALERTS_P0_KINDS = ("balance", "debt", "hourly", "daily")  # 资金即时风险=P0，其余=P1
 P0_RENOTIFY_S = 4 * 3600  # P0 未解重发钟（初值需重放校准）
 P1_RENOTIFY_S = 7 * 86400  # P1 周摘要：同日同模型的结构性问题不逐日重发（2026-11-18 用户裁定）
-KILL_SWITCH_PATH = Path.home() / ".cache" / "magpie" / "a6api-spend-watch.disabled"
-BILLING_GUARD_DIR = Path.home() / ".local" / "share" / "magpie" / "billing-guard"
+from .._compat import env_get, resolve_billing_state_dir, resolve_cache_path
+
+KILL_SWITCH_PATH = resolve_cache_path("a6api-spend-watch.disabled")
+BILLING_GUARD_DIR = resolve_billing_state_dir()
 POOL_PRICES_PATH = BILLING_GUARD_DIR / "pool-prices.json"
 
 # ---- 单轮 P1 上限（2026-11-18 live：一轮 13 条 + 同模型多渠道每轮换 key 绕过去重） ----
@@ -1442,7 +1444,7 @@ def notify(alerts: list[dict]) -> bool:
     否则一次投递失败 = 整个持续段永久静默。返回值即投递凭证。
     投递面坏不该带崩监控本身（watchdog-the-watcher：观察者必须活着）。
     """
-    if os.environ.get("MAGPIE_A6_NO_NOTIFY") == "1":
+    if env_get("MAGPIE_A6_NO_NOTIFY", "DOTAI_A6_NO_NOTIFY") == "1":
         return False
     title = "A6API 账单与用量异常告警"
     text = "; ".join(a["msg"] for a in alerts)[:200]
@@ -1667,7 +1669,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--tail 与 --all-models 互斥（tail=15min 快捷档，all-models=当日全量审计）")
     job_name = "spend-watch-tail" if args.tail else JOB_NAME
     state_file = Path(args.state_file) if args.state_file else (
-        Path.home() / ".cache" / "magpie" / "a6api-spend-watch"
+        resolve_cache_path("a6api-spend-watch")
         / ("state-tail.json" if args.tail else "state.json")
     )
 

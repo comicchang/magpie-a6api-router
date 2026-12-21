@@ -178,7 +178,9 @@ def _default_magpie_providers_json() -> Path:
 
 def default_magpie_usage_jsonl() -> Path:
     """本机 Magpie usage.jsonl 默认路径（环境变量覆盖优先）。"""
-    explicit = (os.environ.get("MAGPIE_MAGPIE_USAGE_JSONL") or "").strip()
+    from ._compat import env_get
+
+    explicit = env_get("MAGPIE_USAGE_JSONL", "DOTAI_MAGPIE_USAGE_JSONL", "MAGPIE_MAGPIE_USAGE_JSONL")
     if explicit:
         return Path(explicit).expanduser()
     magpie_dir = (os.environ.get("MAGPIE_CONFIG_DIR") or "").strip()
@@ -303,9 +305,12 @@ def active_models(
         providers_json=providers_json,
     )
     if window_s is None:
-        raw_win = (
-            (os.environ.get("A6API_ACTIVE_MODEL_WINDOW_S") or "").strip()
-            or (os.environ.get("MAGPIE_A6_ACTIVE_MODEL_WINDOW_S") or "").strip()
+        from ._compat import env_get
+
+        raw_win = env_get(
+            "A6API_ACTIVE_MODEL_WINDOW_S",
+            "MAGPIE_A6_ACTIVE_MODEL_WINDOW_S",
+            "DOTAI_A6_ACTIVE_MODEL_WINDOW_S",
         )
         try:
             win = int(raw_win) if raw_win else DEFAULT_ACTIVE_MODEL_WINDOW_S
@@ -321,7 +326,9 @@ def active_models(
         if usage_jsonl is None
         else Path(usage_jsonl).expanduser()
     )
-    if include_all_fallback or os.environ.get("MAGPIE_A6_OPTIMIZE_ALL_MODELS") == "1":
+    from ._compat import env_get
+
+    if include_all_fallback or env_get("MAGPIE_A6_OPTIMIZE_ALL_MODELS", "DOTAI_A6_OPTIMIZE_ALL_MODELS") == "1":
         reason = (
             "include_all_fallback"
             if include_all_fallback
@@ -541,7 +548,7 @@ def our_models(
     use_magpie = (
         include_magpie_picks
         if include_magpie_picks is not None
-        else (is_default_yml and os.environ.get("MAGPIE_A6API_SCOPE_NO_MAGPIE") != "1")
+        else (is_default_yml and (os.environ.get("MAGPIE_A6API_SCOPE_NO_MAGPIE") or os.environ.get("DOTAI_A6API_SCOPE_NO_MAGPIE")) != "1")
     )
     if use_magpie:
         for model in magpie_selected_a6api_models(providers_json):

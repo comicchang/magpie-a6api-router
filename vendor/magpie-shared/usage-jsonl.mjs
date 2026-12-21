@@ -30,6 +30,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { loadStationsOverlay } from "./runtime.mjs";
 
 export const EXCLUDED_RELAY_PROVIDERS = new Set([
   "a6api",
@@ -66,18 +67,32 @@ export function defaultSettingsPath(env = process.env) {
   return join(homedir(), ".config", "magpie", "settings.json");
 }
 
-export function classifyDomain(provider) {
+export function loadDomainConfig(env = process.env) {
+  const overlay = loadStationsOverlay(env);
+  const providerDomains = { ...overlay.providerDomains };
+  const customNonRelay = new Set();
+  for (const [provider, dom] of Object.entries(providerDomains)) {
+    if (dom && dom !== "relay") customNonRelay.add(provider);
+  }
+  return { providerDomains, customNonRelay };
+}
+
+export function classifyDomain(provider, domainConfig = null) {
   const p = String(provider || "").trim().toLowerCase();
   if (!p) return null;
+  if (domainConfig && domainConfig.providerDomains && domainConfig.providerDomains[p]) {
+    return domainConfig.providerDomains[p];
+  }
   if (p === "a6api") return "a6api";
   if (EXCLUDED_RELAY_PROVIDERS.has(p)) return null;
+  if (domainConfig && domainConfig.customNonRelay && domainConfig.customNonRelay.has(p)) return null;
   return "relay";
 }
 
-export function matchesDomain(provider, domain) {
+export function matchesDomain(provider, domain, domainConfig = null) {
   const target = String(domain || "").trim().toLowerCase();
   if (!target || target === "all") return Boolean(String(provider || "").trim());
-  return classifyDomain(provider) === target;
+  return classifyDomain(provider, domainConfig) === target;
 }
 
 export function loadModelPrices(settingsPath = defaultSettingsPath()) {
@@ -348,6 +363,7 @@ export function summarizeUsageJsonl({
     excludedProviders != null
       ? new Set(Array.from(excludedProviders, (p) => String(p || "").trim().toLowerCase()).filter(Boolean))
       : null;
+  const domainConfig = loadDomainConfig();
   const matchFn =
     typeof matcher === "function"
       ? (p) => Boolean(matcher(p))
@@ -358,7 +374,7 @@ export function summarizeUsageJsonl({
               const key = String(p || "").trim().toLowerCase();
               return Boolean(key) && !excludedSet.has(key);
             }
-          : (p) => matchesDomain(p, targetDomain);
+          : (p) => matchesDomain(p, targetDomain, domainConfig);
   const customMatcher = typeof matcher === "function" || providerSet !== null || excludedSet !== null;
   const bounds = periodBounds(now);
   const priceTable = loadModelPrices(settingsPath);
@@ -374,7 +390,8 @@ export function summarizeUsageJsonl({
     return buildEmptyPayload(targetDomain, bounds.nowMs, "unreadable");
   }
 
-  const cacheKey = `${usagePath}\0${settingsPath}\0${targetDomain}\0${
+  const domainKey = Object.entries(domainConfig.providerDomains).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join(",");
+  const cacheKey = `${usagePath}\0${settingsPath}\0${targetDomain}\0${domainKey}\0${
     providerSet ? Array.from(providerSet).sort().join(",") : ""
   }\0${excludedSet ? Array.from(excludedSet).sort().join(",") : ""}`;
   const stamp = `${st.mtimeMs}:${st.size}:${priceTable.stamp}:${bounds.dayKey}`;
@@ -581,7 +598,8 @@ export function startUsageSidecarPoller({
   if (
     !enabled ||
     !outPath ||
-    process.env.MAGPIE_USAGE_SIDECAR === "0"
+    process.env.MAGPIE_USAGE_SIDECAR === "0" ||
+    process.env.DOTAI_USAGE_SIDECAR === "0"
   ) {
     return {
       stop() {},

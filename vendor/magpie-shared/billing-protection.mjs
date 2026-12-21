@@ -9,7 +9,7 @@
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { defaultCacheBaseDir, defaultStateBaseDir } from "./runtime.mjs";
+import { resolveCachePath, resolveStatePath } from "./runtime.mjs";
 
 /** 证据新鲜度阈值（2h）：余额/事件超 2h → stale，页面显 “—”。 */
 export const STALE_MS = 2 * 60 * 60 * 1000;
@@ -57,16 +57,16 @@ const strOrNull = (v, max = 200) => (v == null ? null : String(v).slice(0, max))
 export function breakerDir(override) {
   if (override) return override;
   const env = process.env.CACHE_HIT_RATE_STATE;
-  return env ? dirname(env) : join(defaultCacheBaseDir(), "cache-hit-rate");
+  return env ? dirname(env) : resolveCachePath(["cache-hit-rate"]);
 }
 
 export function billingStateDir(override) {
   if (override) return override;
-  for (const name of ["MAGPIE_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR"]) {
+  for (const name of ["MAGPIE_BILLING_STATE_DIR", "DOTAI_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR"]) {
     const value = process.env[name];
     if (typeof value === "string" && value.trim() !== "") return value.trim();
   }
-  return join(defaultStateBaseDir(), "billing-guard");
+  return resolveStatePath(["billing-guard"]);
 }
 
 export function billingProtectionSwitchPaths(stateDir, cacheSwitchPath) {
@@ -74,7 +74,7 @@ export function billingProtectionSwitchPaths(stateDir, cacheSwitchPath) {
     state_dir: join(stateDir || billingStateDir(), "billing-protection.disabled"),
     cache_dir:
       cacheSwitchPath === undefined
-        ? join(defaultCacheBaseDir(), "billing-protection.disabled")
+        ? resolveCachePath(["billing-protection.disabled"])
         : cacheSwitchPath,
   };
 }

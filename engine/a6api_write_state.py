@@ -35,18 +35,19 @@ def _apply_state_dir() -> Path:
     优先级：`MAGPIE_BILLING_STATE_DIR` > `BILLING_GUARD_STATE_DIR`
     > `MAGPIE_STATE_DIR/billing-guard` > `billing_events.state_dir()` 默认路径。
     """
-    for env_name in ("MAGPIE_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR"):
-        raw = (os.environ.get(env_name) or "").strip()
-        if raw:
-            return Path(raw).expanduser()
-    magpie_state = (os.environ.get("MAGPIE_STATE_DIR") or "").strip()
+    from ._compat import env_get, resolve_billing_state_dir
+
+    explicit = env_get("MAGPIE_BILLING_STATE_DIR", "DOTAI_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    magpie_state = env_get("MAGPIE_STATE_DIR", "DOTAI_STATE_DIR")
     if magpie_state:
         return Path(magpie_state).expanduser() / "billing-guard"
     try:
         from .billing_events import state_dir  # 惰性：避免模块加载期循环
         return Path(state_dir())
     except ImportError:
-        return Path.home() / ".local" / "share" / "magpie" / "billing-guard"
+        return resolve_billing_state_dir()
 
 
 def _write_state_filename(account_id: str | None = None) -> str:
@@ -65,7 +66,9 @@ def _write_state_path(state_dir: "Path | None" = None,
     filename = _write_state_filename(account_id)
     if state_dir:
         return Path(state_dir) / filename
-    override = os.environ.get("MAGPIE_ROUTE_WRITE_STATE_DIR")
+    from ._compat import env_get
+
+    override = env_get("MAGPIE_ROUTE_WRITE_STATE_DIR", "DOTAI_ROUTE_WRITE_STATE_DIR")
     base = Path(override) if override else _apply_state_dir()
     return base / filename
 

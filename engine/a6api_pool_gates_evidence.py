@@ -47,8 +47,10 @@ POOL_BAD_FAILURE_CODES = frozenset({
     "empty_stream_response",
 })
 
-DEFAULT_PEAK_PROFILE = Path.home() / ".cache" / "magpie" / "a6api-peak" / "peak-profiles.json"
-GUARD_VERDICTS_PATH = Path.home() / ".cache" / "magpie" / "billing-guard" / "verdicts.json"
+from ._compat import resolve_cache_path
+
+DEFAULT_PEAK_PROFILE = resolve_cache_path("a6api-peak", "peak-profiles.json")
+GUARD_VERDICTS_PATH = resolve_cache_path("billing-guard", "verdicts.json")
 DENY_STATES = ("blacklist", "hold")
 SINK_STATES = ("downgrade",)
 

@@ -184,11 +184,10 @@ def load_fallback(path=None) -> dict:
     }
 
 def _default_state_dir() -> Path:
-    """慢层状态目录：MAGPIE_BILLING_STATE_DIR（relay 同源）> ~/.local/share/magpie/billing-guard。"""
-    override = os.environ.get(STATE_DIR_ENV)
-    if override:
-        return Path(override).expanduser()
-    return Path.home().joinpath(*STATE_DIR_REL)
+    """慢层状态目录：MAGPIE_BILLING_STATE_DIR > DOTAI_BILLING_STATE_DIR > BILLING_GUARD_STATE_DIR > ~/.local/share/{magpie,dotai}/billing-guard。"""
+    from ._compat import resolve_billing_state_dir
+
+    return resolve_billing_state_dir()
 
 def circuits_path(state_dir=None) -> Path:
     """circuits.json 绝对路径（state_dir 可注入，测试零触碰真实 HOME）。"""

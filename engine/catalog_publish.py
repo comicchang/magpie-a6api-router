@@ -91,7 +91,9 @@ def snapshot_path(state_dir=None, path=None) -> Path:
     """快照落点：显式 path > env `MAGPIE_ROUTE_CANDIDATES_PATH` > 预算账本 state dir。"""
     if path:
         return Path(path).expanduser()
-    override = (os.environ.get(SNAPSHOT_ENV) or "").strip()
+    from ._compat import env_get
+
+    override = env_get(SNAPSHOT_ENV, "DOTAI_ROUTE_CANDIDATES_PATH")
     if override:
         return Path(override).expanduser()
     return Path(ledger_state_dir(state_dir)) / SNAPSHOT_NAME

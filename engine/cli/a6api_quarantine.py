@@ -116,8 +116,10 @@ def _expand_models_arg(raw_models: list[str] | None) -> list[str]:
                 out.append(name)
     return out
 
+from .._compat import env_get, resolve_cache_path, resolve_state_path
+
 DEFAULT_LOG = Path.home() / "Library/Logs/magpie/app.log"
-DEFAULT_VERDICTS = Path.home() / ".local/share/magpie/billing-guard/verdicts.json"
+DEFAULT_VERDICTS = resolve_state_path("billing-guard", "verdicts.json")
 REASON_PREFIX = "auto-quarantine"
 BAIT_REASON_PREFIX = "auto-bait:v1"
 BAIT_WRITE_BATCH = 6
@@ -584,8 +586,9 @@ def fetch_public_market(model: str, *, base: str,
 
 
 def _latency_state_path() -> Path:
-    root = os.environ.get("MAGPIE_A6_ROUTER_STATE_DIR") or (Path.home() / ".cache" / "magpie" / "a6api-router")
-    return Path(root) / "latency-guard.json"
+    override = env_get("MAGPIE_A6_ROUTER_STATE_DIR", "DOTAI_A6_ROUTER_STATE_DIR")
+    root = Path(override).expanduser() if override else resolve_cache_path("a6api-router")
+    return root / "latency-guard.json"
 
 
 def load_pending(path: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -1356,7 +1359,7 @@ def _cmd_bait_guard(args: argparse.Namespace) -> int:
 #     连续两轮确认后封禁；没用过的模型零记录、零查询、零拉黑、零弹窗。
 #   （市场快照描述自述过滤留在 channel_ranker.rank_candidates 选池阶段静默过滤，不在此处主动拉黑。）
 PROMPT_INJECT_REASON_PREFIX = "auto-prompt-inject:v1"
-DEFAULT_OBS_DIR = Path.home() / ".local/share/magpie/billing-guard"
+DEFAULT_OBS_DIR = resolve_state_path("billing-guard")
 PROMPT_INJECT_PASSIVE_FLOOR = 250    # 真实流量膨胀最低 prompt_tokens 下限
 PROMPT_INJECT_BYTES_RATIO = 1.0      # prompt_tokens >= req_bytes * ratio 才判数学不可能膨胀
 PROMPT_INJECT_OBS_WINDOW_S = 86400   # 旁路观察回看窗口（24h）
@@ -1519,8 +1522,9 @@ def parse_prompt_inject_reason(reason: Any) -> dict[str, Any] | None:
 
 
 def _prompt_state_path() -> Path:
-    root = os.environ.get("MAGPIE_A6_ROUTER_STATE_DIR") or (Path.home() / ".cache" / "magpie" / "a6api-router")
-    return Path(root) / "prompt-inject-guard.json"
+    override = env_get("MAGPIE_A6_ROUTER_STATE_DIR", "DOTAI_A6_ROUTER_STATE_DIR")
+    root = Path(override).expanduser() if override else resolve_cache_path("a6api-router")
+    return root / "prompt-inject-guard.json"
 
 
 def load_prompt_state(path: Path | None = None) -> dict[str, dict[str, Any]]:

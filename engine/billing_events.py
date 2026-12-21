@@ -28,14 +28,17 @@ from . import billing_adapter as billing
 from . import cache_hit_rate
 from .sqlite_ledger import EventSqliteIndex
 
-STATE_DIR = Path("~/.local/share/magpie/billing-guard").expanduser()
+from ._compat import resolve_billing_state_dir, resolve_state_path
+
+STATE_DIR = resolve_state_path("billing-guard")
 RETAIN_DAYS = 7
 ROUTING_DIR_DEFAULT = Path("~/.config/magpie/routing").expanduser()
 
 # 状态目录 env 覆盖（优先级顺序 = relay 拒绝者 > 卡片 hub）：
 #   MAGPIE_BILLING_STATE_DIR —— circuits.mjs / a6api-router / billing_switch.STATE_DIR_ENV
+#   DOTAI_BILLING_STATE_DIR  —— 旧名兼容回退
 #   BILLING_GUARD_STATE_DIR  —— station-hub/lib/server.mjs 的读取点
-STATE_DIR_ENV_VARS = ("MAGPIE_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR")
+STATE_DIR_ENV_VARS = ("MAGPIE_BILLING_STATE_DIR", "DOTAI_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR")
 
 STATE_FILENAME = "state.json"
 LOCK_FILENAME = "ledger.lock"
@@ -63,16 +66,8 @@ _ID_KEYS = (
 )
 
 def state_dir(override: str | Path | None = None) -> Path:
-    """账本目录：显式 override > `MAGPIE_BILLING_STATE_DIR` > `BILLING_GUARD_STATE_DIR` > 默认。"""
-    if override is not None:
-        text = str(override).strip()
-        if text:
-            return Path(text).expanduser()
-    for name in STATE_DIR_ENV_VARS:
-        value = (os.environ.get(name) or "").strip()
-        if value:
-            return Path(value).expanduser()
-    return STATE_DIR
+    """账本目录：显式 override > `MAGPIE_BILLING_STATE_DIR` > `DOTAI_BILLING_STATE_DIR` > `BILLING_GUARD_STATE_DIR` > 默认。"""
+    return resolve_billing_state_dir(override)
 
 def _text(value: object) -> str | None:
     """去空白字符串；空串/None → None。"""

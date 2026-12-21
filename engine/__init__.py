@@ -44,7 +44,7 @@ def find_optional_repo_root(
     直接指向插件仓根。生产宿主模式不设置该变量，行为不变。
     """
     source = os.environ if env is None else env
-    for var in ("MAGPIE_WORKSPACE",):
+    for var in ("MAGPIE_WORKSPACE", "DOTAI_REPO"):
         raw = (source.get(var) or "").strip()
         if not raw:
             continue

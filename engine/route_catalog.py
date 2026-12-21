@@ -94,13 +94,17 @@ POOL_RANGE_BAND = 0.10     # 范围阈值：成本 ≤ top N 价 ×(1+10%) ⇒ �
 CACHE_MIN_SAMPLES = 20     # 同渠道 24h 实测缓存证据最少样本
 # 内网/场景固定站：可选经 `MAGPIE_INTERNAL_STATIONS`（逗号分隔）声明；默认空集。
 # 对这些站：无站方观测通道，registry 价即权威锚，余额门不适用。
-def _csv_env_set(name: str) -> frozenset[str]:
-    raw = os.environ.get(name) or ""
+def _csv_env_set(*names: str) -> frozenset[str]:
+    from ._compat import env_get
+
+    raw = env_get(*names)
     return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
 
 
-def _json_env_dict(name: str) -> dict:
-    raw = (os.environ.get(name) or "").strip()
+def _json_env_dict(*names: str) -> dict:
+    from ._compat import env_get
+
+    raw = env_get(*names)
     if not raw:
         return {}
     try:
@@ -110,30 +114,46 @@ def _json_env_dict(name: str) -> dict:
         return {}
 
 
-INTERNAL_STATIONS = _csv_env_set("MAGPIE_INTERNAL_STATIONS")
+from ._compat import canonical_location as _canonical_location
+from ._compat import env_get as _env_get
+from ._compat import load_stations_overlay as _load_stations_overlay
+from ._compat import resolve_state_path as _resolve_state_path
+
+_OVERLAY = _load_stations_overlay()
+
+INTERNAL_STATIONS = (
+    _csv_env_set("MAGPIE_INTERNAL_STATIONS", "DOTAI_INTERNAL_STATIONS")
+    or _OVERLAY["internal_stations"]
+)
 
 # 场景分层：同一 canonical 模型的候选按「环境 → 站优先级」分层排序，层内按评分排序；
-# 可经 `MAGPIE_STATION_PRIORITY`（JSON 对象 `{env: [station, ...]}`）覆盖。
+# 优先级：MAGPIE_STATION_PRIORITY > DOTAI_STATION_PRIORITY > stations.json > 默认。
 _DEFAULT_STATION_PRIORITY = {
     "primary": ("a6api",),
     "secondary": ("a6api",),
     "remote": ("a6api",),
     "home": ("a6api",),
 }
-SCENARIO_STATION_PRIORITY = {
-    k: tuple(str(x) for x in v)
-    for k, v in _json_env_dict("MAGPIE_STATION_PRIORITY").items()
+_ENV_PRIORITY = {
+    _canonical_location(k): tuple(str(x) for x in v)
+    for k, v in _json_env_dict("MAGPIE_STATION_PRIORITY", "DOTAI_STATION_PRIORITY").items()
     if isinstance(v, (list, tuple))
-} or dict(_DEFAULT_STATION_PRIORITY)
+}
+SCENARIO_STATION_PRIORITY = (
+    {**_DEFAULT_STATION_PRIORITY, **_OVERLAY["scenario_priority"], **_ENV_PRIORITY}
+    if (_OVERLAY["scenario_priority"] or _ENV_PRIORITY)
+    else dict(_DEFAULT_STATION_PRIORITY)
+)
 
 
 def _scenario_env(env) -> str | None:
-    """环境名归一：`primary-online-gui`/`secondary-offline-gui` → `primary`/`secondary`。"""
+    """环境名归一：支持新名（primary/secondary/remote/home）与旧名（work/worklite/wfh/home）。"""
     text = str(env or "").strip().lower()
     if not text:
         return None
-    base = re.sub(r"-(online|offline)-gui$", "", text)
-    base = re.sub(r"-gui$", "", base)
+    base = re.sub(r"-(online|offline)-(gui|nogui|devtools)$", "", text)
+    base = re.sub(r"-(gui|nogui|devtools)$", "", base)
+    base = _canonical_location(base)
     return base if base in SCENARIO_STATION_PRIORITY else None
 
 
@@ -304,7 +324,7 @@ def load_route_failures(state_dir=None, *, now=None,
 
 def _channels_snapshot_path(root) -> Path:
     """自动刷新写本机缓存；缓存缺失才读仓库快照（避免跟踪文件被脚本改写）。"""
-    local = Path.home() / ".local" / "share" / "magpie" / "pricing-evidence" / "a6api.channels.json"
+    local = _resolve_state_path("pricing-evidence", "a6api.channels.json")
     return local if local.is_file() else Path(root) / "docs/pricing-evidence/a6api.channels.json"
 
 
@@ -384,8 +404,14 @@ def pool_model_map(decl) -> dict:
             out[member] = name
     return out
 
-PRIVATE_DOMAIN_STATIONS = _csv_env_set("MAGPIE_PRIVATE_STATIONS")
-PRIVATE_MODEL_PREFIX = (os.environ.get("MAGPIE_PRIVATE_MODEL_PREFIX") or "").strip().lower()
+PRIVATE_DOMAIN_STATIONS = (
+    _csv_env_set("MAGPIE_PRIVATE_STATIONS", "DOTAI_PRIVATE_STATIONS")
+    or _OVERLAY["private_stations"]
+)
+PRIVATE_MODEL_PREFIX = (
+    _env_get("MAGPIE_PRIVATE_MODEL_PREFIX", "DOTAI_PRIVATE_MODEL_PREFIX").lower()
+    or _OVERLAY["private_model_prefix"]
+)
 
 
 def _privacy_of(fallback: dict, models_doc: dict, sid: str, pid: str,
@@ -408,10 +434,13 @@ def _privacy_of(fallback: dict, models_doc: dict, sid: str, pid: str,
 
 
 # console/provider_status 站键与路由/候选 station_id 的别名映射（可选经
-# `MAGPIE_BALANCE_STATION_ALIASES` JSON 对象配置，默认空字典）。
+# `MAGPIE_BALANCE_STATION_ALIASES` / `DOTAI_BALANCE_STATION_ALIASES` 或 stations.json 配置）。
 BALANCE_STATION_ALIASES: dict[str, str] = {
-    str(k): str(v)
-    for k, v in _json_env_dict("MAGPIE_BALANCE_STATION_ALIASES").items()
+    **_OVERLAY["balance_aliases"],
+    **{
+        str(k).strip().lower(): str(v).strip().lower()
+        for k, v in _json_env_dict("MAGPIE_BALANCE_STATION_ALIASES", "DOTAI_BALANCE_STATION_ALIASES").items()
+    },
 }
 
 

@@ -41,8 +41,10 @@ from . import a6api_spend_watch as _SPEND
 
 _ACCOUNTS = _load_engine_module("a6api_accounts")
 
+from .._compat import resolve_cache_path
+
 JOB_NAME = "a6api-test-guard"
-KILL_SWITCH_PATH = Path.home() / ".cache" / "magpie" / "test-guard.disabled"
+KILL_SWITCH_PATH = resolve_cache_path("test-guard.disabled")
 DEFAULT_RETRY_S = 300  # 用户裁定「固定几分钟重试，恢复后自动恢复」
 DEFAULT_BASE = "https://cf.a6api.net"
 LOW_BALANCE_USD = 0.01  # 与 engine/a6api_accounts.LOW_BALANCE_USD 一致

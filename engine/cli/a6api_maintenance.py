@@ -135,13 +135,15 @@ _accounts_mod = _load_engine_module("a6api_accounts")
 _score_cache_mod = _load_engine_module("a6api_score_cache")
 _write_state_mod = _load_engine_module("a6api_write_state")
 
+from .._compat import env_get, resolve_cache_path, resolve_state_path
+
 SCHEMA_VERSION = 1
 JOB_NAME = "a6api-maintenance"
-STATE_DIR = Path.home() / ".cache" / "magpie" / "a6api-maintenance"
+STATE_DIR = resolve_cache_path("a6api-maintenance")
 STATE_PATH = STATE_DIR / "state.json"
-COMPLETION_PATH = Path.home() / ".cache" / "magpie" / "a6api-sched" / f"last-success.{JOB_NAME}.json"
-KILL_SWITCH_PATH = Path.home() / ".cache" / "magpie" / "a6api-maintenance.disabled"
-LOCK_PATH = Path.home() / ".cache" / "magpie" / "a6api-maintenance.lock"
+COMPLETION_PATH = resolve_cache_path("a6api-sched", f"last-success.{JOB_NAME}.json")
+KILL_SWITCH_PATH = resolve_cache_path("a6api-maintenance.disabled")
+LOCK_PATH = resolve_cache_path("a6api-maintenance.lock")
 APPLY_ENV = "MAGPIE_A6_ROUTE_APPLY"
 
 # ---- 节奏常量（纯函数用；单测直接断言这些数字） ----
@@ -178,7 +180,7 @@ STAGE_ALIASES = {"route-apply": "route-members"}
 # 2026-11-18 19:18 与 2026-11-19 01:06 各一次 1492s/1502s）。编排器自己先收口：
 # 剩余预算不足的阶段不再起进程，直接记 `degraded` + `MAINT-STAGE-BUDGET`，让本轮
 # 一定能在宿主动手前落包。默认 1050s 留 150s 余量；`MAGPIE_A6_MAINT_BUDGET_S` 可覆盖。
-ROUND_BUDGET_S = int(os.environ.get("MAGPIE_A6_MAINT_BUDGET_S") or 1050)
+ROUND_BUDGET_S = int(env_get("MAGPIE_A6_MAINT_BUDGET_S", "DOTAI_A6_MAINT_BUDGET_S") or 1050)
 # 本轮 deadline（epoch 秒）：由 run_stages 在开轮时设置，run_stage 读取。
 # 用模块级而非参数，是为了不改变 `run_stage(stage, base)` 的既有调用契约（测试与外部
 # 调用方都按两参签名注入假实现）。
@@ -1715,7 +1717,7 @@ def _notify_user(title: str, message: str) -> bool:
     确保无桌面 Linux 网关的账单 P0 异常也能实时送达用户。
     """
     if (
-        os.environ.get("MAGPIE_A6_NO_NOTIFY") == "1"
+        env_get("MAGPIE_A6_NO_NOTIFY", "DOTAI_A6_NO_NOTIFY") == "1"
         or os.environ.get("PYTEST_CURRENT_TEST")
     ):
         return False
@@ -1763,7 +1765,7 @@ def _notify_user(title: str, message: str) -> bool:
 # 此前 spend-watch 告警只进完成包 alerts 且 msg 被 _summary_of 剥掉，无人类可见面；
 # 现在固定进 packet["spend_watch_critical"]、render_table 专节与 billing-guard/alerts-latest.json。
 SPEND_WATCH_CRITICAL_KINDS = ("collapse", "cache", "balance", "debt", "served-drift", "stale-price", "stage-error")
-SPEND_ALERTS_LATEST_PATH = Path.home() / ".local" / "share" / "magpie" / "billing-guard" / "alerts-latest.json"
+SPEND_ALERTS_LATEST_PATH = resolve_state_path("billing-guard", "alerts-latest.json")
 
 
 def _critical_alerts_from(raw: Any) -> list[dict]:
@@ -2055,7 +2057,7 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
 
     # 写侧总开关（2026-11-20 用户裁定「参数自动更新，不再出现错配」；默认开启，
     # 显式 MAGPIE_A6_ROUTE_APPLY=0 关写）：只决定成员写阶段 `route-members` 能否执行。
-    apply_enabled = (os.environ.get(APPLY_ENV) != "0") if apply_routes is None else apply_routes
+    apply_enabled = (env_get(APPLY_ENV, "DOTAI_A6_ROUTE_APPLY") != "0") if apply_routes is None else apply_routes
     state = load_state()
     # 每日全量轮到期判定（2026-12-15 用户裁定）：冷盘模型不再只靠活跃集轮转，
     # 每日一次全量刷新兜底；只改变本轮成员写范围，不绕过模式门/退避状态机。

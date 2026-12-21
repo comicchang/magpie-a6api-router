@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import Any
 
 RECORD_DIR = Path.home() / ".local" / "share" / "magpie"
+LEGACY_RECORD_DIR = Path.home() / ".local" / "share" / "dotai"
 RECORD_PATH = RECORD_DIR / "setup-env.json"
+LEGACY_RECORD_PATH = LEGACY_RECORD_DIR / "setup-env.json"
 
 _REMEDY = "python3 scripts/setup.py <env>"
 
@@ -70,15 +72,23 @@ def _read_and_validate_record(target: Path) -> dict[str, Any]:
 
 
 def load_setup_record() -> dict[str, Any]:
-    """读取完整记录 dict（`~/.local/share/magpie/setup-env.json`）；不可用时 raise RuntimeError。"""
-    if not RECORD_PATH.is_file():
-        raise RuntimeError(
-            f"无 setup env 记录（{RECORD_PATH} 不存在）。"
-            f"期望值：上次 setup 所用 env；实际值：缺失。"
-            f"补救：先手动运行一次 setup 记录 env（{_REMEDY}），"
-            f"或由用户明确指示目标 env。"
-        )
-    return _read_and_validate_record(RECORD_PATH)
+    """读取完整记录 dict（优先 `~/.local/share/magpie/setup-env.json`，回退 `~/.local/share/dotai/setup-env.json`）。"""
+    errors: list[str] = []
+    for target in (RECORD_PATH, LEGACY_RECORD_PATH):
+        if not target.is_file():
+            continue
+        try:
+            return _read_and_validate_record(target)
+        except (OSError, RuntimeError) as exc:
+            errors.append(str(exc))
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    raise RuntimeError(
+        f"无 setup env 记录（{RECORD_PATH} 与 {LEGACY_RECORD_PATH} 均不存在）。"
+        f"期望值：上次 setup 所用 env；实际值：缺失。"
+        f"补救：先手动运行一次 setup 记录 env（{_REMEDY}），"
+        f"或由用户明确指示目标 env。"
+    )
 
 
 def last_setup_env() -> str:

@@ -58,7 +58,10 @@ from .. import load_engine_module as _load_engine_module  # noqa: E402
 a6api_http = _load_engine_module("a6api_http")
 _DEFAULT_RP_REQUIRE_CREDENTIALS = rp.require_credentials
 
-STATE_DIR = Path(os.environ.get("MAGPIE_A6_ROUTER_STATE_DIR") or (Path.home() / ".cache" / "magpie" / "a6api-router"))
+from .._compat import env_get, resolve_cache_path
+
+_STATE_OVERRIDE = env_get("MAGPIE_A6_ROUTER_STATE_DIR", "DOTAI_A6_ROUTER_STATE_DIR")
+STATE_DIR = Path(_STATE_OVERRIDE).expanduser() if _STATE_OVERRIDE else resolve_cache_path("a6api-router")
 HEALTH_PATH = STATE_DIR / "channel-health.json"
 DENY_MIN_FAILURES = _load_engine_module(
     "a6api_pool_ops").POOL_DENY_EVICT_MIN  # 单一真源（决议 A8）：读面/写面共享 3

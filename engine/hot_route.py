@@ -50,7 +50,7 @@ OVERLAY_NAME = "hot-route.json"
 SCHEMA_VERSION = 1
 # 与 relay `circuits.mjs::defaultBillingStateDir()` / `billing_events.state_dir()` 同源：
 # MAGPIE_BILLING_STATE_DIR（relay 拒绝者）> BILLING_GUARD_STATE_DIR（卡片 hub）> 默认目录。
-STATE_DIR_ENV_VARS = ("MAGPIE_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR")
+STATE_DIR_ENV_VARS = ("MAGPIE_BILLING_STATE_DIR", "DOTAI_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR")
 STATE_DIR_REL = (".local", "share", "magpie", "billing-guard")
 FILE_MODE = 0o600
 WILDCARD_ROLE = "*"
@@ -75,12 +75,10 @@ FALLBACK_MAX = 1
 # ---------------------------------------------------------------- 路径与时间
 
 def _default_state_dir() -> Path:
-    """慢层状态目录：MAGPIE_BILLING_STATE_DIR > BILLING_GUARD_STATE_DIR > ~/.local/share/magpie/billing-guard。"""
-    for name in STATE_DIR_ENV_VARS:
-        value = (os.environ.get(name) or "").strip()
-        if value:
-            return Path(value).expanduser()
-    return Path.home().joinpath(*STATE_DIR_REL)
+    """慢层状态目录：MAGPIE_BILLING_STATE_DIR > DOTAI_BILLING_STATE_DIR > BILLING_GUARD_STATE_DIR > ~/.local/share/{magpie,dotai}/billing-guard。"""
+    from ._compat import resolve_billing_state_dir
+
+    return resolve_billing_state_dir()
 
 
 def overlay_path(state_dir=None) -> Path:

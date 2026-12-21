@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Any
 
 SEVEN_DAYS_SECONDS = 7 * 86400
-DEFAULT_LEDGER_PATH = Path.home() / ".cache" / "magpie" / "channel_fingerprints.json"
+from ._compat import env_get, resolve_cache_path
+
+DEFAULT_LEDGER_PATH = resolve_cache_path("channel_fingerprints.json")
 
 # 确定性指纹题库（低 token、高判别力、不依赖联网、强结构化）
 PROBES = [
@@ -122,7 +124,7 @@ def notify_anomaly(channel_name: str, model: str, details: str, target_url: str 
     target_url 保留仅为兼容既有调用签名。"""
     title = "⚠ 活跃渠道指纹异常告警"
     msg = f"渠道 {channel_name} ({model}) 确诊指纹逻辑异常！答题推导失败：{details}"
-    if os.environ.get("MAGPIE_A6_NO_NOTIFY") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
+    if env_get("MAGPIE_A6_NO_NOTIFY", "DOTAI_A6_NO_NOTIFY") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
             from ._host_bridge import notify_telegram as _tg_notify
             _tg_notify(title, msg)

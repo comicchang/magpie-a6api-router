@@ -115,7 +115,9 @@ def last_setup_env() -> str | None:
     if mod is not None and hasattr(mod, "last_setup_env"):
         val = mod.last_setup_env()
         return val.strip() if isinstance(val, str) and val.strip() else None
-    state_file = Path.home() / ".local" / "share" / "magpie" / "setup-env.json"
+    from ._compat import resolve_state_path
+
+    state_file = resolve_state_path("setup-env.json")
     try:
         data = json.loads(state_file.read_text(encoding="utf-8"))
         val = data.get("env") if isinstance(data, dict) else None
@@ -191,14 +193,14 @@ def notify_telegram(
     2. 独立模式 `TELEGRAM_RELAY_URL`（中转站 `POST /v1/send`，无需分发 Bot Token）；
     3. 独立模式直连 Bot API（`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`）。
     """
-    if os.environ.get("MAGPIE_A6_NO_NOTIFY") == "1":
+    from ._compat import env_get
+
+    if env_get("MAGPIE_A6_NO_NOTIFY", "DOTAI_A6_NO_NOTIFY") == "1":
         return False
     # Client-side dedup: check relay for recent identical alerts before sending.
-    relay_base = (
-        os.environ.get("TELEGRAM_RELAY_URL")
-        or os.environ.get("MAGPIE_TELEGRAM_RELAY_URL")
-        or ""
-    ).strip().rstrip("/")
+    relay_base = env_get(
+        "TELEGRAM_RELAY_URL", "MAGPIE_TELEGRAM_RELAY_URL", "DOTAI_TELEGRAM_RELAY_URL"
+    ).rstrip("/")
     if relay_base:
         check_url = relay_base.rstrip("/") + "/v1/dedup/check"
         try:
@@ -214,11 +216,9 @@ def notify_telegram(
     if mod is not None and hasattr(mod, "notify"):
         return bool(mod.notify(title, message, url=url, timeout=timeout))
 
-    relay_url = (
-        os.environ.get("TELEGRAM_RELAY_URL")
-        or os.environ.get("MAGPIE_TELEGRAM_RELAY_URL")
-        or ""
-    ).strip().rstrip("/")
+    relay_url = env_get(
+        "TELEGRAM_RELAY_URL", "MAGPIE_TELEGRAM_RELAY_URL", "DOTAI_TELEGRAM_RELAY_URL"
+    ).rstrip("/")
     if relay_url:
         endpoint = relay_url if relay_url.endswith("/v1/send") else f"{relay_url}/v1/send"
         html_text = _format_telegram_html(title, message, url)
@@ -249,8 +249,8 @@ def notify_telegram(
         except (OSError, urllib.error.URLError, ValueError):
             return False
 
-    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("MAGPIE_TELEGRAM_BOT_TOKEN") or "").strip()
-    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("MAGPIE_TELEGRAM_CHAT_ID") or "").strip()
+    token = env_get("TELEGRAM_BOT_TOKEN", "MAGPIE_TELEGRAM_BOT_TOKEN", "DOTAI_TELEGRAM_BOT_TOKEN")
+    chat_id = env_get("TELEGRAM_CHAT_ID", "MAGPIE_TELEGRAM_CHAT_ID", "DOTAI_TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         return False
     lines = [str(title).strip(), str(message).strip()]
@@ -288,7 +288,9 @@ def notify_all(
     timeout: float = 8.0,
 ) -> bool:
     """统一告警通知入口：同时投递桌面通知（macOS）与 Telegram 通知，任一渠道成功即返回 True。"""
-    if os.environ.get("MAGPIE_A6_NO_NOTIFY") == "1":
+    from ._compat import env_get
+
+    if env_get("MAGPIE_A6_NO_NOTIFY", "DOTAI_A6_NO_NOTIFY") == "1":
         return False
     mac_ok = False
     try:

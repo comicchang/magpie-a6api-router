@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from ._compat import env_get, load_stations_overlay
+
 # 统一 UA：非 urllib 默认（Cloudflare 1010 拦 Python-urllib；SKILL §2 通用准则）。
 USER_AGENT = "curl/8.7.1"
 DEFAULT_TIMEOUT = 15
@@ -59,42 +61,66 @@ class StationSpec:
     #   unsupported     — 站方无该数据面（余额 UNLOCATED）：不发请求、显式标能力缺失，绝不伪造 0
     billing_protocol: str = "newapi_billing"
     billing_note: str = ""  # unsupported 时的结构说明（写给人看，进 error 行）
+    usage_key_envs: tuple[str, ...] = ()  # 可选：usage 读面专用 key 环境变量名
+    balance_url: str = ""  # 可选：覆盖默认 <api_base>/v1/usage
+    recharge_k: float = 1.0  # 充值系数 K（USD = face * K / rmb_per_usd）
+    rmb_per_usd: float = 6.72  # 站内 FX 汇率
+    aliases: tuple[str, ...] = ()  # 站点别名
+    internal: bool = False  # 场景固定/内网站
+    no_price_optimization: bool = False  # 不参与自动价格寻优
+    no_bill: bool = False  # 不计入预付预算
+    private_model_prefix: str = ""  # 私有模型前缀
+    domain: str = ""  # 看板 domain 分类
 
 
 def _load_stations_from_env() -> dict[str, StationSpec]:
-    """从可选 `MAGPIE_STATIONS_FILE` 加载用户自定义中转站规格；默认空注册表。"""
-    raw_path = (os.environ.get("MAGPIE_STATIONS_FILE") or "").strip()
-    if not raw_path:
-        return {}
-    path = Path(raw_path).expanduser()
-    try:
-        items = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(items, list):
-        return {}
+    """从 `MAGPIE_STATIONS_FILE` / `DOTAI_STATIONS_FILE` 或 `~/.config/magpie/stations.json` 加载站点规格。"""
+    overlay = load_stations_overlay()
     specs: dict[str, StationSpec] = {}
-    for item in items:
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
-        sid = str(item["id"]).strip().lower()
+    for item in overlay["stations"]:
+        sid = item["id"]
         specs[sid] = StationSpec(
             id=sid,
-            name=str(item.get("name") or sid),
-            family=str(item.get("family") or "newapi"),
-            api_base=str(item.get("api_base") or ""),
-            console_base=str(item.get("console_base") or item.get("api_base") or ""),
-            key_envs=tuple(str(k) for k in (item.get("key_envs") or ())),
-            group_source=str(item.get("group_source") or ""),
-            price_rule=str(item.get("price_rule") or ""),
-            notes=str(item.get("notes") or ""),
-            billing_protocol=str(item.get("billing_protocol") or "newapi_billing"),
-            billing_note=str(item.get("billing_note") or ""),
+            name=item["name"],
+            family=item["family"],
+            api_base=item["api_base"],
+            console_base=item["console_base"],
+            key_envs=item["key_envs"],
+            group_source=item["group_source"],
+            price_rule=item["price_rule"],
+            notes=item["notes"],
+            billing_protocol=item["billing_protocol"],
+            billing_note=item["billing_note"],
+            usage_key_envs=item["usage_key_envs"],
+            balance_url=item["balance_url"],
+            recharge_k=item["recharge_k"],
+            rmb_per_usd=item["rmb_per_usd"],
+            aliases=item["aliases"],
+            internal=item["internal"],
+            no_price_optimization=item["no_price_optimization"],
+            no_bill=item["no_bill"],
+            private_model_prefix=item["private_model_prefix"],
+            domain=item["domain"],
         )
     return specs
 
 
 STATIONS: dict[str, StationSpec] = _load_stations_from_env()
+
+
+def reload_stations() -> dict[str, StationSpec]:
+    """Reload STATIONS, recharge_k, and FX maps from the current environment and overlay file."""
+    global _FX_RMB_PER_USD
+    overlay = load_stations_overlay()
+    new_specs = _load_stations_from_env()
+    STATIONS.clear()
+    STATIONS.update(new_specs)
+    _FX_RMB_PER_USD = float(overlay.get("default_fx_rmb_per_usd", 6.72))
+    _RECHARGE_K.clear()
+    _RECHARGE_K.update(_load_recharge_k(overlay))
+    _STATION_FX_RMB_PER_USD.clear()
+    _STATION_FX_RMB_PER_USD.update(overlay.get("rmb_per_usd") or {})
+    return STATIONS
 
 
 # ---------------------------------------------------------------- 数据 schema
@@ -251,7 +277,7 @@ def _read_usage_face(spec: StationSpec, key: str, fx: Fetcher, snap: BillingSnap
     绝不补 0。失败判定顺序：显式错误信封（error/success=false，含 HTTP 200 的 body 错误）
     → 非 200 → isValid 非 true（缺键也算未确认）。所有上游 message 先脱敏再入 error。
     """
-    url = spec.api_base + "/v1/usage"
+    url = spec.balance_url or (spec.api_base + "/v1/usage")
     try:
         status, body = fx(url, {"Authorization": f"Bearer {key}", "Accept": "application/json"})
     except Exception as e:  # noqa: BLE001 — 网络级失败降级为 error 字段（不吞、不外泄）
@@ -394,7 +420,7 @@ def fetch_billing(
         ]
 
     out: list[BillingSnapshot] = []
-    for env in spec.key_envs:
+    for env in (spec.usage_key_envs or spec.key_envs):
         key = _clean_secret(os.environ.get(env, ""))
         if not key:
             out.append(BillingSnapshot(station_id, env, False, error="NO_KEY", protocol=spec.billing_protocol))
@@ -430,31 +456,44 @@ def fetch_console_json(
 # simple 模式 New API 基准：ratio 1 = $2/1M（SKILL §3.3）。
 _SIMPLE_BASE = 2.0
 # 各站充值系数：可经 `MAGPIE_STATION_RECHARGE_K` JSON 对象覆盖（默认空 dict）。
-def _load_recharge_k() -> dict[str, float]:
-    raw = (os.environ.get("MAGPIE_STATION_RECHARGE_K") or "").strip()
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return {str(k).strip().lower(): float(v) for k, v in parsed.items()}
-    except (ValueError, TypeError):
-        pass
-    return {}
+def _load_recharge_k(overlay: dict[str, Any] | None = None) -> dict[str, float]:
+    out: dict[str, float] = {}
+    src = load_stations_overlay() if overlay is None else overlay
+    for k, v in (src.get("recharge_k") or {}).items():
+        try:
+            out[str(k).strip().lower()] = float(v)
+        except (ValueError, TypeError):
+            continue
+    raw = env_get("MAGPIE_STATION_RECHARGE_K", "DOTAI_STATION_RECHARGE_K")
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    out[str(k).strip().lower()] = float(v)
+        except (ValueError, TypeError):
+            pass
+    return out
 
 
-_RECHARGE_K: dict[str, float] = _load_recharge_k()
-_FX_RMB_PER_USD = 6.72  # 默认汇率
+_INITIAL_OVERLAY = load_stations_overlay()
+_RECHARGE_K: dict[str, float] = _load_recharge_k(_INITIAL_OVERLAY)
+_FX_RMB_PER_USD = float(_INITIAL_OVERLAY.get("default_fx_rmb_per_usd", 6.72))  # 默认汇率
+_STATION_FX_RMB_PER_USD: dict[str, float] = dict(_INITIAL_OVERLAY.get("rmb_per_usd") or {})
 
 
 def station_face_to_usd(station_id: str, face: float) -> float:
     """站内面值 → real USD（与计价侧同源）：面值 × K ÷ FX。"""
-    return face * _RECHARGE_K.get(station_id, 1.0) / _FX_RMB_PER_USD
+    sid = str(station_id or "").strip().lower()
+    fx = _STATION_FX_RMB_PER_USD.get(sid, _FX_RMB_PER_USD)
+    return face * _RECHARGE_K.get(sid, 1.0) / fx
 
 
 def station_usd_per_token(station_id: str) -> float:
     """单 token 面值的 USD 折算系数（JS 账号卡元数据 usdPerToken 用）。"""
-    return _RECHARGE_K.get(station_id, 1.0) / _FX_RMB_PER_USD
+    sid = str(station_id or "").strip().lower()
+    fx = _STATION_FX_RMB_PER_USD.get(sid, _FX_RMB_PER_USD)
+    return _RECHARGE_K.get(sid, 1.0) / fx
 
 # tiered_expr 系数提取：p*<a> + c*<b> + cr*<d>（SKILL §3.3 表达式结构）。
 _COEF_RE = re.compile(r"\b(p|c|cr|cc)\s*\*\s*([0-9.]+)")

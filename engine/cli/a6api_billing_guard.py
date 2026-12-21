@@ -78,22 +78,24 @@ SCHEMA_VERSION = 1
 JOB_NAME = "billing-guard"
 DEFAULT_BASE = spend_watch.DEFAULT_BASE
 
-STATE_DIR = Path.home() / ".local" / "share" / "magpie" / "billing-guard"
+from .._compat import env_get, resolve_billing_state_dir, resolve_cache_path, resolve_state_path
+
+STATE_DIR = resolve_billing_state_dir()
 ROUTING_DIR = Path.home() / ".config" / "magpie" / "routing"
-KILL_SWITCH_PATH = Path.home() / ".cache" / "magpie" / "billing-guard.disabled"
+KILL_SWITCH_PATH = resolve_cache_path("billing-guard.disabled")
 # 计划 §5.7：新统一开关（优先级最高：runner 退出 + 新旧电路一起旁路）。
-PROTECTION_DISABLED_PATH = Path.home() / ".cache" / "magpie" / "billing-protection.disabled"
+PROTECTION_DISABLED_PATH = resolve_cache_path("billing-protection.disabled")
 # relay（circuits.mjs / cache_breaker）与 station-hub 同款的**状态目录内**开关文件名：
 # 卡片/拒绝者看 `<state>/billing-protection.disabled`，runner 必须看同一处，否则
 # 「界面显示已旁路、runner 照旧动作」。
 PROTECTION_DISABLED_NAME = "billing-protection.disabled"
 GUARD_DISABLED_NAME = "billing-guard.disabled"
-EXECUTORS_ON_PATH = Path.home() / ".cache" / "magpie" / "billing-guard.executors-on"
+EXECUTORS_ON_PATH = resolve_cache_path("billing-guard.executors-on")
 # 名单门读点（scripts/a6api_route_pin.GUARD_VERDICTS_PATH）：verdicts 的派生投影。
-DENYLIST_VERDICTS_PATH = Path.home() / ".cache" / "magpie" / "billing-guard" / "verdicts.json"
+DENYLIST_VERDICTS_PATH = resolve_cache_path("billing-guard", "verdicts.json")
 MODELS_YML = REPO_ROOT / "profiles" / "omp" / "models.yml"
 TRACKED_QUOTES_PATH = REPO_ROOT / "docs" / "pricing-evidence" / "a6api.channels.json"
-QUOTES_PATH = Path.home() / ".local" / "share" / "magpie" / "pricing-evidence" / "a6api.channels.json"
+QUOTES_PATH = resolve_state_path("pricing-evidence", "a6api.channels.json")
 FALLBACK_PATH = REPO_ROOT / "profiles" / "omp" / "billing-route-fallback.json"
 GENERATED_DIR = REPO_ROOT / "magpie" / "generated"
 # 价目白名单（报价快照/合同锚只用这四个数字键：无价即 unknown，绝不补 0）
@@ -3063,18 +3065,20 @@ class ImportInvalid(ValueError):
     """快照导入源非法（exit 2 且原快照不变）。"""
 
 
-# console 站名 ↔ 路由站 id（可选经 `MAGPIE_BALANCE_STATION_ALIASES` JSON 对象配置，默认空 dict）。
+# console 站名 ↔ 路由站 id（stations.json overlay + MAGPIE_BALANCE_STATION_ALIASES / DOTAI_BALANCE_STATION_ALIASES）。
 def _load_balance_aliases() -> dict[str, str]:
-    raw = (os.environ.get("MAGPIE_BALANCE_STATION_ALIASES") or "").strip()
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return {str(k).strip().lower(): str(v).strip().lower() for k, v in parsed.items()}
-    except ValueError:
-        pass
-    return {}
+    from .._compat import load_stations_overlay
+
+    out = dict(load_stations_overlay()["balance_aliases"])
+    raw = env_get("MAGPIE_BALANCE_STATION_ALIASES", "DOTAI_BALANCE_STATION_ALIASES")
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                out.update({str(k).strip().lower(): str(v).strip().lower() for k, v in parsed.items()})
+        except ValueError:
+            pass
+    return out
 
 
 BALANCE_STATION_ALIASES: dict[str, str] = _load_balance_aliases()
@@ -3989,7 +3993,9 @@ def _default_cache_paths() -> tuple[Path, Path]:
         return (Path(analyzer.get_state_path()).parent,
                 Path(analyzer.get_summary_path()))
     except Exception:  # noqa: BLE001 — 缺分析器不影响其它检测面
-        base = Path.home() / ".cache" / "magpie" / "cache-hit-rate"
+        from .._compat import resolve_cache_path
+
+        base = resolve_cache_path("cache-hit-rate")
         return base, base / "summary-v1.json"
 
 

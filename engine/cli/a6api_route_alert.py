@@ -402,7 +402,9 @@ def _is_offline_or_pool_empty_alert(alert: "dict[str, Any]", classification: str
 
 
 def _sync_opt_cooldown_s() -> float:
-    raw = (os.environ.get("MAGPIE_A6_SYNC_OPT_COOLDOWN_S") or "").strip()
+    from .._compat import env_get
+
+    raw = env_get("MAGPIE_A6_SYNC_OPT_COOLDOWN_S", "DOTAI_A6_SYNC_OPT_COOLDOWN_S")
     if raw:
         try:
             val = float(raw)
@@ -418,7 +420,9 @@ def _default_channels_path() -> Path:
         from . import a6api_route_pin as rp
         return Path(rp.DEFAULT_CHANNELS)
     except Exception:  # noqa: BLE001
-        return Path.home() / ".local" / "share" / "magpie" / "pricing-evidence" / "a6api.channels.json"
+        from .._compat import resolve_state_path
+
+        return resolve_state_path("pricing-evidence", "a6api.channels.json")
 
 
 def _load_channels_snapshot(channels_path: Path | None = None) -> list[dict[str, Any]]:
@@ -583,7 +587,9 @@ def _sync_optimize_model(
     model = (model or "").strip()
     if not model:
         return {"ok": False, "reason": "missing_model"}
-    if os.environ.get("MAGPIE_A6_ROUTE_APPLY") == "0":
+    from .._compat import env_get
+
+    if env_get("MAGPIE_A6_ROUTE_APPLY", "DOTAI_A6_ROUTE_APPLY") == "0":
         return {"ok": False, "model": model, "reason": "apply_disabled"}
 
     own_state = rem_state is None
@@ -989,7 +995,9 @@ def _evaluate_burst_remediation(
         evicted = False
         evict_reason = "skipped"
         state_dirty = False
-        if os.environ.get("MAGPIE_A6_ROUTE_APPLY") == "0":
+        from .._compat import env_get
+
+        if env_get("MAGPIE_A6_ROUTE_APPLY", "DOTAI_A6_ROUTE_APPLY") == "0":
             evict_reason = "apply_disabled"
         elif last_evict > 0 and 0 <= now - last_evict < EVICT_COOLDOWN_S:
             evict_reason = "cooldown"

@@ -174,7 +174,8 @@ R = 1 - S_opt / S_pool = g / (1 + g)    # 替换收益
 - 密钥只存在环境文件或 Magpie 账号存储中，不写入市场缓存、评分缓存或日志。
 - 状态与缓存文件原子写，权限 `0600`。
 - `MAGPIE_A6_ROUTE_APPLY=0` 只关闭成员/渠道封禁写入；账单防护另有执行器闸（`--apply --enable-executors` + `~/.cache/magpie/billing-guard.executors-on`）。`scheduleOff` 停调度器；`~/.cache/magpie/billing-guard.disabled` 停账单动作。
-- kill switch：`~/.cache/magpie/a6api-maintenance.disabled`、`~/.cache/magpie/billing-guard.disabled`。
+- kill switch：`~/.cache/magpie/a6api-maintenance.disabled`、`~/.cache/magpie/billing-guard.disabled`（未显式覆盖路径时，自动兼容既有 `~/.cache/dotai/*.disabled` 与 `~/.local/share/dotai/...`）。
+- 自定义站点与兼容配置放在仓外 `~/.config/magpie/stations.json`（或 `MAGPIE_STATIONS_FILE`）；详见 [docs/CONFIGURATION.md](docs/CONFIGURATION.md#9-backward-compatibility)、[docs/stations.schema.json](docs/stations.schema.json) 与 [stations.example.json](stations.example.json)。
 
 详见 [SECURITY.md](SECURITY.md)。
 

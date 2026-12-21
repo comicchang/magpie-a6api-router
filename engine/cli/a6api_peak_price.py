@@ -99,7 +99,9 @@ TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_BASE = sw.DEFAULT_BASE
 DEFAULT_DAYS = 3
 # 缓存位置与 billing-guard / spend-watch 同族（~/.cache/magpie/<job>/），不进仓库。
-DEFAULT_PROFILE_PATH = Path.home() / ".cache" / "magpie" / "a6api-peak" / "peak-profiles.json"
+from .._compat import resolve_cache_path
+
+DEFAULT_PROFILE_PATH = resolve_cache_path("a6api-peak", "peak-profiles.json")
 # 账本里的挂牌价字段（请求当时的单价，micros/USD per 1M tokens）。
 PRICE_FIELD = "marketplace_price_input_micros"
 # 记账行的 type：1=充值/账户事件，2=扣费/用量，5=失败台账；只有 2 带请求时价目。

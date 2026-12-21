@@ -60,8 +60,10 @@ def repo_root_marker_path() -> Path:
     `billing_events.STATE_DIR` 这一模块常量旁，HOME 沙箱改不动它，用例无法靠
     环境隔离阻止把真实标记写成临时仓库。
     """
-    override = os.environ.get(REPO_ROOT_MARKER_ENV)
-    if override and override.strip():
+    from ._compat import env_get
+
+    override = env_get(REPO_ROOT_MARKER_ENV, "DOTAI_REPO_ROOT_MARKER")
+    if override:
         return Path(override).expanduser()
     from . import billing_events
 

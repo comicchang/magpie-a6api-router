@@ -187,8 +187,10 @@ def default_plugin_auth_path(env: Mapping[str, str] | None = None) -> Path:
     优先级：`MAGPIE_A6API_PLUGIN_AUTH_FILE` > `MAGPIE_CONFIG_DIR/plugin-auth.json`
     > `XDG_CONFIG_HOME/magpie/plugin-auth.json` > `~/.config/magpie/plugin-auth.json`。
     """
+    from ._compat import env_get
+
     source = os.environ if env is None else env
-    explicit = (source.get("MAGPIE_A6API_PLUGIN_AUTH_FILE") or "").strip()
+    explicit = env_get("MAGPIE_A6API_PLUGIN_AUTH_FILE", "DOTAI_A6API_PLUGIN_AUTH_FILE", env=source)
     if explicit:
         return Path(explicit).expanduser()
     magpie_cfg = (source.get("MAGPIE_CONFIG_DIR") or "").strip()
@@ -460,7 +462,11 @@ def load_accounts(
     source = os.environ if env is None else env
     env_accounts = _load_env_accounts(source)
 
-    disabled_via_env = (source.get("MAGPIE_A6API_DISABLE_PLUGIN_AUTH") or "").strip() == "1"
+    from ._compat import env_get
+
+    disabled_via_env = env_get(
+        "MAGPIE_A6API_DISABLE_PLUGIN_AUTH", "DOTAI_A6API_DISABLE_PLUGIN_AUTH", env=source
+    ) == "1"
     if include_plugin_auth is False or disabled_via_env:
         should_load_plugin_auth = False
     elif include_plugin_auth is True or plugin_auth_path is not None:
@@ -519,20 +525,24 @@ def default_state_path(env: Mapping[str, str] | None = None) -> Path:
     > `MAGPIE_STATE_DIR/billing-guard/a6api-accounts-state.json`
     > `~/.local/share/magpie/billing-guard/a6api-accounts-state.json`。
     """
+    from ._compat import env_get, resolve_state_path
+
     source = os.environ if env is None else env
-    explicit = (source.get("MAGPIE_A6API_ACCOUNTS_STATE_FILE") or "").strip()
+    explicit = env_get("MAGPIE_A6API_ACCOUNTS_STATE_FILE", "DOTAI_A6API_ACCOUNTS_STATE_FILE", env=source)
     if explicit:
         return Path(explicit).expanduser()
-    state_dir = (
-        (source.get("MAGPIE_BILLING_STATE_DIR") or "").strip()
-        or (source.get("BILLING_GUARD_STATE_DIR") or "").strip()
+    state_dir = env_get(
+        "MAGPIE_BILLING_STATE_DIR",
+        "DOTAI_BILLING_STATE_DIR",
+        "BILLING_GUARD_STATE_DIR",
+        env=source,
     )
     if state_dir:
         return Path(state_dir).expanduser() / STATE_FILENAME
-    magpie_state = (source.get("MAGPIE_STATE_DIR") or "").strip()
+    magpie_state = env_get("MAGPIE_STATE_DIR", "DOTAI_STATE_DIR", env=source)
     if magpie_state:
         return Path(magpie_state).expanduser() / "billing-guard" / STATE_FILENAME
-    return Path.home() / ".local" / "share" / "magpie" / "billing-guard" / STATE_FILENAME
+    return resolve_state_path("billing-guard", STATE_FILENAME, env=source)
 
 
 default_state_file = default_state_path
@@ -651,7 +661,9 @@ def rotate_bare_auth_slot(
     source = os.environ if env is None else env
     if include_plugin_auth is False:
         return False
-    if (source.get("MAGPIE_A6API_DISABLE_PLUGIN_AUTH") or "").strip() == "1":
+    from ._compat import env_get
+
+    if env_get("MAGPIE_A6API_DISABLE_PLUGIN_AUTH", "DOTAI_A6API_DISABLE_PLUGIN_AUTH", env=source) == "1":
         return False
     if env is not None and plugin_auth_path is None and include_plugin_auth is not True:
         return False
@@ -1364,9 +1376,12 @@ def read_common_sh_assignments(
     prefixes: tuple[str, ...] = (
         "A6API_",
         "MAGPIE_A6API_",
+        "DOTAI_A6API_",
         "MAGPIE_BILLING_STATE_DIR",
+        "DOTAI_BILLING_STATE_DIR",
         "BILLING_GUARD_STATE_DIR",
         "MAGPIE_STATE_DIR",
+        "DOTAI_STATE_DIR",
     ),
 ) -> dict[str, str]:
     """安全只读解析 env 文件 / `common.sh` 中的简单赋值行（绝不 exec shell）。"""

@@ -1,0 +1,67 @@
+{
+  "$schema": "./docs/stations.schema.json",
+  "schema_version": 1,
+  "default_fx_rmb_per_usd": 6.72,
+  "private_model_prefix": "internal/",
+  "scenario_priority": {
+    "primary": ["internal-corp", "a6api", "relay-a", "relay-b"],
+    "secondary": ["internal-corp", "a6api", "relay-a", "relay-b"],
+    "remote": ["internal-corp", "a6api", "relay-a", "relay-b"],
+    "home": ["internal-remote", "a6api", "relay-a", "relay-b"]
+  },
+  "balance_aliases": {
+    "relay-a-api": "relay-a",
+    "relay-b-plus": "relay-b"
+  },
+  "provider_domains": {
+    "internal-corp": "internal",
+    "internal-remote": "internal"
+  },
+  "stations": [
+    {
+      "id": "relay-a",
+      "name": "Relay A",
+      "family": "newapi",
+      "api_base": "https://api.relay-a.example",
+      "console_base": "https://console.relay-a.example",
+      "key_envs": ["RELAY_A_DEFAULT_API_KEY"],
+      "usage_key_envs": ["RELAY_A_USAGE_API_KEY"],
+      "group_source": "/api/pricing.group_ratio",
+      "price_rule": "1 face unit = 1 RMB; USD = face / 6.72",
+      "billing_protocol": "newapi_billing",
+      "recharge_k": 1.0,
+      "aliases": ["relay-a-api"],
+      "domain": "relay"
+    },
+    {
+      "id": "relay-b",
+      "name": "Relay B (Subscription)",
+      "family": "custom",
+      "api_base": "https://api.relay-b.example",
+      "console_base": "https://relay-b.example",
+      "api_key_env": "RELAY_B_API_KEY",
+      "billing_protocol": "custom_usage",
+      "billing_note": "GET /v1/usage returns remaining balance in station USD face units",
+      "recharge_k": 6.72,
+      "aliases": ["relay-b-plus"],
+      "domain": "relay"
+    },
+    {
+      "id": "internal-corp",
+      "name": "Internal Gateway",
+      "family": "private",
+      "api_base": "http://internal-gateway.local",
+      "console_base": "http://internal-gateway.local",
+      "key_envs": ["INTERNAL_CORP_API_KEY"],
+      "billing_protocol": "unsupported",
+      "billing_note": "No balance endpoint available on internal gateway",
+      "rmb_per_usd": 7.18,
+      "aliases": ["internal-remote"],
+      "internal": true,
+      "no_price_optimization": true,
+      "no_bill": true,
+      "private_model_prefix": "internal/",
+      "domain": "internal"
+    }
+  ]
+}

@@ -929,7 +929,11 @@ describe("状态快照契约（GET 零 spawn / 零远端）", () => {
       expect(statusSnapshotPath()).toBe("/tmp/env-snap.json");
       expect(statusSnapshotPath({ statusSnapshotPath: "/tmp/opt-snap.json" })).toBe("/tmp/opt-snap.json");
       delete process.env.A6API_ROUTER_STATUS_SNAPSHOT;
-      expect(statusSnapshotPath()).toContain(join(".cache", "magpie", "a6api-router", "status.json"));
+      const defaultSnap = statusSnapshotPath();
+      expect(
+        defaultSnap.includes(join(".cache", "magpie", "a6api-router", "status.json")) ||
+        defaultSnap.includes(join(".cache", "dotai", "a6api-router", "status.json"))
+      ).toBe(true);
     } finally {
       if (prev === undefined) delete process.env.A6API_ROUTER_STATUS_SNAPSHOT;
       else process.env.A6API_ROUTER_STATUS_SNAPSHOT = prev;
@@ -1669,6 +1673,133 @@ describe("billing-protection 站级视图隔离（R2-P1-4）", () => {
       expect(view.degraded).toBe(true);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("向后兼容（DOTAI_* env / 旧状态缓存目录 / stations overlay）", () => {
+  it("DOTAI_PYTHON / DOTAI_A6_JOBS / DOTAI_BILLING_STATE_DIR 兜底且 MAGPIE_* 优先", async () => {
+    const rt = await import("./vendor/magpie-shared/runtime.mjs");
+    expect(rt.envGet(["MAGPIE_TEST_KEY", "DOTAI_TEST_KEY"], { DOTAI_TEST_KEY: "legacy" })).toBe("legacy");
+    expect(
+      rt.envGet(["MAGPIE_TEST_KEY", "DOTAI_TEST_KEY"], { MAGPIE_TEST_KEY: "new", DOTAI_TEST_KEY: "legacy" })
+    ).toBe("new");
+
+    const dir = mkdtempSync(join(tmpdir(), "compat-py-"));
+    try {
+      const fakePy = join(dir, "py.sh");
+      writeFileSync(fakePy, "#!/bin/sh\necho LEGACY_PY_OK\n", { mode: 0o755 });
+      const cmd = rt.pyCmd("/tmp/r", "s.py", []);
+      const r = spawnSync("bash", ["-c", cmd], {
+        encoding: "utf8",
+        env: { ...process.env, MAGPIE_PYTHON: "", DOTAI_PYTHON: fakePy },
+      });
+      expect(r.status).toBe(0);
+      expect(r.stdout.trim()).toBe("LEGACY_PY_OK");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const prevMagpieJobs = process.env.MAGPIE_A6_JOBS;
+    const prevDotaiJobs = process.env.DOTAI_A6_JOBS;
+    const prevMagpieBilling = process.env.MAGPIE_BILLING_STATE_DIR;
+    const prevDotaiBilling = process.env.DOTAI_BILLING_STATE_DIR;
+    try {
+      delete process.env.MAGPIE_A6_JOBS;
+      process.env.DOTAI_A6_JOBS = "0";
+      expect(startScheduler({}, { repo: "/tmp/no-repo" })).toEqual([]);
+
+      delete process.env.MAGPIE_BILLING_STATE_DIR;
+      process.env.DOTAI_BILLING_STATE_DIR = "/tmp/dotai-billing-fallback";
+      expect(billingStateDir({})).toBe("/tmp/dotai-billing-fallback");
+      process.env.MAGPIE_BILLING_STATE_DIR = "/tmp/magpie-billing-primary";
+      expect(billingStateDir({})).toBe("/tmp/magpie-billing-primary");
+    } finally {
+      if (prevMagpieJobs === undefined) delete process.env.MAGPIE_A6_JOBS;
+      else process.env.MAGPIE_A6_JOBS = prevMagpieJobs;
+      if (prevDotaiJobs === undefined) delete process.env.DOTAI_A6_JOBS;
+      else process.env.DOTAI_A6_JOBS = prevDotaiJobs;
+      if (prevMagpieBilling === undefined) delete process.env.MAGPIE_BILLING_STATE_DIR;
+      else process.env.MAGPIE_BILLING_STATE_DIR = prevMagpieBilling;
+      if (prevDotaiBilling === undefined) delete process.env.DOTAI_BILLING_STATE_DIR;
+      else process.env.DOTAI_BILLING_STATE_DIR = prevDotaiBilling;
+    }
+  });
+
+  it("defaultStateBaseDir / defaultCacheBaseDir / resolveStatePath / resolveCachePath / killSwitchPaths 兼容旧目录", async () => {
+    const rt = await import("./vendor/magpie-shared/runtime.mjs");
+    const fakeHome = mkdtempSync(join(tmpdir(), "compat-home-"));
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = fakeHome;
+      expect(rt.defaultStateBaseDir({ DOTAI_STATE_DIR: "/tmp/old-s" })).toBe("/tmp/old-s");
+      expect(rt.defaultStateBaseDir({ MAGPIE_STATE_DIR: "/tmp/new-s", DOTAI_STATE_DIR: "/tmp/old-s" })).toBe("/tmp/new-s");
+      expect(rt.defaultCacheBaseDir({ DOTAI_CACHE_DIR: "/tmp/old-c" })).toBe("/tmp/old-c");
+      expect(rt.defaultCacheBaseDir({ MAGPIE_CACHE_DIR: "/tmp/new-c", DOTAI_CACHE_DIR: "/tmp/old-c" })).toBe("/tmp/new-c");
+
+      // Note: homedir() in Node caches on process start or reads HOME dynamically; check killSwitchPaths / env fallback cleanly
+      const ks = rt.killSwitchPaths("a6api-maintenance.disabled", { DOTAI_CACHE_DIR: fakeHome });
+      expect(ks).toEqual([join(fakeHome, "a6api-maintenance.disabled")]);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("loadStationsOverlay 与 usage-jsonl.mjs 支持自定义 stations overlay 与 domain 分类", async () => {
+    const rt = await import("./vendor/magpie-shared/runtime.mjs");
+    const uj = await import("./vendor/magpie-shared/usage-jsonl.mjs");
+    const dir = mkdtempSync(join(tmpdir(), "compat-stations-"));
+    try {
+      expect(rt.loadStationsOverlay({ MAGPIE_STATIONS_FILE: join(dir, "missing.json") }).stations).toEqual([]);
+
+      const overlayPath = join(dir, "stations.json");
+      writeFileSync(
+        overlayPath,
+        JSON.stringify({
+          schema_version: 1,
+          provider_domains: { "corp-gw": "corp" },
+          scenario_priority: { work: ["corp-gw", "a6api", "relay-one"] },
+          stations: [
+            {
+              id: "corp-gw",
+              name: "Corp GW",
+              family: "private",
+              api_base: "http://corp.local",
+              aliases: ["corp-remote"],
+              internal: true,
+              domain: "corp",
+              key_envs: ["CORP_API_KEY"],
+            },
+            {
+              id: "relay-one",
+              name: "Relay One",
+              api_key_env: "RELAY_ONE_KEY",
+              aliases: ["relay-1"],
+              domain: "relay",
+            },
+          ],
+        }),
+        "utf8"
+      );
+
+      const overlay = rt.loadStationsOverlay({ DOTAI_STATIONS_FILE: overlayPath });
+      expect(overlay.stations.length).toBe(2);
+      expect(overlay.scenarioPriority.primary).toEqual(["corp-gw", "a6api", "relay-one"]);
+      expect(overlay.internalStations.has("corp-remote")).toBe(true);
+      expect(overlay.balanceAliases["relay-1"]).toBe("relay-one");
+      expect(overlay.providerDomains["corp-remote"]).toBe("corp");
+
+      const domainCfg = uj.loadDomainConfig({ MAGPIE_STATIONS_FILE: overlayPath });
+      expect(uj.classifyDomain("corp-gw", domainCfg)).toBe("corp");
+      expect(uj.classifyDomain("corp-remote", domainCfg)).toBe("corp");
+      expect(uj.matchesDomain("corp-remote", "corp", domainCfg)).toBe(true);
+      expect(uj.matchesDomain("corp-remote", "relay", domainCfg)).toBe(false);
+      expect(uj.classifyDomain("a6api", domainCfg)).toBe("a6api");
+      expect(uj.classifyDomain("relay-one", domainCfg)).toBe("relay");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -176,7 +176,8 @@ Full formulas and thresholds: [docs/ALGORITHMS.md](docs/ALGORITHMS.md).
 - Secrets stay in the env file or Magpie's account store; never in market caches, score caches, or logs.
 - State and cache files are atomic and `0600`.
 - `MAGPIE_A6_ROUTE_APPLY=0` keeps route-members/quarantine writes read-only; billing-guard has its own executor gate (`--apply --enable-executors` plus `~/.cache/magpie/billing-guard.executors-on`). `scheduleOff` stops the scheduler; `~/.cache/magpie/billing-guard.disabled` stops billing actions.
-- Kill switches: `~/.cache/magpie/a6api-maintenance.disabled`, `~/.cache/magpie/billing-guard.disabled`.
+- Kill switches: `~/.cache/magpie/a6api-maintenance.disabled`, `~/.cache/magpie/billing-guard.disabled` (legacy `~/.cache/dotai/*.disabled` and `~/.local/share/dotai/...` paths are also respected automatically when no explicit override is set).
+- Custom stations and compatibility settings live outside the repo in `~/.config/magpie/stations.json` (or `MAGPIE_STATIONS_FILE`); see [docs/CONFIGURATION.md](docs/CONFIGURATION.md#9-backward-compatibility), [docs/stations.schema.json](docs/stations.schema.json), and [stations.example.json](stations.example.json).
 
 See [SECURITY.md](SECURITY.md).
 

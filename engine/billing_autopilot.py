@@ -24,7 +24,9 @@ from pathlib import Path
 from . import billing_adapters as adapters
 from .a6api_measured_hits import MEASURED_HIT_MIN_EVENTS
 
-JOURNAL_PATH = Path.home() / ".cache" / "magpie" / "billing-guard" / "actions.jsonl"
+from ._compat import resolve_cache_path
+
+JOURNAL_PATH = resolve_cache_path("billing-guard", "actions.jsonl")
 # 审计台账 append-only；每轮复算预算/冷却/退避只需要「最近」部分：
 #   · Path 形态只读尾部 JOURNAL_TAIL_BYTES 字节（不每轮全量解析历史）
 #   · 只关心 JOURNAL_LOOKBACK_S 内的行（7 天 = 计划 §1 的事件保留窗）
@@ -388,10 +390,15 @@ OPTIMIZATION_ONLY_KEY = "optimization_only"
 # 场景固定站（可经 `MAGPIE_INTERNAL_STATIONS` 逗号分隔配置，默认空集）：
 # 与 route_catalog.INTERNAL_STATIONS 同源。这些站不做周期价格寻优；
 # 订阅面（`stations.<sid>.free is True`）同规则，由 `_station_free` 判定。
-NO_PRICE_OPTIMIZATION_STATIONS = frozenset(
-    part.strip().lower()
-    for part in (os.environ.get("MAGPIE_INTERNAL_STATIONS") or "").split(",")
-    if part.strip()
+from ._compat import env_get, load_stations_overlay
+
+NO_PRICE_OPTIMIZATION_STATIONS = (
+    frozenset(
+        part.strip().lower()
+        for part in env_get("MAGPIE_INTERNAL_STATIONS", "DOTAI_INTERNAL_STATIONS").split(",")
+        if part.strip()
+    )
+    or load_stations_overlay()["no_price_optimization_stations"]
 )
 # 周期选优的上下文开关：`context["optimization_scan"] is False` 显式关闭；其余情况只要
 # 权威输入（`binding_roles` + models.yml 库存 `provider_models`）在场就跑。**绝不用

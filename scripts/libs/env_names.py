@@ -35,12 +35,20 @@ OFFLINE_LOCATION: str = "primary"
 
 #: 合法 location 段（长名在前：正则以 `$` 锚定，回溯只影响可读性）。
 LOCATIONS: tuple[str, ...] = ("secondary", "primary", "home", "remote")
+#: 旧位置名 → 规范位置名（向后兼容）。
+LOCATION_ALIASES: dict[str, str] = {
+    "worklite": "secondary",
+    "work": "primary",
+    "home": "home",
+    "wfh": "remote",
+}
+_ALL_LOCATIONS: tuple[str, ...] = ("secondary", "worklite", "primary", "work", "home", "remote", "wfh")
 #: 合法 connectivity 段。
 CAPABILITIES: tuple[str, ...] = ("online", "offline")
 #: 合法 UI 段。
 VARIANTS: tuple[str, ...] = ("gui", "nogui", "devtools")
 
-_LOCATION_ALT = "|".join(LOCATIONS)
+_LOCATION_ALT = "|".join(_ALL_LOCATIONS)
 _CAPABILITY_ALT = "|".join(CAPABILITIES)
 _VARIANT_ALT = "|".join(VARIANTS)
 
@@ -75,15 +83,22 @@ class EnvName:
         return self.location
 
 
+def canonical_location(location: object) -> str:
+    """将旧位置名（work/worklite/wfh/home）归一化为规范位置名（primary/secondary/remote/home）。"""
+    text = str(location or "").strip().lower()
+    return LOCATION_ALIASES.get(text, text)
+
+
 def parse_env(env_name: object) -> EnvName | None:
-    """解析 env 名；不合文法返回 `None`（不抛错、不降级猜测）。"""
+    """解析 env 名（兼容旧 location 别名）；不合文法返回 `None`（不抛错、不降级猜测）。"""
     raw = "" if env_name is None else str(env_name)
     match = ENV_NAME_PATTERN.match(raw)
     if match is None:
         return None
+    loc = canonical_location(match.group("location"))
     return EnvName(
         raw=raw,
-        location=match.group("location"),
+        location=loc,
         capability=match.group("capability"),
         variant=match.group("variant"),
         provider_override=match.group("provider"),
@@ -144,7 +159,7 @@ def reject_offline_env(env_name: str, location: str | None = None) -> None:
     location 传 None 时按 env 名解析；无法识别（None）按拒绝处理（fail-closed，
     不能证明是 primary 就不许离线）。
     """
-    loc = env_location(env_name) if location is None else location
+    loc = env_location(env_name) if location is None else canonical_location(location)
     if loc == OFFLINE_LOCATION:
         return
     detail = f"location={loc}" if loc else "无法从 env 名识别 location"

@@ -29,7 +29,7 @@ from typing import Any
 
 from scripts.libs import yaml_compat
 
-from scripts.libs.env_names import LOCATIONS
+from scripts.libs.env_names import LOCATIONS, canonical_location
 
 __all__ = [
     "EFFORT_SUFFIXES",
@@ -156,8 +156,10 @@ def load_role_routes(repo_root: Path, env: str) -> dict[str, str]:
     env 必须是基础环境名（home/primary/secondary/remote）；复合 env 名（如 primary-offline-gui）
     不在本seam接受，调用方自行拆出 location 基名。
     """
-    if env not in ENVS:
+    canon_env = canonical_location(env)
+    if canon_env not in ENVS:
         raise RoleRoutesError("未知环境: {0!r}（合法: {1}）".format(env, _ENV_HELP))
+    env = canon_env
     path = Path(repo_root) / ROLES_RELPATH
     if not path.is_file():
         raise FileNotFoundError("roles.yml 缺失: {0}".format(path))

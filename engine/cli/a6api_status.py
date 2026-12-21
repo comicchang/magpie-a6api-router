@@ -224,9 +224,9 @@ def _local_channel_rows() -> list[dict]:
     仍可能有列表外的渠道（冷却、用户级状态、分页边界）。没有这些行就无法给池内成员
     打分，偏差只能显示 unknown。这里只读本地快照，不发请求。
     """
-    state = (os.environ.get("MAGPIE_STATE_DIR") or "").strip()
-    base = Path(state).expanduser() if state else Path.home() / ".local" / "share" / "magpie"
-    path = base / "pricing-evidence" / "a6api.channels.json"
+    from .._compat import resolve_state_path
+
+    path = resolve_state_path("pricing-evidence", "a6api.channels.json")
     if not path.is_file():
         return []
     try:
@@ -1469,9 +1469,9 @@ def _default_status_snapshot_path() -> Path:
     explicit = (os.environ.get("A6API_ROUTER_STATUS_SNAPSHOT") or "").strip()
     if explicit:
         return Path(explicit).expanduser()
-    cache = (os.environ.get("MAGPIE_CACHE_DIR") or "").strip()
-    base = Path(cache).expanduser() if cache else Path.home() / ".cache" / "magpie"
-    return base / "a6api-router" / "status.json"
+    from .._compat import resolve_cache_path
+
+    return resolve_cache_path("a6api-router", "status.json")
 
 
 def write_status_snapshot(doc: dict, path: str | Path | None = None) -> Path:

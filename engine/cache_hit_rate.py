@@ -32,7 +32,9 @@ import tempfile
 from typing import Any, Iterator, Sequence
 
 # 默认常量与路径
-DEFAULT_STATE_DIR = Path("~/.cache/magpie/cache-hit-rate").expanduser()
+from ._compat import resolve_cache_path
+
+DEFAULT_STATE_DIR = resolve_cache_path("cache-hit-rate")
 STATE_FILENAME = "state-v1.json"
 SUMMARY_FILENAME = "summary-v1.json"
 NOTIFICATIONS_FILENAME = "notifications.json"

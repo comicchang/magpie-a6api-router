@@ -107,9 +107,10 @@ If `A6API_MODELS` is unset, the engine reads `profiles/omp/models.yml` and takes
 | `A6API_BASE_URL` | `https://cf.a6api.net` | Console and API base. Falls back to `https://api.a6api.vip` on transport errors. |
 | `A6API_ROUTING_POLICY` | `./routing-policy.json` | Policy JSON: short-context exclusions, cache floors, per-model overrides. Start from `routing-policy.example.json`. |
 | `A6API_ROUTER_STATUS_SNAPSHOT` | `<cache>/a6api-router/status.json` | Status snapshot path. |
-| `MAGPIE_STATE_DIR` | `~/.local/share/magpie` | Shared state root. |
-| `MAGPIE_CACHE_DIR` | `~/.cache/magpie` | Shared cache root. |
-| `MAGPIE_BILLING_STATE_DIR` | `<state>/billing-guard` | Billing state directory. Takes precedence over `BILLING_GUARD_STATE_DIR`. |
+| `MAGPIE_STATE_DIR` | `~/.local/share/magpie` (falls back to existing `~/.local/share/dotai`) | Shared state root. |
+| `MAGPIE_CACHE_DIR` | `~/.cache/magpie` (falls back to existing `~/.cache/dotai`) | Shared cache root. |
+| `MAGPIE_BILLING_STATE_DIR` | `<state>/billing-guard` | Billing state directory. Takes precedence over `DOTAI_BILLING_STATE_DIR` and `BILLING_GUARD_STATE_DIR`. |
+| `MAGPIE_STATIONS_FILE` | `~/.config/magpie/stations.json` (auto-detected if present) | External station overlay JSON (non-secret metadata and env var names only). Schema: [`docs/stations.schema.json`](stations.schema.json); template: [`../stations.example.json`](../stations.example.json). |
 | `MAGPIE_ENV_FILE` | *(none)* | Optional explicit env file. By default plugins read keys from Magpie `plugin-auth.json` / `providers.json`. |
 | `MAGPIE_PYTHON` | `python3` on `PATH` | Python interpreter. |
 | `MAGPIE_WORKSPACE` | auto-detected | Workspace root override. Standalone installs do not need it. |
@@ -196,3 +197,71 @@ These exist for operations and tests; the defaults are deliberate.
 | `MAGPIE_ROUTE_CANDIDATES_PATH` | Candidate catalog snapshot override. |
 
 Do not add new environment switches to solve a single incident. Prefer the documented policy file or a code fix.
+
+## 9. Backward compatibility
+
+Existing installations migrating from earlier releases continue to work without losing state or rewriting scripts:
+
+### Environment variable aliases
+
+`MAGPIE_*` variables always take precedence; legacy `DOTAI_*` names act as automatic fallbacks when the corresponding `MAGPIE_*` variable is unset or empty.
+
+| Primary | Legacy fallback |
+|---|---|
+| `MAGPIE_WORKSPACE` | `DOTAI_REPO` |
+| `MAGPIE_PYTHON` | `DOTAI_PYTHON` |
+| `MAGPIE_STATE_DIR` | `DOTAI_STATE_DIR` |
+| `MAGPIE_CACHE_DIR` | `DOTAI_CACHE_DIR` |
+| `MAGPIE_BILLING_STATE_DIR` | `DOTAI_BILLING_STATE_DIR` (then `BILLING_GUARD_STATE_DIR`) |
+| `MAGPIE_STATIONS_FILE` | `DOTAI_STATIONS_FILE` |
+| `MAGPIE_A6_ROUTE_APPLY` | `DOTAI_A6_ROUTE_APPLY` |
+| `MAGPIE_A6_JOBS` | `DOTAI_A6_JOBS` |
+| `MAGPIE_A6_NO_NOTIFY` | `DOTAI_A6_NO_NOTIFY` |
+| `MAGPIE_A6_MAINT_BUDGET_S` | `DOTAI_A6_MAINT_BUDGET_S` |
+| `MAGPIE_A6_ROUTER_STATE_DIR` | `DOTAI_A6_ROUTER_STATE_DIR` |
+| `MAGPIE_A6_SCORE_CACHE_PATH` | `DOTAI_A6_SCORE_CACHE_PATH` |
+| `MAGPIE_A6_SCORE_CACHE_DISABLE` | `DOTAI_A6_SCORE_CACHE_DISABLE` |
+| `MAGPIE_A6_ACTIVE_MODEL_WINDOW_S` | `DOTAI_A6_ACTIVE_MODEL_WINDOW_S` |
+| `MAGPIE_A6_OPTIMIZE_ALL_MODELS` | `DOTAI_A6_OPTIMIZE_ALL_MODELS` |
+| `MAGPIE_A6_SYNC_OPT_COOLDOWN_S` | `DOTAI_A6_SYNC_OPT_COOLDOWN_S` |
+| `MAGPIE_A6API_PLUGIN_AUTH_FILE` | `DOTAI_A6API_PLUGIN_AUTH_FILE` |
+| `MAGPIE_A6API_DISABLE_PLUGIN_AUTH` | `DOTAI_A6API_DISABLE_PLUGIN_AUTH` |
+| `MAGPIE_A6API_ACCOUNTS_STATE_FILE` | `DOTAI_A6API_ACCOUNTS_STATE_FILE` |
+| `MAGPIE_A6API_SCOPE_NO_MAGPIE` | `DOTAI_A6API_SCOPE_NO_MAGPIE` |
+| `MAGPIE_ROUTE_CANDIDATES_PATH` | `DOTAI_ROUTE_CANDIDATES_PATH` |
+| `MAGPIE_ROUTE_WRITE_STATE_DIR` | `DOTAI_ROUTE_WRITE_STATE_DIR` |
+| `MAGPIE_REPO_ROOT_MARKER` | `DOTAI_REPO_ROOT_MARKER` |
+| `MAGPIE_USAGE_JSONL` | `DOTAI_MAGPIE_USAGE_JSONL` |
+| `MAGPIE_USAGE_SIDECAR` | `DOTAI_USAGE_SIDECAR` |
+| `MAGPIE_INTERNAL_STATIONS` | `DOTAI_INTERNAL_STATIONS` |
+| `MAGPIE_PRIVATE_STATIONS` | `DOTAI_PRIVATE_STATIONS` |
+| `MAGPIE_PRIVATE_MODEL_PREFIX` | `DOTAI_PRIVATE_MODEL_PREFIX` |
+| `MAGPIE_STATION_PRIORITY` | `DOTAI_STATION_PRIORITY` |
+| `MAGPIE_STATION_RECHARGE_K` | `DOTAI_STATION_RECHARGE_K` |
+| `MAGPIE_BALANCE_STATION_ALIASES` | `DOTAI_BALANCE_STATION_ALIASES` |
+| `MAGPIE_TELEGRAM_RELAY_URL` | `DOTAI_TELEGRAM_RELAY_URL` |
+| `MAGPIE_TELEGRAM_BOT_TOKEN` | `DOTAI_TELEGRAM_BOT_TOKEN` |
+| `MAGPIE_TELEGRAM_CHAT_ID` | `DOTAI_TELEGRAM_CHAT_ID` |
+
+### Location name aliases
+
+Both canonical and legacy location identifiers are accepted in `scripts/libs/env_names.py`, `scripts/libs/role_routes.py`, `engine/route_catalog.py`, and `stations.json#scenario_priority`:
+
+- `work` → `primary`
+- `worklite` → `secondary`
+- `wfh` → `remote`
+- `home` → `home`
+
+### State and cache directories
+
+When `MAGPIE_STATE_DIR` / `DOTAI_STATE_DIR` (or `MAGPIE_CACHE_DIR` / `DOTAI_CACHE_DIR`) are unset, each subpath resolves to `~/.local/share/magpie/...` (or `~/.cache/magpie/...`) if present, otherwise automatically falls back to an existing `~/.local/share/dotai/...` (or `~/.cache/dotai/...`) entry so existing ledgers and caches are never silently lost. Kill switches (`*.disabled`) are checked under both cache roots when no explicit cache env override is set.
+
+### External stations overlay (`MAGPIE_STATIONS_FILE`)
+
+Custom relay stations, internal fixed-scenario stations, FX/recharge ratios, aliases, scenario priority orders, and usage-panel domain mappings live outside the repository in a user-local JSON file:
+
+- Resolution order: `MAGPIE_STATIONS_FILE` → `DOTAI_STATIONS_FILE` → `$MAGPIE_CONFIG_DIR/stations.json` → `$XDG_CONFIG_HOME/magpie/stations.json` → `~/.config/magpie/stations.json`.
+- Both the full object schema (see [`stations.schema.json`](stations.schema.json)) and legacy bare arrays of station objects are accepted.
+- Store only metadata and environment variable names (e.g. `key_envs`, `usage_key_envs`) in `stations.json`—never real API keys or cookies.
+- Explicit env overrides (`MAGPIE_INTERNAL_STATIONS`, `MAGPIE_STATION_PRIORITY`, `MAGPIE_BALANCE_STATION_ALIASES`, `MAGPIE_STATION_RECHARGE_K`, etc.) take precedence over the overlay file.
+- Start from [`../stations.example.json`](../stations.example.json). When no overlay file exists, all loaders return safe empty defaults.

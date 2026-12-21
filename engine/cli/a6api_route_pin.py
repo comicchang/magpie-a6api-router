@@ -406,7 +406,9 @@ DEFAULT_BASE = (os.environ.get("A6API_BASE_URL") or "").strip().rstrip("/") or "
 DEFAULT_TOKEN_NAME = "auto"
 MODELS_YML = REPO_ROOT / "profiles" / "omp" / "models.yml"
 TRACKED_CHANNELS = REPO_ROOT / "docs" / "pricing-evidence" / "a6api.channels.json"
-LOCAL_CHANNELS = Path.home() / ".local" / "share" / "magpie" / "pricing-evidence" / "a6api.channels.json"
+from .._compat import env_get, resolve_billing_state_dir, resolve_cache_path, resolve_state_path
+
+LOCAL_CHANNELS = resolve_state_path("pricing-evidence", "a6api.channels.json")
 # 自动刷新写本机状态，绝不覆盖仓库跟踪的快照（跨机 pull 冲突根因）。
 DEFAULT_CHANNELS = LOCAL_CHANNELS
 
@@ -691,7 +693,7 @@ SUGGEST_TOPK = 4
 
 # 历史峰谷画像路径常量：开关与加载已移除（2026-11-27 裁决），常量保留仅供测试
 # fixture 引用（模块逻辑不再读它）。
-DEFAULT_PEAK_PROFILE = Path.home() / ".cache" / "magpie" / "a6api-peak" / "peak-profiles.json"
+DEFAULT_PEAK_PROFILE = resolve_cache_path("a6api-peak", "peak-profiles.json")
 
 # per-model 订阅 config override 层：desired_config() 把 override 合并进 canonical
 # （override 覆盖同名字段），plan 以合并后 desired 计 drift 并标注 [override: field=value]，
@@ -706,7 +708,7 @@ MODEL_CONFIG_OVERRIDES: dict[str, dict] = copy.deepcopy(DEFAULT_MODEL_CONFIG_OVE
 # eligible 过滤、先于 ranker——无此门 top-N 会钉死坍缩/超收渠道）。名单源 =
 # billing_guard P0 影子核的 verdicts.json（scripts/libs/billing_guard.py to_json 形态）。
 # 名单是可选增强非硬依赖：文件缺失/损坏 → 空名单 + 不报错，排程照常。
-GUARD_VERDICTS_PATH = Path.home() / ".cache" / "magpie" / "billing-guard" / "verdicts.json"
+GUARD_VERDICTS_PATH = resolve_cache_path("billing-guard", "verdicts.json")
 # 出池态：blacklist（integrity 判黑渠道级、跨模型）/hold（unlisted 出池）——
 # 不出候选集。降权态 downgrade（坍缩/劣贵降级）= **降权不出池**（2026-11-14 双
 # Oracle 共识 B 语义）：保留候选但排序沉底排 allow 之后（池塌缩/白名单补位见
@@ -1082,7 +1084,7 @@ def member_target(model: str, rows: list[dict], *,
 # 熔断电路巡检可见面（2026-11-27 会诊决议 A5）：巡检必须能看见熔断——只读
 # circuits.json（billing-guard 状态目录），open 条目超龄（>1h 或已过期未释放）输出
 # 告警行；坏/缺文件 → []（fail-open，绝不阻断巡检）。零网络零探针（被动口径）。
-BILLING_GUARD_DIR = Path.home() / ".local" / "share" / "magpie" / "billing-guard"
+BILLING_GUARD_DIR = resolve_billing_state_dir()
 CIRCUIT_OPEN_ALERT_AFTER_S = 3600  # 2×rearm 退避上限（封顶 1800s）≈1h
 
 
@@ -1094,13 +1096,8 @@ def _circuit_open_entries(state_dir: str | Path | None = None,
     BILLING_GUARD_STATE_DIR > ~/.local/share/magpie/billing-guard。
     """
     if state_dir is None:
-        for env in ("MAGPIE_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR"):
-            v = os.environ.get(env)
-            if v:
-                path = Path(v) / "circuits.json"
-                break
-        else:
-            path = BILLING_GUARD_DIR / "circuits.json"
+        explicit = env_get("MAGPIE_BILLING_STATE_DIR", "DOTAI_BILLING_STATE_DIR", "BILLING_GUARD_STATE_DIR")
+        path = (Path(explicit).expanduser() if explicit else BILLING_GUARD_DIR) / "circuits.json"
     else:
         path = Path(state_dir) / "circuits.json"
     try:
@@ -1289,7 +1286,7 @@ def member_targets(rows: list[dict], models: list[str], *,
         and denylist is None
         and bool(rows)
         and bool(models)
-        and os.environ.get("MAGPIE_A6_SCORE_CACHE_DISABLE") != "1"
+        and env_get("MAGPIE_A6_SCORE_CACHE_DISABLE", "DOTAI_A6_SCORE_CACHE_DISABLE") != "1"
         # 近窗微调或动态成本渗血驱逐让同一快照可能产生不同目标集：带微调/渗血时禁用共享缓存，
         # 否则缓存指纹（不含本地账本）会回放旧目标。
         and not recent_multipliers_by_model

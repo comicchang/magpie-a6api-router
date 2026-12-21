@@ -172,7 +172,9 @@ def _member_removed_at(sub: dict | None) -> dict[int, float]:
 # deny 却未被剔除）。这里是 member_targets deny_fn 的唯一真源 → hard_unhealthy →
 # remove_member 自动剔除，下个 apply tick 生效。坏/缺文件 → 空集（fail-open，绝不阻
 # 断 apply）。
-CHANNEL_HEALTH_PATH = Path.home() / ".cache" / "magpie" / "a6api-router" / "channel-health.json"
+from ._compat import env_get, resolve_cache_path
+
+CHANNEL_HEALTH_PATH = resolve_cache_path("a6api-router", "channel-health.json")
 UNAVAILABLE_CHANNELS_PATH: Path | None = None
 UNAVAILABLE_CHANNEL_TTL_S = 6 * 3600
 
@@ -182,7 +184,7 @@ def _unavailable_channels_path(path: Path | None = None) -> Path:
         return Path(path)
     if UNAVAILABLE_CHANNELS_PATH is not None:
         return Path(UNAVAILABLE_CHANNELS_PATH)
-    override_dir = (os.environ.get("MAGPIE_ROUTE_WRITE_STATE_DIR") or "").strip()
+    override_dir = env_get("MAGPIE_ROUTE_WRITE_STATE_DIR", "DOTAI_ROUTE_WRITE_STATE_DIR")
     if override_dir:
         return Path(override_dir).expanduser() / "unavailable-channels.json"
     return Path(CHANNEL_HEALTH_PATH).parent / "unavailable-channels.json"

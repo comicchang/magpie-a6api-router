@@ -27,9 +27,9 @@ from typing import Any
 SCHEMA_VERSION = 4  # v4: 补 calls_24h/supplier_id/circuit_status/cooldown_status/success_buckets + 非线性惩罚与保险丝层
 PLATFORM_ID = "a6api"
 DEFAULT_TTL_S = 1800
-DEFAULT_SCORE_CACHE_PATH = (
-    Path.home() / ".local" / "share" / "magpie" / "pricing-evidence" / "a6api.channel-scores.json"
-)
+from ._compat import env_get, resolve_state_path
+
+DEFAULT_SCORE_CACHE_PATH = resolve_state_path("pricing-evidence", "a6api.channel-scores.json")
 
 _CACHE_LOCK = threading.Lock()
 
@@ -55,14 +55,11 @@ _INT_KEY_DICT_FIELDS = ("scores", "raw_ratios")
 
 
 def default_score_cache_path() -> Path:
-    """平台共享打分缓存路径：`MAGPIE_A6_SCORE_CACHE_PATH` > `MAGPIE_STATE_DIR/pricing-evidence/a6api.channel-scores.json` > 默认。"""
-    explicit = (os.environ.get("MAGPIE_A6_SCORE_CACHE_PATH") or "").strip()
+    """平台共享打分缓存路径：`MAGPIE_A6_SCORE_CACHE_PATH` > `DOTAI_A6_SCORE_CACHE_PATH` > `MAGPIE_STATE_DIR`/`DOTAI_STATE_DIR` > 默认。"""
+    explicit = env_get("MAGPIE_A6_SCORE_CACHE_PATH", "DOTAI_A6_SCORE_CACHE_PATH")
     if explicit:
         return Path(explicit).expanduser()
-    magpie_state = (os.environ.get("MAGPIE_STATE_DIR") or "").strip()
-    if magpie_state:
-        return Path(magpie_state).expanduser() / "pricing-evidence" / "a6api.channel-scores.json"
-    return DEFAULT_SCORE_CACHE_PATH
+    return resolve_state_path("pricing-evidence", "a6api.channel-scores.json")
 
 
 def _resolve_cache_path(cache_path: str | Path | None = None) -> Path:
