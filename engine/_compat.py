@@ -215,6 +215,11 @@ def _empty_overlay() -> dict[str, Any]:
         "internal_stations": frozenset(),
         "no_price_optimization_stations": frozenset(),
         "private_stations": frozenset(),
+        "preserve_uid_stations": frozenset(),
+        "extra_model_prefixes": (),
+        "extra_target_models": (),
+        "archive_files": {},
+        "local_pricing_drifts": (),
         "recharge_k": {},
         "rmb_per_usd": {},
         "stations": [],
@@ -255,6 +260,7 @@ def _normalize_station_entry(item: dict[str, Any], default_fx: float) -> dict[st
     except (TypeError, ValueError):
         rmb_per_usd = default_fx
     internal = bool(item.get("internal", False))
+    preserve_uid = bool(item.get("preserve_uid", False))
     no_price_opt = bool(item.get("no_price_optimization", internal))
     no_bill = bool(item.get("no_bill", False))
     private_prefix = str(item.get("private_model_prefix") or "").strip().lower()
@@ -279,6 +285,7 @@ def _normalize_station_entry(item: dict[str, Any], default_fx: float) -> dict[st
         "rmb_per_usd": rmb_per_usd,
         "aliases": tuple(aliases),
         "internal": internal,
+        "preserve_uid": preserve_uid,
         "no_price_optimization": no_price_opt,
         "no_bill": no_bill,
         "private_model_prefix": private_prefix,
@@ -354,9 +361,18 @@ def load_stations_overlay(env: Mapping[str, str] | None = None) -> dict[str, Any
     internal_set: set[str] = set()
     no_price_opt_set: set[str] = set()
     private_set: set[str] = set()
+    preserve_uid_set: set[str] = set()
+    raw_preserve_uid = meta.get("preserve_uid_stations")
+    if isinstance(raw_preserve_uid, (list, tuple)):
+        for entry in raw_preserve_uid:
+            s = str(entry).strip().lower()
+            if s:
+                preserve_uid_set.add(s)
+
     recharge_k_map: dict[str, float] = {}
     rmb_per_usd_map: dict[str, float] = {}
     stations: list[dict[str, Any]] = []
+    alias_candidates: list[tuple[str, str]] = []
 
     for item in raw_stations:
         if not isinstance(item, dict):
@@ -372,6 +388,10 @@ def load_stations_overlay(env: Mapping[str, str] | None = None) -> dict[str, Any
             internal_set.add(sid)
             for alias in norm["aliases"]:
                 internal_set.add(alias)
+        if norm["preserve_uid"]:
+            preserve_uid_set.add(sid)
+            for alias in norm["aliases"]:
+                preserve_uid_set.add(alias)
         if norm["no_price_optimization"] or norm["internal"]:
             no_price_opt_set.add(sid)
             for alias in norm["aliases"]:
@@ -382,12 +402,84 @@ def load_stations_overlay(env: Mapping[str, str] | None = None) -> dict[str, Any
                 private_set.add(alias)
             if not out["private_model_prefix"] and norm["private_model_prefix"]:
                 out["private_model_prefix"] = norm["private_model_prefix"]
-        for alias in norm["aliases"]:
-            balance_aliases.setdefault(alias, sid)
+        # Only non-internal, non-preserve_uid stations auto-merge aliases into balance_aliases
+        # so independent internal stations are never folded onto another station by reverse lookup.
+        if not norm["internal"] and not norm["preserve_uid"]:
+            for alias in norm["aliases"]:
+                alias_candidates.append((alias, sid))
         if norm["domain"]:
             provider_domains.setdefault(sid, norm["domain"])
             for alias in norm["aliases"]:
                 provider_domains.setdefault(alias, norm["domain"])
+
+    protected_stations = internal_set | preserve_uid_set
+    for alias, sid in alias_candidates:
+        if alias in protected_stations or sid in protected_stations:
+            continue
+        balance_aliases.setdefault(alias, sid)
+
+    extra_model_prefixes: list[str] = []
+    raw_prefixes = meta.get("extra_model_prefixes")
+    if isinstance(raw_prefixes, (list, tuple)):
+        for p in raw_prefixes:
+            s = str(p).strip().lower().strip("/")
+            if s and s not in extra_model_prefixes:
+                extra_model_prefixes.append(s)
+
+    extra_target_models: list[str] = []
+    raw_models = meta.get("extra_target_models")
+    if isinstance(raw_models, (list, tuple)):
+        for m in raw_models:
+            s = str(m).strip()
+            if s and s not in extra_target_models:
+                extra_target_models.append(s)
+
+    archive_files: dict[str, tuple[str, bool, str]] = {}
+    raw_archives = meta.get("archive_files")
+    if isinstance(raw_archives, dict):
+        for k, v in raw_archives.items():
+            key = str(k).strip()
+            if not key:
+                continue
+            if isinstance(v, str) and v.strip():
+                archive_files[key] = (v.strip(), False, "external_archive")
+            elif isinstance(v, (list, tuple)) and len(v) >= 1 and str(v[0]).strip():
+                rel = str(v[0]).strip()
+                comp = bool(v[1]) if len(v) >= 2 else False
+                basis = str(v[2]).strip() if len(v) >= 3 and str(v[2]).strip() else "external_archive"
+                archive_files[key] = (rel, comp, basis)
+            elif isinstance(v, dict):
+                rel = str(v.get("archive") or v.get("path") or "").strip()
+                if rel:
+                    comp = bool(v.get("comparable", False))
+                    basis = str(v.get("basis") or "external_archive").strip()
+                    archive_files[key] = (rel, comp, basis)
+
+    local_pricing_drifts: list[dict[str, Any]] = []
+    raw_drifts = meta.get("local_pricing_drifts")
+    if isinstance(raw_drifts, (list, tuple)):
+        for d in raw_drifts:
+            if not isinstance(d, dict):
+                continue
+            station_id = str(d.get("station_id") or "").strip().lower()
+            pricing_file = str(d.get("pricing_file") or "").strip()
+            if not station_id or not pricing_file:
+                continue
+            label = str(d.get("label") or station_id).strip().lower()
+            try:
+                fx = float(d["rmb_per_usd"]) if d.get("rmb_per_usd") is not None else default_fx
+            except (TypeError, ValueError):
+                fx = default_fx
+            if fx <= 0:
+                continue
+            local_pricing_drifts.append(
+                {
+                    "station_id": station_id,
+                    "label": label,
+                    "pricing_file": pricing_file,
+                    "rmb_per_usd": fx,
+                }
+            )
 
     out["stations"] = stations
     out["balance_aliases"] = balance_aliases
@@ -395,6 +487,11 @@ def load_stations_overlay(env: Mapping[str, str] | None = None) -> dict[str, Any
     out["internal_stations"] = frozenset(internal_set)
     out["no_price_optimization_stations"] = frozenset(no_price_opt_set)
     out["private_stations"] = frozenset(private_set)
+    out["preserve_uid_stations"] = frozenset(preserve_uid_set)
+    out["extra_model_prefixes"] = tuple(extra_model_prefixes)
+    out["extra_target_models"] = tuple(extra_target_models)
+    out["archive_files"] = archive_files
+    out["local_pricing_drifts"] = tuple(local_pricing_drifts)
     out["recharge_k"] = recharge_k_map
     out["rmb_per_usd"] = rmb_per_usd_map
     return out

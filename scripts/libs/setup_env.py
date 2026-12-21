@@ -22,9 +22,11 @@ from pathlib import Path
 from typing import Any
 
 RECORD_DIR = Path.home() / ".local" / "share" / "magpie"
+MAGPIE_RECORD_PATH = RECORD_DIR / "setup-env.json"
+AIGW_RECORD_PATH = Path.home() / ".local" / "share" / "aigateway" / "setup-env.json"
 LEGACY_RECORD_DIR = Path.home() / ".local" / "share" / "dotai"
-RECORD_PATH = RECORD_DIR / "setup-env.json"
-LEGACY_RECORD_PATH = LEGACY_RECORD_DIR / "setup-env.json"
+RECORD_PATH = LEGACY_RECORD_DIR / "setup-env.json"
+LEGACY_RECORD_PATH = RECORD_PATH
 
 _REMEDY = "python3 scripts/setup.py <env>"
 
@@ -38,12 +40,13 @@ def record_setup_env(*, env: str, quick: bool, argv: list[str]) -> None:
         "recorded_at": datetime.now(timezone.utc).isoformat(),
     }
     RECORD_DIR.mkdir(parents=True, exist_ok=True)
+    target = RECORD_DIR / "setup-env.json"
     fd, tmp_name = tempfile.mkstemp(dir=RECORD_DIR, prefix=".setup-env-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(record, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
-        os.replace(tmp_name, RECORD_PATH)
+        os.replace(tmp_name, target)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -72,9 +75,29 @@ def _read_and_validate_record(target: Path) -> dict[str, Any]:
 
 
 def load_setup_record() -> dict[str, Any]:
-    """读取完整记录 dict（优先 `~/.local/share/magpie/setup-env.json`，回退 `~/.local/share/dotai/setup-env.json`）。"""
+    """读取完整记录 dict。
+
+    优先级：
+    1. 显式环境变量 `MAGPIE_SETUP_ENV_PATH` / `DOTAI_SETUP_ENV_PATH`；
+    2. `MAGPIE_RECORD_PATH`（`~/.local/share/magpie/setup-env.json`）；
+    3. `AIGW_RECORD_PATH`（`~/.local/share/aigateway/setup-env.json`）；
+    4. `RECORD_PATH` / `LEGACY_RECORD_PATH`（`~/.local/share/dotai/setup-env.json`）。
+    """
+    explicit = (os.environ.get("MAGPIE_SETUP_ENV_PATH") or os.environ.get("DOTAI_SETUP_ENV_PATH") or "").strip()
+    if explicit:
+        target = Path(explicit).expanduser()
+        if not target.is_file():
+            raise RuntimeError(
+                f"无 setup env 记录（显式路径 {target} 不存在）。"
+                f"补救：确认 MAGPIE_SETUP_ENV_PATH / DOTAI_SETUP_ENV_PATH 或运行 {_REMEDY}。"
+            )
+        return _read_and_validate_record(target)
+    candidates: list[Path] = []
+    for cand in (MAGPIE_RECORD_PATH, AIGW_RECORD_PATH, RECORD_PATH, LEGACY_RECORD_PATH):
+        if cand not in candidates:
+            candidates.append(cand)
     errors: list[str] = []
-    for target in (RECORD_PATH, LEGACY_RECORD_PATH):
+    for target in candidates:
         if not target.is_file():
             continue
         try:
@@ -83,8 +106,9 @@ def load_setup_record() -> dict[str, Any]:
             errors.append(str(exc))
     if errors:
         raise RuntimeError("; ".join(errors))
+    joined = " / ".join(str(p) for p in candidates)
     raise RuntimeError(
-        f"无 setup env 记录（{RECORD_PATH} 与 {LEGACY_RECORD_PATH} 均不存在）。"
+        f"无 setup env 记录（{joined} 均不存在）。"
         f"期望值：上次 setup 所用 env；实际值：缺失。"
         f"补救：先手动运行一次 setup 记录 env（{_REMEDY}），"
         f"或由用户明确指示目标 env。"

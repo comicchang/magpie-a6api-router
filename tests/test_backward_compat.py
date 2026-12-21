@@ -167,15 +167,60 @@ def test_accounts_and_scope_legacy_env_fallbacks(monkeypatch, tmp_path) -> None:
 
 def test_setup_env_legacy_fallback(monkeypatch, tmp_path) -> None:
     new_dir = tmp_path / "magpie"
+    aigw_dir = tmp_path / "aigateway"
     old_dir = tmp_path / "dotai"
     old_dir.mkdir(parents=True)
     legacy_file = old_dir / "setup-env.json"
     legacy_file.write_text(json.dumps({"env": "work"}), encoding="utf-8")
+    monkeypatch.delenv("MAGPIE_SETUP_ENV_PATH", raising=False)
+    monkeypatch.delenv("DOTAI_SETUP_ENV_PATH", raising=False)
     monkeypatch.setattr(setup_env, "RECORD_DIR", new_dir)
-    monkeypatch.setattr(setup_env, "RECORD_PATH", new_dir / "setup-env.json")
+    monkeypatch.setattr(setup_env, "MAGPIE_RECORD_PATH", new_dir / "setup-env.json")
+    monkeypatch.setattr(setup_env, "AIGW_RECORD_PATH", aigw_dir / "setup-env.json")
+    monkeypatch.setattr(setup_env, "RECORD_PATH", legacy_file)
     monkeypatch.setattr(setup_env, "LEGACY_RECORD_DIR", old_dir)
     monkeypatch.setattr(setup_env, "LEGACY_RECORD_PATH", legacy_file)
     assert setup_env.last_setup_env() == "work"
+
+    # AIGW_RECORD_PATH takes precedence over RECORD_PATH (dotai legacy)
+    aigw_dir.mkdir(parents=True)
+    aigw_file = aigw_dir / "setup-env.json"
+    aigw_file.write_text(json.dumps({"env": "home"}), encoding="utf-8")
+    assert setup_env.last_setup_env() == "home"
+
+    # MAGPIE_RECORD_PATH takes precedence over AIGW_RECORD_PATH
+    new_dir.mkdir(parents=True)
+    magpie_file = new_dir / "setup-env.json"
+    magpie_file.write_text(json.dumps({"env": "primary"}), encoding="utf-8")
+    assert setup_env.last_setup_env() == "primary"
+
+    # Explicit env override wins over all files
+    explicit = tmp_path / "explicit.json"
+    explicit.write_text(json.dumps({"env": "remote"}), encoding="utf-8")
+    monkeypatch.setenv("DOTAI_SETUP_ENV_PATH", str(explicit))
+    assert setup_env.last_setup_env() == "remote"
+
+    # _host_bridge standalone fallback also respects magpie > aigateway > dotai
+    from engine import _host_bridge as hb
+
+    monkeypatch.delenv("MAGPIE_SETUP_ENV_PATH", raising=False)
+    monkeypatch.delenv("DOTAI_SETUP_ENV_PATH", raising=False)
+    monkeypatch.delenv("MAGPIE_STATE_DIR", raising=False)
+    monkeypatch.delenv("DOTAI_STATE_DIR", raising=False)
+    monkeypatch.setattr(hb, "get_setup_env", lambda: None)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    hb_aigw = tmp_path / ".local" / "share" / "aigateway" / "setup-env.json"
+    hb_dotai = tmp_path / ".local" / "share" / "dotai" / "setup-env.json"
+    hb_magpie = tmp_path / ".local" / "share" / "magpie" / "setup-env.json"
+    hb_dotai.parent.mkdir(parents=True, exist_ok=True)
+    hb_dotai.write_text(json.dumps({"env": "work"}), encoding="utf-8")
+    assert hb.last_setup_env() == "work"
+    hb_aigw.parent.mkdir(parents=True, exist_ok=True)
+    hb_aigw.write_text(json.dumps({"env": "home"}), encoding="utf-8")
+    assert hb.last_setup_env() == "home"
+    hb_magpie.parent.mkdir(parents=True, exist_ok=True)
+    hb_magpie.write_text(json.dumps({"env": "primary"}), encoding="utf-8")
+    assert hb.last_setup_env() == "primary"
 
 
 def test_stations_overlay_object_array_and_empty_defaults(monkeypatch, tmp_path) -> None:
@@ -260,7 +305,8 @@ def test_stations_overlay_object_array_and_empty_defaults(monkeypatch, tmp_path)
     assert loaded["no_price_optimization_stations"] == frozenset({"corp-gw", "corp-remote"})
     assert loaded["private_model_prefix"] == "corp/"
     assert loaded["balance_aliases"]["relay-1"] == "relay-one"
-    assert loaded["balance_aliases"]["corp-remote"] == "corp-gw"
+    # P0-1: internal stations must NEVER be auto-merged into balance_aliases
+    assert "corp-remote" not in loaded["balance_aliases"]
     assert loaded["provider_domains"]["corp-gw"] == "corp"
     assert loaded["provider_domains"]["corp-remote"] == "corp"
 
@@ -304,3 +350,330 @@ def test_stations_example_matches_schema_contract() -> None:
         assert set(st.keys()).issubset(allowed_station)
         if "billing_protocol" in st:
             assert st["billing_protocol"] in allowed_protocols
+
+
+def test_p0_1_internal_and_preserve_uid_excluded_from_balance_alias_reversal(monkeypatch, tmp_path) -> None:
+    from engine.cli import a6api_billing_guard as bg
+
+    overlay = tmp_path / "stations.json"
+    overlay.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "balance_aliases": {
+                    "relay-a-alias": "relay-a",
+                    "corp-alias": "corp-main",
+                },
+                "preserve_uid_stations": ["corp-solo"],
+                "stations": [
+                    {
+                        "id": "relay-a",
+                        "aliases": ["relay-a-alt"],
+                        "api_base": "https://relay-a.example",
+                    },
+                    {
+                        "id": "corp-main",
+                        "aliases": ["corp-remote"],
+                        "internal": True,
+                        "api_base": "http://corp.local",
+                    },
+                    {
+                        "id": "corp-solo",
+                        "aliases": ["corp-solo-alt"],
+                        "preserve_uid": True,
+                        "api_base": "http://corp-solo.local",
+                    },
+                    {
+                        "id": "cross-ref",
+                        "aliases": ["corp-remote", "corp-solo-alt", "ok-alias"],
+                        "api_base": "https://cross.example",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = _compat.load_stations_overlay({"MAGPIE_STATIONS_FILE": str(overlay)})
+    assert loaded["balance_aliases"]["relay-a-alt"] == "relay-a"
+    assert loaded["balance_aliases"]["ok-alias"] == "cross-ref"
+    assert "corp-remote" not in loaded["balance_aliases"]
+    assert "corp-solo-alt" not in loaded["balance_aliases"]
+    assert "corp-solo" in loaded["preserve_uid_stations"]
+
+    rev = bg._build_console_to_route_aliases(
+        loaded["balance_aliases"],
+        loaded["internal_stations"] | loaded["preserve_uid_stations"],
+    )
+    assert rev["relay-a"] == "relay-a-alt" or rev["relay-a"] == "relay-a-alias"
+    assert "corp-main" not in rev
+    assert "corp-alias" not in rev.values()
+
+
+def test_p0_5_default_token_name_and_model_token_passthrough(monkeypatch) -> None:
+    import types
+
+    from engine import a6api_apply_exec
+    from engine import a6api_http
+    from engine.cli import a6api_route_pin as rp
+
+    monkeypatch.delenv("MAGPIE_DEFAULT_TOKEN_NAME", raising=False)
+    monkeypatch.delenv("DOTAI_DEFAULT_TOKEN_NAME", raising=False)
+    monkeypatch.delenv("A6API_DEFAULT_TOKEN_NAME", raising=False)
+    assert accounts.default_token_name({}) == "dotai"
+    assert accounts.default_token_name({"DOTAI_DEFAULT_TOKEN_NAME": "legacy-tok"}) == "legacy-tok"
+    assert accounts.default_token_name({"MAGPIE_DEFAULT_TOKEN_NAME": "mp-tok", "DOTAI_DEFAULT_TOKEN_NAME": "legacy-tok"}) == "mp-tok"
+    assert accounts.default_token_name({"A6API_DEFAULT_TOKEN_NAME": "a6-tok", "MAGPIE_DEFAULT_TOKEN_NAME": "mp-tok"}) == "a6-tok"
+    assert a6api_http.DEFAULT_TOKEN_NAME == "dotai"
+    assert accounts.DEFAULT_TOKEN_NAME == "dotai"
+    assert rp.DEFAULT_TOKEN_NAME == "dotai"
+
+    # find_token_id matches sole enabled token even when token_name is "dotai"
+    tid = a6api_http.find_token_id(
+        "https://a6.example",
+        "sess",
+        "1",
+        "dotai",
+        getter=lambda url, s, u: {"data": {"items": [{"id": 9, "name": "auto", "status": 1}]}},
+    )
+    assert tid == 9
+
+    # run_apply_locked forwards auth.model_token to rp.find_token_id
+    seen: dict[str, object] = {}
+
+    fake_auth = types.SimpleNamespace(
+        token="sess", uid="1", token_name="dotai", model_token="sk-my-model-token"
+    )
+    fake_rp = types.SimpleNamespace(
+        DEFAULT_TOKEN_NAME="dotai",
+        resolve_account_auth=lambda _arg: fake_auth,
+        resolve_token_name=lambda _args, _auth: "dotai",
+        resolve_models=lambda _args: [],
+        find_token_id=lambda base, sess, uid, name, **kw: (seen.update(kw) or 42),
+        fetch_subscriptions=lambda *a, **kw: [],
+    )
+    args = types.SimpleNamespace(base="https://a6.example", account=None, active_only=False, seed_empty=True, read_only=False)
+    rc = a6api_apply_exec.run_apply_locked(fake_rp, args, write_lock_held=True)
+    assert rc == 0
+    assert seen["model_token"] == "sk-my-model-token"
+
+
+def test_p1_1_placeholder_model_tokens() -> None:
+    assert "magpie-managed-a6api" in accounts.PLACEHOLDER_MODEL_TOKENS
+    assert "dotai-managed-a6api" in accounts.PLACEHOLDER_MODEL_TOKENS
+
+
+def test_p1_3_cache_hit_stats_dynamic_overlay_prefixes(monkeypatch, tmp_path) -> None:
+    from engine import cache_hit_stats as chs
+
+    overlay = tmp_path / "stations.json"
+    overlay.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "balance_aliases": {"gw-alias": "gw-console"},
+                "extra_model_prefixes": ["custom-prefix/"],
+                "stations": [
+                    {"id": "my-relay", "aliases": ["my-relay-v2"], "api_base": "https://r.example"},
+                    {"id": "corp-gw", "internal": True, "api_base": "http://corp.local"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MAGPIE_STATIONS_FILE", str(overlay))
+    assert chs.normalize_model("my-relay/deepseek-v4.1-flash") == "deepseek-v4.1-flash"
+    assert chs.normalize_model("my-relay-v2/glm-5.3") == "glm-5.3"
+    assert chs.normalize_model("gw-alias/gpt-6.1-sol") == "gpt-6.1-sol"
+    assert chs.normalize_model("gw-console/gpt-6.1-terra") == "gpt-6.1-terra"
+    assert chs.normalize_model("corp-gw/internal-model") == "internal-model"
+    assert chs.normalize_model("custom-prefix/foo-bar") == "foo-bar"
+    assert chs.normalize_model("unknown-vendor/foo-bar") == "unknown-vendor/foo-bar"
+
+
+def test_p1_4_route_catalog_overlay_archive_and_local_pricing_drifts(monkeypatch, tmp_path) -> None:
+    from engine import route_catalog as rc
+
+    pricing_rel = "docs/demo-pricing.json"
+    pricing_file = tmp_path / pricing_rel
+    pricing_file.parent.mkdir(parents=True)
+    pricing_file.write_text(
+        json.dumps(
+            {
+                "data": [
+                    {
+                        "provider": "acme",
+                        "name": "model-x",
+                        "prices": {
+                            "metrics": ["input_token", "output_token", "cache_token"],
+                            "data": [[7.18, 14.36, 0.718]],
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    overlay = tmp_path / "stations.json"
+    overlay.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "archive_files": {
+                    "acme-gw": [pricing_rel, True, "rmb_per_million"],
+                },
+                "local_pricing_drifts": [
+                    {
+                        "station_id": "acme-gw",
+                        "label": "acme-gw",
+                        "pricing_file": pricing_rel,
+                        "rmb_per_usd": 7.18,
+                    }
+                ],
+                "stations": [{"id": "acme-gw", "internal": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MAGPIE_STATIONS_FILE", str(overlay))
+    models_doc = {
+        "providers": {
+            "acme-gw": {
+                "models": [
+                    {
+                        "id": "acme/model-x",
+                        "cost": {"input": 2.0, "output": 2.0, "cacheRead": 0.1},
+                    }
+                ]
+            }
+        }
+    }
+    notes: list[str] = []
+    drifts = rc._drift(models_doc, [], tmp_path, notes)
+    assert len(drifts) == 1
+    assert drifts[0]["station_id"] == "acme-gw"
+    assert drifts[0]["field"] == "input"
+    assert drifts[0]["registered_micros"] == 2_000_000
+    assert drifts[0]["evidence_micros"] == 1_000_000
+    assert drifts[0]["evidence"] == pricing_rel
+    assert _compat.load_stations_overlay()["archive_files"]["acme-gw"] == (
+        pricing_rel,
+        True,
+        "rmb_per_million",
+    )
+
+
+def test_p1_5_channel_ranker_extra_target_models_and_dynamic_title(monkeypatch, tmp_path) -> None:
+    from engine import channel_ranker as cr
+
+    overlay = tmp_path / "stations.json"
+    overlay.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "extra_target_models": ["extra-model-a"],
+                "stations": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MAGPIE_STATIONS_FILE", str(overlay))
+    monkeypatch.setenv("MAGPIE_EXTRA_TARGET_MODELS", "extra-model-b, extra-model-a")
+    models = cr.load_target_models()
+    assert "extra-model-a" in models
+    assert "extra-model-b" in models
+    assert models.count("extra-model-a") == 1
+
+    # Verify markdown title dynamically uses len(TARGET_MODELS)
+    src = tmp_path / "channels.json"
+    src.write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(cr, "TARGET_MODELS", ("m1",))
+    rows = [
+        {
+            "model_name": "m1",
+            "channel_id": 101,
+            "pricing_currency": "USD",
+            "pricing_unit": "per_1m_tokens",
+            "charge_type": "per_token",
+            "input_price_micros": 1000,
+            "output_price_micros": 2000,
+            "cache_read_price_micros": 100,
+            "cache_write_price_micros": 1000,
+            "cache_hit_rate_24h": 9000,
+            "recent_success_rate": 9900,
+            "p50_ttft_ms": 500,
+            "throughput_tps": 50.0,
+            "request_count_24h": 100,
+        }
+    ]
+    md = cr.recommendation_markdown(rows, src)
+    assert md.startswith("## A6API 1 模型渠道推荐（UNVERIFIED）")
+
+
+def test_p1_6_runtime_dual_dir_kill_switch(monkeypatch, tmp_path) -> None:
+    from engine.cli import a6api_maintenance as maint
+    from engine.cli import a6api_spend_watch as sw
+    from engine.cli import a6api_test_guard as tg
+    from engine.cli import a6api_billing_guard as bg
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("MAGPIE_CACHE_DIR", raising=False)
+    monkeypatch.delenv("DOTAI_CACHE_DIR", raising=False)
+
+    # Touch kill switch in legacy ~/.cache/dotai at runtime after import
+    dotai_cache = tmp_path / ".cache" / "dotai"
+    dotai_cache.mkdir(parents=True)
+    ks_maint = dotai_cache / "a6api-maintenance.disabled"
+    ks_maint.write_text("", encoding="utf-8")
+    active, reason = maint.kill_switch_active()
+    assert active is True and str(ks_maint) in str(reason)
+
+    # Touch kill switch in ~/.cache/magpie at runtime after import
+    magpie_cache = tmp_path / ".cache" / "magpie"
+    magpie_cache.mkdir(parents=True)
+    ks_sw = magpie_cache / "a6api-spend-watch.disabled"
+    ks_sw.write_text("", encoding="utf-8")
+    assert sw.main(["--json"]) == 0
+
+    ks_tg = dotai_cache / "test-guard.disabled"
+    ks_tg.write_text("", encoding="utf-8")
+    assert tg.main(["--json"]) == 0
+
+    ks_bg = dotai_cache / "billing-guard.disabled"
+    ks_bg.write_text("", encoding="utf-8")
+    res = bg._run_cycle(
+        base="https://cf.a6api.net",
+        offline=True,
+        state_dir=tmp_path / "bg_state",
+        routing_dir=tmp_path / "bg_routing",
+        replay=[],
+        isolated=True,
+    )
+    assert res["killed"] is True
+
+
+def test_p1_7_compat_aliases_and_preserve_uid(monkeypatch, tmp_path) -> None:
+    from engine import price_sink as ps
+    from engine import route_catalog as rc
+    from scripts.libs import magpie_projection as mp
+
+    assert ps.DotaiPriceSink is ps.MagpiePriceSink
+    assert rc.INTERNAL_PRIVATE_STATIONS == rc.PRIVATE_DOMAIN_STATIONS
+    assert rc.PRIVATE_WIRE_PREFIX == rc.PRIVATE_MODEL_PREFIX
+
+    overlay = tmp_path / "stations.json"
+    overlay.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "preserve_uid_stations": ["internal-home"],
+                "stations": [
+                    {"id": "internal-home", "internal": True},
+                    {"id": "relay-x", "aliases": ["relay-x-plus"]},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MAGPIE_STATIONS_FILE", str(overlay))
+    assert mp._operator_uid("internal-home") == "internal-home"
+    assert mp._operator_uid("relay-x-plus") == "relay"

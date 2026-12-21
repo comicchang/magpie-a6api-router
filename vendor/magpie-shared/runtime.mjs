@@ -134,6 +134,7 @@ export function loadStationsOverlay(env = process.env) {
     balanceAliases: {},
     providerDomains: {},
     internalStations: new Set(),
+    preserveUidStations: new Set(),
     stations: [],
   };
   const file = resolveStationsFile(env);
@@ -163,6 +164,14 @@ export function loadStationsOverlay(env = process.env) {
     }
   }
   const internalStations = new Set();
+  const preserveUidStations = new Set();
+  if (Array.isArray(meta.preserve_uid_stations)) {
+    for (const s of meta.preserve_uid_stations) {
+      const k = String(s || "").trim().toLowerCase();
+      if (k) preserveUidStations.add(k);
+    }
+  }
+  const aliasCandidates = [];
   const stations = [];
   for (const item of list) {
     if (!item || typeof item !== "object" || !item.id) continue;
@@ -173,6 +182,7 @@ export function loadStationsOverlay(env = process.env) {
       : [];
     const domain = String(item.domain || "").trim().toLowerCase();
     const internal = Boolean(item.internal);
+    const preserveUid = Boolean(item.preserve_uid);
     const keyEnvs = [];
     if (typeof item.api_key_env === "string" && item.api_key_env.trim()) keyEnvs.push(item.api_key_env.trim());
     if (Array.isArray(item.key_envs)) {
@@ -190,6 +200,7 @@ export function loadStationsOverlay(env = process.env) {
       key_envs: keyEnvs,
       aliases,
       internal,
+      preserve_uid: preserveUid,
       domain,
       billing_protocol: String(item.billing_protocol || "newapi_billing").trim(),
       recharge_k: Number.isFinite(Number(item.recharge_k)) ? Number(item.recharge_k) : 1.0,
@@ -199,8 +210,12 @@ export function loadStationsOverlay(env = process.env) {
       internalStations.add(id);
       for (const a of aliases) internalStations.add(a);
     }
-    for (const a of aliases) {
-      if (!(a in balanceAliases)) balanceAliases[a] = id;
+    if (preserveUid) {
+      preserveUidStations.add(id);
+      for (const a of aliases) preserveUidStations.add(a);
+    }
+    if (!internal && !preserveUid) {
+      for (const a of aliases) aliasCandidates.push([a, id]);
     }
     if (domain) {
       if (!(id in providerDomains)) providerDomains[id] = domain;
@@ -208,6 +223,12 @@ export function loadStationsOverlay(env = process.env) {
         if (!(a in providerDomains)) providerDomains[a] = domain;
       }
     }
+  }
+  for (const [a, id] of aliasCandidates) {
+    if (internalStations.has(a) || internalStations.has(id) || preserveUidStations.has(a) || preserveUidStations.has(id)) {
+      continue;
+    }
+    if (!(a in balanceAliases)) balanceAliases[a] = id;
   }
   const locAlias = { work: "primary", worklite: "secondary", wfh: "remote", home: "home" };
   const scenarioPriority = {};
@@ -228,6 +249,7 @@ export function loadStationsOverlay(env = process.env) {
     balanceAliases,
     providerDomains,
     internalStations,
+    preserveUidStations,
     stations,
   };
 }

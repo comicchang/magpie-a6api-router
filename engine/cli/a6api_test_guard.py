@@ -41,10 +41,11 @@ from . import a6api_spend_watch as _SPEND
 
 _ACCOUNTS = _load_engine_module("a6api_accounts")
 
-from .._compat import resolve_cache_path
+from .._compat import kill_switch_candidates, resolve_cache_path
 
 JOB_NAME = "a6api-test-guard"
 KILL_SWITCH_PATH = resolve_cache_path("test-guard.disabled")
+_DEFAULT_KILL_SWITCH_PATH = KILL_SWITCH_PATH
 DEFAULT_RETRY_S = 300  # 用户裁定「固定几分钟重试，恢复后自动恢复」
 DEFAULT_BASE = "https://cf.a6api.net"
 LOW_BALANCE_USD = 0.01  # 与 engine/a6api_accounts.LOW_BALANCE_USD 一致
@@ -336,7 +337,12 @@ def main(argv: list[str] | None = None) -> int:
             "account_retry_s": int(args.retry_s),
         }
 
-    if KILL_SWITCH_PATH.exists():
+    _ks_candidates = (
+        (KILL_SWITCH_PATH,)
+        if KILL_SWITCH_PATH != _DEFAULT_KILL_SWITCH_PATH
+        else kill_switch_candidates("test-guard.disabled")
+    )
+    if any(p.exists() for p in _ks_candidates):
         if args.json:
             print(json.dumps(packet("disabled", []), ensure_ascii=False))
         return 0

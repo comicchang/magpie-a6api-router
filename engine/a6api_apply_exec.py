@@ -741,18 +741,21 @@ def apply_model(
 def run_apply_locked(rp: Any, args: Any, *, write_lock_held: bool = False) -> int:
     """`apply` 的锁内批量执行主体（预取 + 规划 + 模型级并发执行 + PriceSink 价格同步）。"""
     account_arg = getattr(args, "account", None)
+    default_tok = getattr(rp, "DEFAULT_TOKEN_NAME", None) or "dotai"
+    model_token = ""
     if hasattr(rp, "resolve_account_auth"):
         auth = rp.resolve_account_auth(account_arg)
         sess, uid = auth.token, auth.uid
+        model_token = getattr(auth, "model_token", "") or ""
         token_name = (
             rp.resolve_token_name(args, auth)
             if hasattr(rp, "resolve_token_name")
-            else getattr(args, "token_name", "auto")
+            else getattr(args, "token_name", default_tok)
         )
         ctx = rp._account_context(auth) if hasattr(rp, "_account_context") else contextlib.nullcontext(auth)
     else:
         sess, uid = rp.require_credentials()
-        token_name = getattr(args, "token_name", "auto")
+        token_name = getattr(args, "token_name", default_tok)
         ctx = contextlib.nullcontext(None)
 
     with ctx:
@@ -762,6 +765,7 @@ def run_apply_locked(rp: Any, args: Any, *, write_lock_held: bool = False) -> in
             sess=sess,
             uid=uid,
             token_name=token_name,
+            model_token=model_token,
             write_lock_held=write_lock_held,
         )
 
@@ -773,6 +777,7 @@ def _run_apply_with_auth(
     sess: str,
     uid: str,
     token_name: str,
+    model_token: str = "",
     write_lock_held: bool = False,
 ) -> int:
     models = rp.resolve_models(args)
@@ -780,7 +785,10 @@ def _run_apply_with_auth(
         print("A6API apply（--active-only）：窗口内无活跃 A6API 模型，跳过本轮优化（零写入）")
         return 0
     seed_empty = bool(getattr(args, "seed_empty", False))
-    token_id = rp.find_token_id(args.base, sess, uid, token_name)
+    if model_token:
+        token_id = rp.find_token_id(args.base, sess, uid, token_name, model_token=model_token)
+    else:
+        token_id = rp.find_token_id(args.base, sess, uid, token_name)
     if seed_empty and not getattr(args, "read_only", False):
         # setup 非空兜底快路径：先只拉 live 订阅判定空池；全非空时跳过账本/快照/25 模型打分，零写入秒退。
         subs = rp.fetch_subscriptions(args.base, sess, uid, token_id)

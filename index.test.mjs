@@ -1789,6 +1789,7 @@ describe("向后兼容（DOTAI_* env / 旧状态缓存目录 / stations overlay�
       expect(overlay.scenarioPriority.primary).toEqual(["corp-gw", "a6api", "relay-one"]);
       expect(overlay.internalStations.has("corp-remote")).toBe(true);
       expect(overlay.balanceAliases["relay-1"]).toBe("relay-one");
+      expect(overlay.balanceAliases["corp-remote"]).toBeUndefined();
       expect(overlay.providerDomains["corp-remote"]).toBe("corp");
 
       const domainCfg = uj.loadDomainConfig({ MAGPIE_STATIONS_FILE: overlayPath });
@@ -1798,6 +1799,23 @@ describe("向后兼容（DOTAI_* env / 旧状态缓存目录 / stations overlay�
       expect(uj.matchesDomain("corp-remote", "relay", domainCfg)).toBe(false);
       expect(uj.classifyDomain("a6api", domainCfg)).toBe("a6api");
       expect(uj.classifyDomain("relay-one", domainCfg)).toBe("relay");
+
+      // P1-2: lazy load domainConfig automatically when omitted
+      const prevStationsFile = process.env.MAGPIE_STATIONS_FILE;
+      try {
+        process.env.MAGPIE_STATIONS_FILE = overlayPath;
+        uj.clearUsageJsonlCaches();
+        expect(uj.classifyDomain("corp-gw")).toBe("corp");
+        expect(uj.classifyDomain("corp-remote")).toBe("corp");
+        expect(uj.matchesDomain("corp-remote", "corp")).toBe(true);
+        expect(uj.matchesDomain("corp-remote", "relay")).toBe(false);
+        expect(uj.classifyDomain("a6api")).toBe("a6api");
+        expect(uj.classifyDomain("relay-one")).toBe("relay");
+      } finally {
+        if (prevStationsFile === undefined) delete process.env.MAGPIE_STATIONS_FILE;
+        else process.env.MAGPIE_STATIONS_FILE = prevStationsFile;
+        uj.clearUsageJsonlCaches();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

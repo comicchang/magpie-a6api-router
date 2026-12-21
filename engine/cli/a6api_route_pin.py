@@ -401,12 +401,13 @@ _event_ts = _measured_mod._event_ts
 measured_hit_evidence = _measured_mod.measured_hit_evidence
 load_measured_hits = _measured_mod.load_measured_hits
 
+from .._compat import env_get, resolve_billing_state_dir, resolve_cache_path, resolve_state_path
+
 UA = "curl/8.7.1"
 DEFAULT_BASE = (os.environ.get("A6API_BASE_URL") or "").strip().rstrip("/") or "https://cf.a6api.net"
-DEFAULT_TOKEN_NAME = "auto"
+DEFAULT_TOKEN_NAME = env_get("MAGPIE_DEFAULT_TOKEN_NAME", "DOTAI_DEFAULT_TOKEN_NAME") or "dotai"
 MODELS_YML = REPO_ROOT / "profiles" / "omp" / "models.yml"
 TRACKED_CHANNELS = REPO_ROOT / "docs" / "pricing-evidence" / "a6api.channels.json"
-from .._compat import env_get, resolve_billing_state_dir, resolve_cache_path, resolve_state_path
 
 LOCAL_CHANNELS = resolve_state_path("pricing-evidence", "a6api.channels.json")
 # 自动刷新写本机状态，绝不覆盖仓库跟踪的快照（跨机 pull 冲突根因）。
@@ -2232,7 +2233,12 @@ def cmd_plan(args: argparse.Namespace) -> int:
         measured = _measured_for_command(args, models)
         peak_ctx = _current_peak_ctx()
         evaluate_pool_inputs(rows, models, denylist=None, measured_hit=measured, peak_ctx=peak_ctx)
-        token_id = find_token_id(args.base, sess, uid, token_name)
+        mtok = getattr(auth, "model_token", "") or ""
+        token_id = (
+            find_token_id(args.base, sess, uid, token_name, model_token=mtok)
+            if mtok
+            else find_token_id(args.base, sess, uid, token_name)
+        )
         subs = fetch_subscriptions(args.base, sess, uid, token_id)
         subs_by_model: dict[str, list[dict]] = {}
         for sub in subs:
@@ -2553,7 +2559,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if getattr(args, "active_only", False) and not models:
             print("[doctor] --active-only：窗口内无活跃 A6API 模型，跳过巡检（零请求）")
             return 0
-        token_id = find_token_id(args.base, sess, uid, token_name)
+        mtok = getattr(auth, "model_token", "") or ""
+        token_id = (
+            find_token_id(args.base, sess, uid, token_name, model_token=mtok)
+            if mtok
+            else find_token_id(args.base, sess, uid, token_name)
+        )
         subs_by_model: dict[str, list[dict]] = {}
         for sub in fetch_subscriptions(args.base, sess, uid, token_id):
             subs_by_model.setdefault(sub.get("model_name"), []).append(sub)

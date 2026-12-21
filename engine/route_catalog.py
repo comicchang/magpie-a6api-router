@@ -412,6 +412,9 @@ PRIVATE_MODEL_PREFIX = (
     _env_get("MAGPIE_PRIVATE_MODEL_PREFIX", "DOTAI_PRIVATE_MODEL_PREFIX").lower()
     or _OVERLAY["private_model_prefix"]
 )
+# Non-private backward-compatible export aliases.
+INTERNAL_PRIVATE_STATIONS = PRIVATE_DOMAIN_STATIONS
+PRIVATE_WIRE_PREFIX = PRIVATE_MODEL_PREFIX
 
 
 def _privacy_of(fallback: dict, models_doc: dict, sid: str, pid: str,
@@ -923,6 +926,7 @@ def collect_inputs(*, now=None, env: str | None = None, models_doc: dict | None 
 ARCHIVE_FILES = {
     "A6API": ("docs/pricing-evidence/a6api.channels.json", True,
               "official_price_per_channel_row"),
+    **(_OVERLAY.get("archive_files") or {}),
 }
 
 
@@ -1275,7 +1279,8 @@ def _gateway_state(url) -> bool | None:
 def _drift(models_doc, channel_rows, root, notes) -> list[dict]:
     """registry 价目 vs 本地存档证据的漂移（只报告，绝不修改）。
 
-    当前仅对比 A6API 的 official_price（厂商挂牌价，与按量参考价是口径差不是账错）。
+    对比 A6API 的 official_price（厂商挂牌价）以及 overlay `local_pricing_drifts`
+    声明的通用本地人民币价目表证据。
     """
     out: list[dict] = []
     providers = models_doc.get("providers") if isinstance(models_doc.get("providers"), dict) else {}
@@ -1308,6 +1313,66 @@ def _drift(models_doc, channel_rows, root, notes) -> list[dict]:
                                 "evidence_micros": int(math.ceil(evidenced)),
                                 "basis": "registered_channel_reference_vs_official_list",
                                 "evidence": "docs/pricing-evidence/a6api.channels.json"})
+    overlay_drifts = _load_stations_overlay().get("local_pricing_drifts") or ()
+    for spec in overlay_drifts:
+        if not isinstance(spec, dict):
+            continue
+        station_id = str(spec.get("station_id") or "").strip().lower()
+        pricing_file = str(spec.get("pricing_file") or "").strip()
+        label = str(spec.get("label") or station_id).strip().lower()
+        try:
+            fx_rate = float(spec.get("rmb_per_usd") or 0)
+        except (TypeError, ValueError):
+            fx_rate = 0.0
+        if not station_id or not pricing_file or fx_rate <= 0:
+            continue
+        price_path = Path(pricing_file).expanduser()
+        if not price_path.is_absolute():
+            price_path = Path(root) / pricing_file
+        doc = _load_json(price_path)
+        if not isinstance(doc, dict):
+            continue
+        archive_rows: dict[str, dict] = {}
+        for row in doc.get("data") or ():
+            if not isinstance(row, dict):
+                continue
+            name, provider = _text(row.get("name")), _text(row.get("provider"))
+            block = row.get("prices") if isinstance(row.get("prices"), dict) else {}
+            metrics, data = block.get("metrics") or [], block.get("data") or []
+            if not name or not provider or not metrics or not data:
+                continue
+            first = data[0] if isinstance(data[0], list) else []
+            archive_rows.setdefault("{0}/{1}".format(provider, name).lower(),
+                                    dict(zip([str(m) for m in metrics], first)))
+        comparable = 0
+        for block_name, block in sorted(providers.items()):
+            if not str(block_name).lower().startswith(station_id) or not isinstance(block, dict):
+                continue
+            for item in block.get("models") or []:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                model = str(item["id"])
+                values = archive_rows.get(model.lower())
+                if not values:
+                    continue
+                comparable += 1
+                cost = item.get("cost") if isinstance(item.get("cost"), dict) else {}
+                for field, metric, key in (("input", "input_token", "input"),
+                                           ("output", "output_token", "output"),
+                                           ("cache_read", "cache_token", "cacheRead")):
+                    raw = _num(values.get(metric))
+                    registered = _ceil_micros(_num(cost.get(key)))
+                    if raw is None or registered is None or raw <= 0:
+                        continue
+                    evidenced = _ceil_micros(raw / fx_rate)
+                    if int(registered) != int(evidenced):
+                        out.append({"station_id": str(block_name), "model": model,
+                                    "field": field, "registered_micros": int(registered),
+                                    "evidence_micros": int(evidenced),
+                                    "basis": f"rmb_per_million_div_{fx_rate:g}",
+                                    "evidence": pricing_file})
+        if not comparable:
+            notes.append(f"{label}_drift_incomparable")
     if not out:
         notes.append("drift_none_comparable_or_zero")
     return out

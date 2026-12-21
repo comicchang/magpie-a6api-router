@@ -16,6 +16,17 @@ SUBSCRIPTION_UPSTREAM_IDS: dict[str, str] = {"openai-codex": "codex"}
 
 
 def _operator_uid(provider_key: str) -> str:
-    """Provider key -> operator uid (lowercase first hyphen segment)."""
+    """Provider key -> operator uid (lowercase first hyphen segment).
+
+    Stations listed in the overlay's `preserve_uid_stations` keep their full uid verbatim.
+    """
     uid = re.sub(r"\s+", "-", str(provider_key).strip()).lower()
+    try:
+        from engine._compat import load_stations_overlay
+
+        preserve = load_stations_overlay().get("preserve_uid_stations") or frozenset()
+        if uid in preserve:
+            return uid
+    except Exception:  # noqa: BLE001 — standalone fallback keeps default folding behavior
+        pass
     return uid.split("-", 1)[0]

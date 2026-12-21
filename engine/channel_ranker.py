@@ -16,14 +16,37 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from . import latency_gate, routing_policy
+from ._compat import env_get, load_stations_overlay
 
 VERSION = "4"
-TARGET_MODELS = (
+_BASE_TARGET_MODELS = (
     "deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "gpt-6.1-sol",
     "gpt-6.1-terra", "gpt-6-astra", "gemini-3.8-flash", "grok-4.6",
     "grok-4.7", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
     "kimi-k3.1-pro", "qwen3.8-max",
 )
+
+
+def load_target_models(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Return TARGET_MODELS extended with overlay `extra_target_models` and `MAGPIE_EXTRA_TARGET_MODELS`."""
+    out: list[str] = list(_BASE_TARGET_MODELS)
+    seen = set(out)
+    overlay = load_stations_overlay(env=env)
+    for m in overlay.get("extra_target_models") or ():
+        s = str(m).strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    raw = env_get("MAGPIE_EXTRA_TARGET_MODELS", "DOTAI_EXTRA_TARGET_MODELS", env=env)
+    for part in raw.split(","):
+        s = part.strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return tuple(out)
+
+
+TARGET_MODELS = load_target_models()
 # User ruling 2026-11-11: rank on cost(incl. cache-adjusted)/cache/stability/speed only.
 # Confidence and suspicion are informational notes, never score inputs; context
 # truncation is acceptable when limitsPinned matches the channel (no deduction).
@@ -1595,7 +1618,7 @@ def recommendation_markdown(rows: list[dict], source: str | Path,
     w = w or Workload()
     weights = validate_weights(weights)
     sha = hashlib.sha256(Path(source).read_bytes()).hexdigest()
-    lines = ["## A6API 16 模型渠道推荐（UNVERIFIED）", "",
+    lines = [f"## A6API {len(TARGET_MODELS)} 模型渠道推荐（UNVERIFIED）", "",
              f"渠道快照：`{Path(source).name}`；SHA-256：`{sha}`。算法 v{VERSION}。",
              "平台指标、缓存费率语义和模型身份均未独立验证；分数是选择偏好，不是模型为真的概率。",
              "当前调度令牌 routing_preference=cheap，未钉住渠道；本表是离线偏好排序，登记价属于观测估值。",

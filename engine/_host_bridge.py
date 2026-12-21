@@ -115,16 +115,30 @@ def last_setup_env() -> str | None:
     if mod is not None and hasattr(mod, "last_setup_env"):
         val = mod.last_setup_env()
         return val.strip() if isinstance(val, str) and val.strip() else None
-    from ._compat import resolve_state_path
+    from ._compat import env_get, resolve_state_path
 
-    state_file = resolve_state_path("setup-env.json")
-    try:
-        data = json.loads(state_file.read_text(encoding="utf-8"))
-        val = data.get("env") if isinstance(data, dict) else None
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    except (OSError, ValueError):
-        pass
+    explicit_file = env_get("MAGPIE_SETUP_ENV_PATH", "DOTAI_SETUP_ENV_PATH")
+    candidates: list[Path]
+    if explicit_file:
+        candidates = [Path(explicit_file).expanduser()]
+    elif env_get("MAGPIE_STATE_DIR", "DOTAI_STATE_DIR"):
+        candidates = [resolve_state_path("setup-env.json")]
+    else:
+        candidates = [
+            Path.home() / ".local" / "share" / "magpie" / "setup-env.json",
+            Path.home() / ".local" / "share" / "aigateway" / "setup-env.json",
+            Path.home() / ".local" / "share" / "dotai" / "setup-env.json",
+        ]
+    for state_file in candidates:
+        if not state_file.is_file():
+            continue
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            val = data.get("env") if isinstance(data, dict) else None
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        except (OSError, ValueError):
+            continue
     return None
 
 

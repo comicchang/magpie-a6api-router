@@ -209,9 +209,10 @@ JOB_NAME = "spend-watch"
 ALERTS_P0_KINDS = ("balance", "debt", "hourly", "daily")  # 资金即时风险=P0，其余=P1
 P0_RENOTIFY_S = 4 * 3600  # P0 未解重发钟（初值需重放校准）
 P1_RENOTIFY_S = 7 * 86400  # P1 周摘要：同日同模型的结构性问题不逐日重发（2026-11-18 用户裁定）
-from .._compat import env_get, resolve_billing_state_dir, resolve_cache_path
+from .._compat import env_get, kill_switch_candidates, resolve_billing_state_dir, resolve_cache_path
 
 KILL_SWITCH_PATH = resolve_cache_path("a6api-spend-watch.disabled")
+_DEFAULT_KILL_SWITCH_PATH = KILL_SWITCH_PATH
 BILLING_GUARD_DIR = resolve_billing_state_dir()
 POOL_PRICES_PATH = BILLING_GUARD_DIR / "pool-prices.json"
 
@@ -1674,17 +1675,22 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # kill switch：disabled 必须带 reason 显式上岸（完成协议），不能静默当健康
-    if KILL_SWITCH_PATH.exists():
+    if KILL_SWITCH_PATH != _DEFAULT_KILL_SWITCH_PATH:
+        _ks_candidates = (KILL_SWITCH_PATH,)
+    else:
+        _ks_candidates = kill_switch_candidates("a6api-spend-watch.disabled")
+    _ks_hit = next((p for p in _ks_candidates if p.exists()), None)
+    if _ks_hit is not None:
         packet = _completion_packet(
             run_id=uuid.uuid4().hex[:12],
             started_at=datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
             status="disabled", alerts=[], completeness="none", job=job_name,
         )
-        packet["reason"] = f"kill switch: {KILL_SWITCH_PATH}"
+        packet["reason"] = f"kill switch: {_ks_hit}"
         if args.json:
             print(json.dumps(packet, ensure_ascii=False, indent=1))
         else:
-            print(f"{job_name} 已停用（kill switch）：{KILL_SWITCH_PATH}")
+            print(f"{job_name} 已停用（kill switch）：{_ks_hit}")
         return 0
 
     started_at = datetime.datetime.now().astimezone().isoformat(timespec="seconds")

@@ -44,7 +44,7 @@ Example:
 | `A6API_CONSOLE_TOKEN` | Alias for `A6API_CONSOLE_API_KEY`. |
 | `A6API_CONSOLE_UID` | Numeric `New-Api-User` UID for cookie auth. |
 | `A6API_TOKEN_NAME` | Token name hint for `/api/token/`. |
-| `A6API_DEFAULT_TOKEN_NAME` | Default token name hint. Default `auto`. |
+| `A6API_DEFAULT_TOKEN_NAME` | Default token name hint. Takes precedence over `MAGPIE_DEFAULT_TOKEN_NAME` / `DOTAI_DEFAULT_TOKEN_NAME` (fallback `dotai`; `find_token_id` also auto-matches `model_token` and sole enabled token). |
 
 `auto` resolves a token in this order: exact token name, match the account's inference key with the `sk-` prefix stripped, then the sole enabled token. You normally do not need to set a name.
 
@@ -239,6 +239,9 @@ Existing installations migrating from earlier releases continue to work without 
 | `MAGPIE_STATION_PRIORITY` | `DOTAI_STATION_PRIORITY` |
 | `MAGPIE_STATION_RECHARGE_K` | `DOTAI_STATION_RECHARGE_K` |
 | `MAGPIE_BALANCE_STATION_ALIASES` | `DOTAI_BALANCE_STATION_ALIASES` |
+| `MAGPIE_DEFAULT_TOKEN_NAME` | `DOTAI_DEFAULT_TOKEN_NAME` |
+| `MAGPIE_EXTRA_TARGET_MODELS` | `DOTAI_EXTRA_TARGET_MODELS` |
+| `MAGPIE_SETUP_ENV_PATH` | `DOTAI_SETUP_ENV_PATH` |
 | `MAGPIE_TELEGRAM_RELAY_URL` | `DOTAI_TELEGRAM_RELAY_URL` |
 | `MAGPIE_TELEGRAM_BOT_TOKEN` | `DOTAI_TELEGRAM_BOT_TOKEN` |
 | `MAGPIE_TELEGRAM_CHAT_ID` | `DOTAI_TELEGRAM_CHAT_ID` |
@@ -254,7 +257,9 @@ Both canonical and legacy location identifiers are accepted in `scripts/libs/env
 
 ### State and cache directories
 
-When `MAGPIE_STATE_DIR` / `DOTAI_STATE_DIR` (or `MAGPIE_CACHE_DIR` / `DOTAI_CACHE_DIR`) are unset, each subpath resolves to `~/.local/share/magpie/...` (or `~/.cache/magpie/...`) if present, otherwise automatically falls back to an existing `~/.local/share/dotai/...` (or `~/.cache/dotai/...`) entry so existing ledgers and caches are never silently lost. Kill switches (`*.disabled`) are checked under both cache roots when no explicit cache env override is set.
+When `MAGPIE_STATE_DIR` / `DOTAI_STATE_DIR` (or `MAGPIE_CACHE_DIR` / `DOTAI_CACHE_DIR`) are unset, each subpath resolves to `~/.local/share/magpie/...` (or `~/.cache/magpie/...`) if present, otherwise automatically falls back to an existing `~/.local/share/dotai/...` (or `~/.cache/dotai/...`) entry so existing ledgers and caches are never silently lost. Kill switches (`*.disabled`) are checked dynamically under both cache roots at runtime when no explicit cache env override is set.
+
+For `setup-env.json`, `scripts/libs/setup_env.py` and `engine/_host_bridge.py:last_setup_env()` honor `MAGPIE_SETUP_ENV_PATH` / `DOTAI_SETUP_ENV_PATH` first, then fall back in order: `~/.local/share/magpie/setup-env.json` → `~/.local/share/aigateway/setup-env.json` → `~/.local/share/dotai/setup-env.json`.
 
 ### External stations overlay (`MAGPIE_STATIONS_FILE`)
 

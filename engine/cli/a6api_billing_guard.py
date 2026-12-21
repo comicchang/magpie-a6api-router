@@ -78,13 +78,21 @@ SCHEMA_VERSION = 1
 JOB_NAME = "billing-guard"
 DEFAULT_BASE = spend_watch.DEFAULT_BASE
 
-from .._compat import env_get, resolve_billing_state_dir, resolve_cache_path, resolve_state_path
+from .._compat import (
+    env_get,
+    kill_switch_candidates,
+    resolve_billing_state_dir,
+    resolve_cache_path,
+    resolve_state_path,
+)
 
 STATE_DIR = resolve_billing_state_dir()
 ROUTING_DIR = Path.home() / ".config" / "magpie" / "routing"
 KILL_SWITCH_PATH = resolve_cache_path("billing-guard.disabled")
+_DEFAULT_KILL_SWITCH_PATH = KILL_SWITCH_PATH
 # 计划 §5.7：新统一开关（优先级最高：runner 退出 + 新旧电路一起旁路）。
 PROTECTION_DISABLED_PATH = resolve_cache_path("billing-protection.disabled")
+_DEFAULT_PROTECTION_DISABLED_PATH = PROTECTION_DISABLED_PATH
 # relay（circuits.mjs / cache_breaker）与 station-hub 同款的**状态目录内**开关文件名：
 # 卡片/拒绝者看 `<state>/billing-protection.disabled`，runner 必须看同一处，否则
 # 「界面显示已旁路、runner 照旧动作」。
@@ -1649,7 +1657,11 @@ def make_applier(base: str, sess: str, uid: str, *, token_name: str | None = Non
         """该模型的 live 订阅（token_id 首用解析+缓存；订阅每次现读，不缓存池状态）。"""
         with _route_pin_auth_context(route_pin, sess, uid, token, console_token, model_token):
             if "token_id" not in cache:
-                cache["token_id"] = route_pin.find_token_id(base, sess, uid, token)
+                cache["token_id"] = (
+                    route_pin.find_token_id(base, sess, uid, token, model_token=model_token)
+                    if model_token
+                    else route_pin.find_token_id(base, sess, uid, token)
+                )
             subs = route_pin.fetch_subscriptions(base, sess, uid, cache["token_id"])
         return [s for s in subs if isinstance(s, dict) and s.get("model_name") == model]
 
@@ -1812,7 +1824,11 @@ def make_current_pins(base: str, sess: str, uid: str, *, token_name: str | None 
     def current_pins(model: str) -> list[int] | None:
         if "by_model" not in cache:
             with _route_pin_auth_context(route_pin, sess, uid, token, console_token, model_token):
-                token_id = route_pin.find_token_id(base, sess, uid, token)
+                token_id = (
+                    route_pin.find_token_id(base, sess, uid, token, model_token=model_token)
+                    if model_token
+                    else route_pin.find_token_id(base, sess, uid, token)
+                )
                 subs = route_pin.fetch_subscriptions(base, sess, uid, token_id)
             by_model: dict = {}
             for sub in subs or []:
@@ -1839,7 +1855,11 @@ def make_pins_snapshot(base: str, sess: str, uid: str, *, token_name: str | None
     def snapshot() -> dict:
         if "by_model" not in cache:
             with _route_pin_auth_context(route_pin, sess, uid, token, console_token, model_token):
-                token_id = route_pin.find_token_id(base, sess, uid, token)
+                token_id = (
+                    route_pin.find_token_id(base, sess, uid, token, model_token=model_token)
+                    if model_token
+                    else route_pin.find_token_id(base, sess, uid, token)
+                )
                 subs = route_pin.fetch_subscriptions(base, sess, uid, token_id)
             by_model: dict = {}
             for sub in subs or []:
@@ -3081,11 +3101,33 @@ def _load_balance_aliases() -> dict[str, str]:
     return out
 
 
+def _build_console_to_route_aliases(
+    aliases: dict[str, str],
+    excluded: frozenset[str] | set[str] | None = None,
+) -> dict[str, str]:
+    skip = frozenset(str(x).strip().lower() for x in (excluded or ()) if str(x).strip())
+    return {
+        console_sid: route_sid
+        for route_sid, console_sid in aliases.items()
+        if route_sid not in skip and console_sid not in skip
+    }
+
+
+def _load_protected_alias_stations() -> frozenset[str]:
+    from .._compat import load_stations_overlay
+
+    overlay = load_stations_overlay()
+    return frozenset(
+        (overlay.get("internal_stations") or frozenset())
+        | (overlay.get("preserve_uid_stations") or frozenset())
+    )
+
+
 BALANCE_STATION_ALIASES: dict[str, str] = _load_balance_aliases()
-_CONSOLE_TO_ROUTE_ALIASES = {
-    console_sid: route_sid
-    for route_sid, console_sid in BALANCE_STATION_ALIASES.items()
-}
+_PROTECTED_ALIAS_STATIONS: frozenset[str] = _load_protected_alias_stations()
+_CONSOLE_TO_ROUTE_ALIASES = _build_console_to_route_aliases(
+    BALANCE_STATION_ALIASES, _PROTECTED_ALIAS_STATIONS
+)
 
 
 def canonical_station_id(station_id: str | None) -> str | None:
@@ -5418,8 +5460,18 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
     rev = policy_revision(pol)   # 早期出口（disabled/启动级 error）只声明 guard policy 指纹
     if replay is not None:
         offline = True
-    kill_paths = [Path(kill_switch) if kill_switch else KILL_SWITCH_PATH,
-                  Path(protection_disabled) if protection_disabled else PROTECTION_DISABLED_PATH]
+    if kill_switch:
+        kill_paths = [Path(kill_switch)]
+    elif KILL_SWITCH_PATH != _DEFAULT_KILL_SWITCH_PATH:
+        kill_paths = [Path(KILL_SWITCH_PATH)]
+    else:
+        kill_paths = list(kill_switch_candidates(GUARD_DISABLED_NAME))
+    if protection_disabled:
+        kill_paths.append(Path(protection_disabled))
+    elif PROTECTION_DISABLED_PATH != _DEFAULT_PROTECTION_DISABLED_PATH:
+        kill_paths.append(Path(PROTECTION_DISABLED_PATH))
+    else:
+        kill_paths.extend(kill_switch_candidates(PROTECTION_DISABLED_NAME))
     if not isolated:
         # relay（circuits.mjs/缓存闸）与 station-hub 读的是 `<state>/billing-protection.disabled`：
         # 只认 ~/.cache 那份会让「卡片显示已旁路、runner 照旧动作」。

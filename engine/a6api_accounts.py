@@ -27,14 +27,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from ._compat import env_get
+
 SCHEMA_VERSION = 1
 DEFAULT_ACCOUNT_ID = "default"
-DEFAULT_TOKEN_NAME = "auto"
+DEFAULT_TOKEN_NAME = env_get("MAGPIE_DEFAULT_TOKEN_NAME", "DOTAI_DEFAULT_TOKEN_NAME") or "dotai"
 DEFAULT_COOLDOWN_S = 1800
 LOW_BALANCE_USD = 0.01
 STATE_FILENAME = "a6api-accounts-state.json"
 PLUGIN_AUTH_FILENAME = "plugin-auth.json"
-PLACEHOLDER_MODEL_TOKENS = frozenset(("magpie-managed-a6api",))
+PLACEHOLDER_MODEL_TOKENS = frozenset(("magpie-managed-a6api", "dotai-managed-a6api"))
 COOLDOWN_STATUSES = frozenset(("exhausted", "auth_failed", "cooldown"))
 _HARD_COOLDOWN_REASONS = frozenset(
     ("http_401_unauthorized", "http_401_auth", "http_402_balance", "http_403_balance")
@@ -49,9 +51,14 @@ _AUTO_ENV_FILE = object()
 
 
 def default_token_name(env: Mapping[str, str] | None = None) -> str:
-    """默认目标令牌名：优先读取 `A6API_DEFAULT_TOKEN_NAME`，未设置时回落 `"auto"`。"""
+    """默认目标令牌名：优先读取 `A6API_DEFAULT_TOKEN_NAME` / `MAGPIE_DEFAULT_TOKEN_NAME` / `DOTAI_DEFAULT_TOKEN_NAME`，未设置时回落 `"dotai"`。"""
     source = os.environ if env is None else env
-    return _clean_env_value(source.get("A6API_DEFAULT_TOKEN_NAME")) or DEFAULT_TOKEN_NAME
+    return (
+        _clean_env_value(source.get("A6API_DEFAULT_TOKEN_NAME"))
+        or _clean_env_value(source.get("MAGPIE_DEFAULT_TOKEN_NAME"))
+        or _clean_env_value(source.get("DOTAI_DEFAULT_TOKEN_NAME"))
+        or DEFAULT_TOKEN_NAME
+    )
 
 
 def normalize_account_id(raw: str | None) -> str:

@@ -17,6 +17,20 @@
     "internal-corp": "internal",
     "internal-remote": "internal"
   },
+  "preserve_uid_stations": ["internal-corp", "internal-remote"],
+  "extra_model_prefixes": ["custom-gw"],
+  "extra_target_models": [],
+  "archive_files": {
+    "internal-corp": ["docs/pricing-evidence/internal-models-pricing.json", true, "rmb_per_million"]
+  },
+  "local_pricing_drifts": [
+    {
+      "station_id": "internal-corp",
+      "label": "internal-corp",
+      "pricing_file": "docs/pricing-evidence/internal-models-pricing.json",
+      "rmb_per_usd": 7.18
+    }
+  ],
   "stations": [
     {
       "id": "relay-a",
@@ -58,6 +72,7 @@
       "rmb_per_usd": 7.18,
       "aliases": ["internal-remote"],
       "internal": true,
+      "preserve_uid": true,
       "no_price_optimization": true,
       "no_bill": true,
       "private_model_prefix": "internal/",

@@ -289,6 +289,9 @@ class MagpiePriceSink:
         return magpie_updated or omp_updated
 
 
+DotaiPriceSink = MagpiePriceSink
+
+
 def default_price_sink() -> PriceSink:
     """解析默认 PriceSink：环境变量显式指定独立 JSON 路径时优先走独立实现。
 
@@ -551,6 +554,7 @@ def sync_omp_pool_prices(
 
 __all__ = [
     "COST_FIELDS",
+    "DotaiPriceSink",
     "MagpiePriceSink",
     "JsonFilePriceSink",
     "PRICE_SINK_PATH_ENV",

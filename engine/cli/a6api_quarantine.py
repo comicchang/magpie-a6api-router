@@ -831,7 +831,13 @@ def _cmd_latency_guard(args: argparse.Namespace) -> int:
     base = args.base or DEFAULT_BASE
     with _auth_context(auth):
         return _run_latency_guard_with_auth(
-            args, now=now, base=base, sess=sess, uid=uid, token_name=token_name
+            args,
+            now=now,
+            base=base,
+            sess=sess,
+            uid=uid,
+            token_name=token_name,
+            model_token=getattr(auth, "model_token", "") or "",
         )
 
 
@@ -843,6 +849,7 @@ def _run_latency_guard_with_auth(
     sess: str,
     uid: str,
     token_name: str,
+    model_token: str = "",
 ) -> int:
     rows = rp.load_channels(rp._read_channels_path(args.channels))
     wanted = set(_expand_models_arg(args.models))
@@ -865,7 +872,10 @@ def _run_latency_guard_with_auth(
     observed_list = [int(value) for value in observed_values if value is not None]
     observed_at = max(observed_list) if observed_list else None
     snapshot_age = int(now - observed_at) if observed_at else None
-    token_id = rp.find_token_id(base, sess, uid, token_name)
+    if model_token:
+        token_id = rp.find_token_id(base, sess, uid, token_name, model_token=model_token)
+    else:
+        token_id = rp.find_token_id(base, sess, uid, token_name)
     subs = rp.fetch_subscriptions(base, sess, uid, token_id)
     blocks = list_blocked(base=base, sess=sess, uid=uid)
     pending = load_pending()

@@ -92,6 +92,57 @@ class CacheConfig:
         }
 
 
+_BASE_MODEL_PREFIXES = ("a6api", "openai", "anthropic", "google", "codex")
+_PREFIX_CACHE: dict[str, Any] = {"key": None, "prefixes": frozenset(_BASE_MODEL_PREFIXES)}
+
+
+def known_model_prefixes(env: Mapping[str, str] | None = None) -> frozenset[str]:
+    """Return lowercase provider/station prefixes stripped by `normalize_model()`.
+
+    Merges base prefixes with the current stations overlay (`id`, `aliases`,
+    `balance_aliases` keys/values, `internal_stations`, and `extra_model_prefixes`),
+    cached by overlay path + mtime_ns + size so hot loops stay O(1).
+    """
+    from ._compat import load_stations_overlay, resolve_stations_file
+
+    path = resolve_stations_file(env=env)
+    stamp: tuple[Any, ...]
+    if path is not None and path.is_file():
+        try:
+            st = path.stat()
+            stamp = (str(path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = (str(path), None, None)
+    else:
+        stamp = (None, None, None)
+    if env is None and _PREFIX_CACHE["key"] == stamp:
+        return _PREFIX_CACHE["prefixes"]
+    overlay = load_stations_overlay(env=env)
+    prefixes = set(_BASE_MODEL_PREFIXES)
+    for st_entry in overlay.get("stations") or ():
+        if st_entry.get("id"):
+            prefixes.add(str(st_entry["id"]).strip().lower())
+        for alias in st_entry.get("aliases") or ():
+            prefixes.add(str(alias).strip().lower())
+    for k, v in (overlay.get("balance_aliases") or {}).items():
+        if k:
+            prefixes.add(str(k).strip().lower())
+        if v:
+            prefixes.add(str(v).strip().lower())
+    for sid in overlay.get("internal_stations") or ():
+        if sid:
+            prefixes.add(str(sid).strip().lower())
+    for extra in overlay.get("extra_model_prefixes") or ():
+        s = str(extra).strip().lower().strip("/")
+        if s:
+            prefixes.add(s)
+    result = frozenset(p for p in prefixes if p)
+    if env is None:
+        _PREFIX_CACHE["key"] = stamp
+        _PREFIX_CACHE["prefixes"] = result
+    return result
+
+
 def normalize_model(model: str | None, provider: str = "") -> str:
     """归一化模型名：去除 provider 前缀（如 relay/deepseek-v4.1-flash -> deepseek-v4.1-flash）。"""
     if not model:
@@ -101,7 +152,7 @@ def normalize_model(model: str | None, provider: str = "") -> str:
         m = m[len(provider) + 1 :]
     elif "/" in m:
         parts = m.split("/", 1)
-        if parts[0] in ("a6api", "openai", "anthropic", "google", "codex"):
+        if parts[0].lower() in known_model_prefixes():
             m = parts[1]
     return m
 

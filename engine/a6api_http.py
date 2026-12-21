@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import a6api_accounts
+from ._compat import env_get
 from .billing_event_norm import (
     DEBT_MARKER,
     PRICE_GUARD_SIGNATURES,
@@ -30,7 +31,7 @@ from .billing_event_norm import (
 PRIMARY_BASE = "https://cf.a6api.net"
 BACKUP_BASE = "https://api.a6api.vip"
 DEFAULT_BASE = (os.environ.get("A6API_BASE_URL") or "").strip().rstrip("/") or PRIMARY_BASE
-DEFAULT_TOKEN_NAME = "auto"
+DEFAULT_TOKEN_NAME = env_get("MAGPIE_DEFAULT_TOKEN_NAME", "DOTAI_DEFAULT_TOKEN_NAME") or "dotai"
 UA = "curl/8.7.1"
 
 
@@ -323,8 +324,8 @@ def find_token_id(
                 label = str(it.get("name") or token_name or "model_token")
                 return _extract_token_int_id(it, label)
 
-    # Step 3: auto-select sole enabled (or sole total) token when token_name is empty/auto/*
-    if name_query in ("", "auto", "*"):
+    # Step 3: auto-select sole enabled (or sole total) token when token_name is empty/auto/*/dotai/default
+    if name_query in ("", "auto", "*", "dotai", DEFAULT_TOKEN_NAME):
         enabled = [it for it in all_items if it.get("status") == 1]
         sole = enabled[0] if len(enabled) == 1 else (all_items[0] if len(all_items) == 1 else None)
         if sole is not None:

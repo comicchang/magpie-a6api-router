@@ -143,6 +143,7 @@ STATE_DIR = resolve_cache_path("a6api-maintenance")
 STATE_PATH = STATE_DIR / "state.json"
 COMPLETION_PATH = resolve_cache_path("a6api-sched", f"last-success.{JOB_NAME}.json")
 KILL_SWITCH_PATH = resolve_cache_path("a6api-maintenance.disabled")
+_DEFAULT_KILL_SWITCH_PATH = KILL_SWITCH_PATH
 LOCK_PATH = resolve_cache_path("a6api-maintenance.lock")
 APPLY_ENV = "MAGPIE_A6_ROUTE_APPLY"
 
@@ -1464,11 +1465,21 @@ def kill_switch_active(path: Path | None = None, now_ts: float | None = None) ->
     """kill switch 是否生效；文件内容可为 ISO 时间戳（过期自动失效）或空（永久停用）。
 
     返回 (active, reason)。到期判定用 Asia/Shanghai 本地时间解析，解析失败按「永久停用」处理
-    （宁可停用也不误跑），并在 reason 里写明解析失败。
+    （宁可停用也不误跑），并在 reason 里写明解析失败。未显式传 path 且模块常量未被覆盖时，
+    动态探测 `~/.cache/magpie/` 与 `~/.cache/dotai/` 两个目录。
     """
-    path = KILL_SWITCH_PATH if path is None else path
-    if not path.exists():
+    from .._compat import kill_switch_candidates
+
+    if path is not None:
+        candidates = (path,)
+    elif KILL_SWITCH_PATH != _DEFAULT_KILL_SWITCH_PATH:
+        candidates = (KILL_SWITCH_PATH,)
+    else:
+        candidates = kill_switch_candidates("a6api-maintenance.disabled")
+    active_path = next((p for p in candidates if p.exists()), None)
+    if active_path is None:
         return False, None
+    path = active_path
     raw = ""
     try:
         raw = path.read_text(encoding="utf-8").strip()

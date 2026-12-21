@@ -30,7 +30,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { loadStationsOverlay } from "./runtime.mjs";
+import { loadStationsOverlay, resolveStationsFile } from "./runtime.mjs";
 
 export const EXCLUDED_RELAY_PROVIDERS = new Set([
   "a6api",
@@ -54,6 +54,7 @@ const STOP_AFTER_CONSECUTIVE_OLD = 64;
 
 const priceCache = new Map();
 const summaryCache = new Map();
+let lazyDomainCache = { key: "", cfg: null };
 
 export function defaultUsagePath(env = process.env) {
   const override = typeof env?.MAGPIE_USAGE_PATH === "string" ? env.MAGPIE_USAGE_PATH.trim() : "";
@@ -77,22 +78,44 @@ export function loadDomainConfig(env = process.env) {
   return { providerDomains, customNonRelay };
 }
 
+function getLazyDomainConfig(env = process.env) {
+  const file = resolveStationsFile(env);
+  let stamp = "missing";
+  if (file && existsSync(file)) {
+    try {
+      const st = statSync(file);
+      stamp = `${st.mtimeMs}:${st.size}`;
+    } catch {
+      stamp = "unreadable";
+    }
+  }
+  const key = `${file}\0${stamp}`;
+  if (lazyDomainCache.key === key && lazyDomainCache.cfg) {
+    return lazyDomainCache.cfg;
+  }
+  const cfg = loadDomainConfig(env);
+  lazyDomainCache = { key, cfg };
+  return cfg;
+}
+
 export function classifyDomain(provider, domainConfig = null) {
   const p = String(provider || "").trim().toLowerCase();
   if (!p) return null;
-  if (domainConfig && domainConfig.providerDomains && domainConfig.providerDomains[p]) {
-    return domainConfig.providerDomains[p];
+  const cfg = domainConfig == null ? getLazyDomainConfig() : domainConfig;
+  if (cfg && cfg.providerDomains && cfg.providerDomains[p]) {
+    return cfg.providerDomains[p];
   }
   if (p === "a6api") return "a6api";
   if (EXCLUDED_RELAY_PROVIDERS.has(p)) return null;
-  if (domainConfig && domainConfig.customNonRelay && domainConfig.customNonRelay.has(p)) return null;
+  if (cfg && cfg.customNonRelay && cfg.customNonRelay.has(p)) return null;
   return "relay";
 }
 
 export function matchesDomain(provider, domain, domainConfig = null) {
   const target = String(domain || "").trim().toLowerCase();
   if (!target || target === "all") return Boolean(String(provider || "").trim());
-  return classifyDomain(provider, domainConfig) === target;
+  const cfg = domainConfig == null ? getLazyDomainConfig() : domainConfig;
+  return classifyDomain(provider, cfg) === target;
 }
 
 export function loadModelPrices(settingsPath = defaultSettingsPath()) {
@@ -639,4 +662,5 @@ export function startUsageSidecarPoller({
 export function clearUsageJsonlCaches() {
   priceCache.clear();
   summaryCache.clear();
+  lazyDomainCache = { key: "", cfg: null };
 }

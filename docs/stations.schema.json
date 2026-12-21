@@ -38,13 +38,66 @@
         },
         "balance_aliases": {
           "type": "object",
-          "description": "Mapping from route/carrier station IDs to console/balance station IDs.",
+          "description": "Mapping from route/carrier station IDs to console/balance station IDs. Internal and preserve_uid stations are never auto-merged into balance_aliases.",
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
         "provider_domains": {
           "type": "object",
           "description": "Optional mapping from Magpie provider IDs to usage dashboard domain names.",
           "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "preserve_uid_stations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Station/provider IDs whose hyphenated uid must be preserved verbatim (not folded to the first hyphen segment) and excluded from balance_aliases reverse mapping."
+        },
+        "extra_model_prefixes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Additional provider/station model prefixes stripped by cache_hit_stats.normalize_model()."
+        },
+        "extra_target_models": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Additional target model IDs appended to channel_ranker.TARGET_MODELS."
+        },
+        "archive_files": {
+          "type": "object",
+          "description": "Optional provider/prefix -> local pricing archive metadata merged into route_catalog.ARCHIVE_FILES.",
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 3
+              },
+              {
+                "type": "object",
+                "required": ["archive"],
+                "properties": {
+                  "archive": { "type": "string", "minLength": 1 },
+                  "comparable": { "type": "boolean" },
+                  "basis": { "type": "string" }
+                }
+              }
+            ]
+          }
+        },
+        "local_pricing_drifts": {
+          "type": "array",
+          "description": "Optional generic RMB-denominated local pricing archive specs checked by route_catalog._drift().",
+          "items": {
+            "type": "object",
+            "required": ["station_id", "pricing_file"],
+            "additionalProperties": false,
+            "properties": {
+              "station_id": { "type": "string", "minLength": 1 },
+              "label": { "type": "string", "minLength": 1 },
+              "pricing_file": { "type": "string", "minLength": 1 },
+              "rmb_per_usd": { "type": "number", "exclusiveMinimum": 0 }
+            }
+          }
         },
         "stations": {
           "type": "array",
@@ -147,7 +200,12 @@
         "internal": {
           "type": "boolean",
           "default": false,
-          "description": "Mark as an internal/fixed-scenario station (no balance gate, registry price authoritative)."
+          "description": "Mark as an internal/fixed-scenario station (no balance gate, registry price authoritative, excluded from balance_aliases auto-merge)."
+        },
+        "preserve_uid": {
+          "type": "boolean",
+          "default": false,
+          "description": "Keep this station's hyphenated uid verbatim in magpie_projection._operator_uid() and exclude it from balance_aliases auto-merge."
         },
         "no_price_optimization": {
           "type": "boolean",

@@ -242,7 +242,12 @@ def run_pins_command(args: Any, rp: Any) -> int:
     """`pins` 子命令执行器（通过 `rp` facade 保持测试 monkeypatch 透明）。"""
     sess, uid = rp.require_credentials()
     ba = rp._billing_adapter()
-    token_id = rp.find_token_id(args.base, sess, uid, args.token_name)
+    mtok = getattr(rp, "_ACTIVE_MODEL_TOKEN", "") or ""
+    token_id = (
+        rp.find_token_id(args.base, sess, uid, args.token_name, model_token=mtok)
+        if mtok
+        else rp.find_token_id(args.base, sess, uid, args.token_name)
+    )
     models = rp.resolve_models(args) if (args.models or not getattr(args, "all_pins", False)) else None
     writer = ba.ManualPoolWriter(base=args.base, sess=sess, uid=uid,
                                  token_name=args.token_name)
@@ -305,7 +310,12 @@ def run_migrate_command(args: Any, rp: Any) -> int:
     models = rp.resolve_models(args)
     rows = rp.load_channels(rp._read_channels_path(args.channels))
     measured = rp._measured_for_command(args, models)
-    token_id = rp.find_token_id(args.base, sess, uid, args.token_name)
+    mtok = getattr(rp, "_ACTIVE_MODEL_TOKEN", "") or ""
+    token_id = (
+        rp.find_token_id(args.base, sess, uid, args.token_name, model_token=mtok)
+        if mtok
+        else rp.find_token_id(args.base, sess, uid, args.token_name)
+    )
     writer = ba.ManualPoolWriter(base=args.base, sess=sess, uid=uid,
                                  token_name=args.token_name)
     subs = rp.fetch_subscriptions(args.base, sess, uid, token_id)
