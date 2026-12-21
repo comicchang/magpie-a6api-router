@@ -63,6 +63,12 @@ _FORBIDDEN_KEY_FRAGMENTS = (
     "console_token",
     "api_token",
     "api-token",
+    "a6_token",
+    "id_token",
+    "token_id",
+    "a6_key",
+    "a6_account",
+    "raw_uid",
     "secret",
     "password",
     "passwd",
@@ -109,9 +115,9 @@ _SECRET_VALUE_RE = re.compile(
     r"|(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|AIza[0-9A-Za-z_-]{20,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{6,})?"
     r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
-    r"|(?i:\b(?:api_key|api-key|apikey|api_token|api-token|access_key|access-key|access_token|refresh_token|refresh-token|auth_token|console_token|model_token|authorization|auth|secret|cookie|token|key|password|passwd|pwd|session|account_id|acct_id|user_id|owner_id)[\"']?\s*[:=]\s*[\"']?[^\s&,;\"']{6,}))"
+    r"|(?i:(?:^|(?<=[^A-Za-z0-9]))(?:[a-z0-9-]{1,16}_)?(?:api_key|api-key|apikey|api_token|api-token|access_key|access-key|access_token|refresh_token|refresh-token|auth_token|console_token|model_token|id_token|token_id|authorization|auth|secret|cookie|token|key|password|passwd|pwd|session|account_id|acct_id|user_id|owner_id)[\"']?\s*[:=]\s*[\"']?[^\s&,;\"']{6,}))"
 )
 _SAFE_SHARD_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
 _CONFLICT_NAME_RE = re.compile(r"(?:sync-conflict|conflicted|conflict|冲突副本)", re.IGNORECASE)
@@ -196,6 +202,19 @@ def account_scope(account_id: str | None = None) -> str:
     return "acct_" + hashlib.sha256(aid.encode("utf-8")).hexdigest()[:8]
 
 
+def _real_user_home() -> Path | None:
+    """读取操作系统账号表真实家目录（兼容 headless systemd/Magpie 覆写 HOME=service-home 的场景）。"""
+    try:
+        import pwd
+
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_dir:
+            return Path(pw_dir)
+    except Exception:  # noqa: BLE001 — Windows 无 pwd 模块或容器缺 passwd 条目
+        pass
+    return None
+
+
 def peer_sync_dir(sync_dir: str | Path | None = None) -> Path | None:
     """解析共享同步根目录；不可用或被关闭时返回 `None`（静默退回纯本机）。"""
     if sync_dir is not None:
@@ -210,10 +229,15 @@ def peer_sync_dir(sync_dir: str | Path | None = None) -> Path | None:
         return Path(explicit).expanduser()
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
-    dropbox = Path.home() / DEFAULT_SUBPATH[0]
-    if not dropbox.is_dir():
-        return None
-    return dropbox.joinpath(*DEFAULT_SUBPATH[1:])
+    candidates = [Path.home()]
+    real_home = _real_user_home()
+    if real_home is not None and real_home != candidates[0]:
+        candidates.append(real_home)
+    for home_base in candidates:
+        dropbox = home_base / DEFAULT_SUBPATH[0]
+        if dropbox.is_dir():
+            return dropbox.joinpath(*DEFAULT_SUBPATH[1:])
+    return None
 
 
 def algo_manifest() -> dict[str, Any]:
@@ -312,8 +336,15 @@ def _is_ignored_filename(name: str) -> bool:
 
 
 def _open_lock_file(lock_name: str) -> Any:
-    """优先使用与 $TMPDIR 无关的固定本机非 Dropbox 目录（~/.cache/a6api-router），受限时退回 /tmp。"""
-    candidates = [Path.home() / ".cache" / "a6api-router", Path("/tmp")]
+    """优先使用与 $TMPDIR 及 service-home 无关的固定本机非 Dropbox 目录（<real_home>/.cache/a6api-router），受限时退回 /tmp。"""
+    candidates: list[Path] = []
+    real_home = _real_user_home()
+    if real_home is not None:
+        candidates.append(real_home / ".cache" / "a6api-router")
+    home_cache = Path.home() / ".cache" / "a6api-router"
+    if home_cache not in candidates:
+        candidates.append(home_cache)
+    candidates.append(Path("/tmp"))
     for base in candidates:
         try:
             base.mkdir(parents=True, exist_ok=True)
@@ -563,9 +594,9 @@ def iter_peer_docs(
         doc = _read_json(path)
         if not isinstance(doc, dict):
             continue
-        raw_host = str(doc.get("host") or file_host).strip()
-        # 严格绑定文件名与 host 字段，防止任意异名文件冒名顶替合法主机分片
-        if raw_host != file_host:
+        raw_host = doc.get("host")
+        # 严格要求显式自声明 host 且与文件名一致，防止缺失 host 的散落 JSON 或异名文件冒名混入
+        if not isinstance(raw_host, str) or raw_host.strip() != file_host:
             continue
         peer_host = file_host
         if exclude_self and peer_host == me:
@@ -735,8 +766,11 @@ def eligible_channel_ids_from_rows(
         desc = row.get("description")
         if _cr.bait_description(desc) or _cr.prompt_inject_description(desc):
             continue
-        ttft = _valid_num(row.get("p50_ttft_ms"))
-        rec_ttft = _valid_num(row.get("recent_p50_ms"))
+        raw_ttft = _valid_num(row.get("p50_ttft_ms"))
+        raw_rec_ttft = _valid_num(row.get("recent_p50_ms"))
+        # <=0 视作无样本哨兵，回退检查 avg_ttft_ms_24h >= 30s 兜底
+        ttft = raw_ttft if (raw_ttft is not None and raw_ttft > 0) else None
+        rec_ttft = raw_rec_ttft if (raw_rec_ttft is not None and raw_rec_ttft > 0) else None
         avg_ttft = _valid_num(row.get("avg_ttft_ms_24h")) if (ttft is None and rec_ttft is None) else None
         if (
             (ttft is not None and ttft >= 30_000.0)
@@ -1664,7 +1698,8 @@ def _iter_peer_snapshots(
         if not path.name.startswith("channels.") or path.name == me_name:
             continue
         peer_host = path.name[len("channels."):-len(".json")]
-        if not peer_host or peer_host.startswith(".") or peer_host.endswith(".tmp") or ".tmp." in peer_host:
+        # host_id() 恒按首个 '.' 截断短主机名，含 '.' 的文件名（如 channels.node1.bak.json）一律拒绝
+        if not peer_host or "." in peer_host:
             continue
         raw = _read_json(path)
         if not isinstance(raw, list):

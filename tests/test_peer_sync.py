@@ -1245,6 +1245,58 @@ def test_round17_p0_and_p1_regressions_missing_rate_tuple_secrets_nan_obs_and_gu
     assert ok_wg is False and reason_wg.startswith("peer_retry_after(")
 
 
+def test_service_home_fallback_and_round19_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """service-home 真实家目录回退 + Round 19 四项硬化（3 段 JWT/a6_token、缺 host 拒收、含点快照拒收、0 哨兵 ttft 兜底）。"""
+    # 1. Magpie headless 覆写 HOME=service-home（无 Dropbox）时，回退 OS 账号真实家目录的 Dropbox/Config/a6api-sync
+    fake_service_home = tmp_path / "service-home"
+    fake_service_home.mkdir()
+    fake_real_home = tmp_path / "real-home"
+    (fake_real_home / "Dropbox" / "Config").mkdir(parents=True)
+    monkeypatch.delenv("MAGPIE_A6_PEER_SYNC_DIR", raising=False)
+    monkeypatch.delenv("DOTAI_A6_PEER_SYNC_DIR", raising=False)
+    monkeypatch.delenv("MAGPIE_A6_PEER_SYNC", raising=False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("HOME", str(fake_service_home))
+    monkeypatch.setattr(ps, "_real_user_home", lambda: fake_real_home)
+    assert ps.peer_sync_dir() == fake_real_home / "Dropbox" / "Config" / "a6api-sync"
+
+    sync_dir = tmp_path / "a6api-sync"
+    now = 1_797_916_000.0
+    monkeypatch.setenv("MAGPIE_A6_PEER_SYNC_DIR", str(sync_dir))
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "host-a")
+
+    # 2. 3 段 JWT 尾段签名与 a6_token=... 完整脱敏
+    jwt3 = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    scrubbed = ps._strip_secrets({"note": f"{jwt3} a6_token=secret123456", "a6_account": "raw-acct"})
+    assert "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" not in scrubbed["note"]
+    assert "secret123456" not in scrubbed["note"]
+    assert "a6_account" not in scrubbed
+
+    # 3. 缺失或空 host 的散落 JSON 拒收；含 '.' 的备份快照拒收
+    (sync_dir / "peers").mkdir(parents=True, exist_ok=True)
+    (sync_dir / "peers" / "impostor.json").write_text(json.dumps({"algo_version": 2, "updated_at": now}), encoding="utf-8")
+    (sync_dir / "peers" / "empty-host.json").write_text(json.dumps({"host": "", "algo_version": 2, "updated_at": now}), encoding="utf-8")
+    assert ps.iter_peer_docs(now=now, sync_dir=sync_dir) == []
+
+    (sync_dir / "snapshots").mkdir(parents=True, exist_ok=True)
+    (sync_dir / "snapshots" / "channels.node1.bak.json").write_text(
+        json.dumps([_market_row("m-bak", 1, observed_at=now - 5)]), encoding="utf-8",
+    )
+    assert ps._iter_peer_snapshots(sync_dir=sync_dir) == []
+
+    # 4. p50_ttft_ms=0 / recent_p50_ms=0 哨兵不屏蔽 avg_ttft_ms_24h >= 30_000 剔除
+    m_z = "zero-sentinel-ttft"
+    rows_z = [
+        _market_row(m_z, 1, observed_at=now - 5),
+        _market_row(m_z, 2, observed_at=now - 5),
+        {**_market_row(m_z, 3, observed_at=now - 5), "p50_ttft_ms": 0, "recent_p50_ms": 0, "avg_ttft_ms_24h": 45_000},
+    ]
+    assert ps.eligible_channel_ids_from_rows(rows_z, m_z) == {1, 2}
+
+
+
 
 
 
