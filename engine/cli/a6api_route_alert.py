@@ -73,6 +73,8 @@ DEFERRED_DRAIN_MIN_AGE_S = 3.0  # relay 未 spawn（deferred=True）的告警只
 # 旁路异常检测与即时同步优化参数（宽度缩到 2 后需快速兜底，零付费探针、零请求阻塞）
 BURST_WINDOW_S = 300.0  # 5 分钟突发统计窗口
 BURST_MIN_ERRORS = 2  # 宽度=2 精简池：窗口内 2 次报错即失冗余，立即触发归因与同步优化
+MULTI_CHANNEL_CIRCUIT_MIN_ERRORS = 3  # 多渠道突发风控门槛：单渠道 5 分钟窗口内累计 ≥3 次报错触发临时移出池子
+MULTI_CHANNEL_MIN_REMAINING_WIDTH = 2  # 多渠道风控剩余池宽下限：移出后该模型至少保留 2 条可用候选渠道
 TEMP_BLACKLIST_TTL_S = 30 * 60  # 单渠道临时拉黑 TTL（30 分钟，过期自动释放）
 EVICT_COOLDOWN_S = 180.0  # 同 (model, channel) 触发 route_pin 除名最小间隔（3 分钟）
 SYNC_OPT_COOLDOWN_S = 300.0  # 同模型旁路同步优化最小间隔（5 分钟防抖，可用环境变量覆盖）
@@ -449,6 +451,109 @@ def _model_snapshot_age_s(model: str, *, channels_path: Path | None = None, now:
     return max(0.0, stamp - newest)
 
 
+def _eligible_snapshot_channel_ids(
+    model: str,
+    *,
+    channels_path: Path | None = None,
+) -> set[int]:
+    """从 `a6api.channels.json` 提取该模型当前未禁用、未下架、未冷却的可用候选渠道 ID 集合。"""
+    from .. import a6api_pool_ops_channel_health as _ch_health
+
+    eligible: set[int] = set()
+    for row in _load_channels_snapshot(channels_path):
+        if row.get("model_name") != model:
+            continue
+        cid = _valid_channel_id(row.get("channel_id"))
+        if cid is None:
+            continue
+        if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
+            continue
+        if row.get("listing_availability", 1) not in (1, True):
+            continue
+        if _ch_health.is_circuit_blocked(row):
+            continue
+        eligible.add(cid)
+    return eligible
+
+
+def _select_multi_channel_circuit_evictions(
+    model: str,
+    channel_counts: dict[int, int],
+    *,
+    channels_path: Path | None = None,
+    unavailable_path: Path | None = None,
+    now: float,
+    min_errors: int = MULTI_CHANNEL_CIRCUIT_MIN_ERRORS,
+    min_remaining_width: int = MULTI_CHANNEL_MIN_REMAINING_WIDTH,
+) -> dict[str, Any]:
+    """多渠道突发风控筛选：单渠道达熔断次数后临时移出池子，并严格守住剩余可用池宽下限。
+
+    - 未达 `min_errors` 的偶发报错渠道不拉黑；
+    - 市场快照无该模型可用候选（无法确认剩余池宽）时 fail-closed 不盲目拉黑；
+    - 按窗口内报错次数降序（重灾优先）逐个移出，一旦继续移出会令剩余可用候选 < `min_remaining_width` 立即止步。
+    """
+    tripped = sorted(
+        ((cid, cnt) for cid, cnt in channel_counts.items() if cnt >= min_errors),
+        key=lambda kv: (-kv[1], kv[0]),
+    )
+    if not tripped:
+        return {
+            "to_blacklist": [],
+            "already_blacklisted": [],
+            "skipped_for_pool_width": [],
+            "remaining_candidates": None,
+            "guard_reason": None,
+        }
+
+    from .. import a6api_pool_ops_channel_health as _ch_health
+
+    already_unavail = _ch_health.load_unavailable_channels(model, path=unavailable_path, now=now)
+    already_denied = (
+        set(already_unavail)
+        if unavailable_path is not None
+        else (_ch_health.channel_deny_channels(model, now=now) | set(already_unavail))
+    )
+    eligible_ids = _eligible_snapshot_channel_ids(model, channels_path=channels_path)
+    if not eligible_ids:
+        return {
+            "to_blacklist": [],
+            "already_blacklisted": [cid for cid, _ in tripped if cid in already_unavail],
+            "skipped_for_pool_width": [cid for cid, _ in tripped if cid not in already_unavail],
+            "remaining_candidates": 0,
+            "guard_reason": "snapshot_unavailable",
+        }
+
+    remaining = set(eligible_ids) - already_denied
+    to_blacklist: list[int] = []
+    already_blacklisted: list[int] = []
+    skipped_for_width: list[int] = []
+
+    for cid, _cnt in tripped:
+        if cid in already_unavail:
+            already_blacklisted.append(cid)
+            continue
+        if cid in remaining:
+            if len(remaining) - 1 >= min_remaining_width:
+                remaining.remove(cid)
+                to_blacklist.append(cid)
+            else:
+                skipped_for_width.append(cid)
+        else:
+            # 渠道在快照中已下架/禁用或已在 channel_deny 中，写临时 TTL 不削减 remaining 池宽
+            if len(remaining) >= min_remaining_width:
+                to_blacklist.append(cid)
+            else:
+                skipped_for_width.append(cid)
+
+    return {
+        "to_blacklist": to_blacklist,
+        "already_blacklisted": already_blacklisted,
+        "skipped_for_pool_width": skipped_for_width,
+        "remaining_candidates": len(remaining),
+        "guard_reason": "min_pool_width_reached" if skipped_for_width else None,
+    }
+
+
 def _resolve_apply_accounts() -> list[str | None]:
     """解析需同步优化的启用 A6API 账号列表；无多账号配置时回退 `[None]`（单账号默认）。"""
     try:
@@ -641,7 +746,7 @@ def _sync_optimize_model(
         elif detail != "apply_busy":
             all_busy = False
 
-    if not all_busy:
+    if any_ok:
         state[opt_key] = now
         if own_state:
             _write_remediation_state(root, state, now=now)
@@ -688,14 +793,36 @@ def _host_tag() -> str:
         return "gateway"
 
 
-def _notify_multi_channel(model: str, channel_counts: dict[int, int], total_errors: int) -> bool:
-    """多渠道同时报错时投递桌面提醒，不拉黑、不熔断、由用户人工排查。"""
+def _notify_multi_channel(
+    model: str,
+    channel_counts: dict[int, int],
+    total_errors: int,
+    *,
+    blacklisted_channels: list[int] | None = None,
+    skipped_for_pool_width: list[int] | None = None,
+    remaining_candidates: int | None = None,
+) -> bool:
+    """多渠道同时报错时投递桌面提醒（若有达阈值渠道已按池宽保护临时移出池子，一并说明）。"""
     ordered = sorted(channel_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     ch_summary = ", ".join(f"#{cid}×{cnt}" for cid, cnt in ordered[:5])
     if len(ordered) > 5:
         ch_summary += f" 等{len(ordered)}个渠道"
-    title = "A6API 多渠道频繁报错（已透传）"
-    message = f"{model} 近5分钟 {total_errors} 次报错涉及 {len(ordered)} 个渠道（{ch_summary}），未自动拉黑，请人工排查"
+    if blacklisted_channels:
+        ttl_min = max(1, int(round(TEMP_BLACKLIST_TTL_S / 60)))
+        ev_str = ", ".join(f"#{cid}" for cid in blacklisted_channels)
+        title = "A6API 多渠道频繁报错（已风控移出）"
+        extra = ""
+        if skipped_for_pool_width:
+            sk_str = ", ".join(f"#{cid}" for cid in skipped_for_pool_width)
+            extra = f"；因池宽下限保留 {sk_str}"
+        rem_str = f"，剩余可用候选 {remaining_candidates} 个" if remaining_candidates is not None else ""
+        message = (
+            f"{model} 近5分钟 {total_errors} 次报错（{ch_summary}），"
+            f"已临时移出 {ev_str}（{ttl_min}m{rem_str}{extra}）"
+        )
+    else:
+        title = "A6API 多渠道频繁报错（已透传）"
+        message = f"{model} 近5分钟 {total_errors} 次报错涉及 {len(ordered)} 个渠道（{ch_summary}），未自动拉黑，请人工排查"
     url = os.environ.get("A6API_CONSOLE_URL", "https://cf.a6api.net/")
     try:
         from .._host_bridge import notify_mac as _mac_notify
@@ -711,8 +838,11 @@ def _notify_telegram_burst(
     total_errors: int,
     channel_counts: dict[int, int],
     evict_reason: str = "",
+    blacklisted_channels: list[int] | None = None,
+    skipped_for_pool_width: list[int] | None = None,
+    remaining_candidates: int | None = None,
 ) -> bool:
-    """高频报错时投递 Telegram 提醒（单渠道已自动拉黑 / 多渠道透传待人工排查）。"""
+    """高频报错时投递 Telegram 提醒（单渠道/多渠道风控移出 或 多渠道透传待人工排查）。"""
     host = _host_tag()
     url = os.environ.get("A6API_CONSOLE_URL", "https://cf.a6api.net/")
     if kind == "single_channel":
@@ -730,11 +860,27 @@ def _notify_telegram_burst(
         if len(ordered) > 5:
             ch_summary += f" 等{len(ordered)}个渠道"
         title = f"[A6API 多渠道高频报错] {model}"
-        message = (
-            f"节点: {host}\n"
-            f"近5分钟 {total_errors} 次报错涉及 {len(ordered)} 个渠道（{ch_summary}），"
-            "已原样透传未拉黑，请人工排查"
-        )
+        if blacklisted_channels:
+            ttl_min = max(1, int(round(TEMP_BLACKLIST_TTL_S / 60)))
+            ev_str = ", ".join(f"#{cid}" for cid in blacklisted_channels)
+            rem_str = f"，剩余可用候选 {remaining_candidates} 个" if remaining_candidates is not None else ""
+            skip_str = (
+                f"\n池宽保护保留: {', '.join(f'#{cid}' for cid in skipped_for_pool_width)}"
+                if skipped_for_pool_width
+                else ""
+            )
+            message = (
+                f"节点: {host}\n"
+                f"近5分钟 {total_errors} 次报错涉及 {len(ordered)} 个渠道（{ch_summary}）\n"
+                f"已风控临时移出 {ev_str}（TTL {ttl_min} 分钟{rem_str}，换池: {evict_reason or 'skipped'}）"
+                f"{skip_str}"
+            )
+        else:
+            message = (
+                f"节点: {host}\n"
+                f"近5分钟 {total_errors} 次报错涉及 {len(ordered)} 个渠道（{ch_summary}），"
+                "已原样透传未拉黑，请人工排查"
+            )
     try:
         from .._host_bridge import notify_telegram as _tg_notify
         return bool(_tg_notify(title, message, url=url))
@@ -828,12 +974,14 @@ def _evaluate_burst_remediation(
     root: Path,
     now: float,
     unavailable_path: Path | None = None,
+    channels_path: Path | None = None,
     investigator: str = "relay_alert",
 ) -> "dict[str, Any] | None":
     """旁路异常归因与即时同步优化：
     - 渠道下线/池空（单次命中）→ 立即单模型刷新 + 多账号同步优化；
     - 单渠道报错/慢速/掉缓存/涨价突发（≥2 次）→ 临时拉黑该渠道 + 立即同步优化；
-    - 多渠道或未归因突发（≥2 次）→ 不盲目全拉黑、照常提醒，同时立即触发一轮同步优化补入健康低价渠道。
+    - 多渠道突发（≥2 次）→ 单渠道累计 ≥3 次报错时，在守住剩余可用池宽下限（≥2）的前提下临时移出池子并立即换池；
+      未达熔断门槛或触及池宽下限则仅触发同步优化补入健康渠道并照常提醒。
     """
     model = _text(alert.get("model")) or ""
     if _text(alert.get("station")) != "a6api" or not model:
@@ -1043,25 +1191,96 @@ def _evaluate_burst_remediation(
             "resolved_channels": resolved_in_window,
         }
 
-    # 分支 2：多个渠道同时异常 → 不盲目全拉黑，照常提醒用户，同时立即触发一轮单模型同步优化补入健康渠道
+    # 分支 2：多个渠道同时异常 → 单渠道达熔断门槛（≥3 次）且满足剩余池宽下限（≥2）时临时风控移出并立即换池；
+    # 其余情况保留非破坏性同步优化并照常提醒用户
     state_dirty = False
-    sync_res = _sync_optimize_model(
+    circuit_plan = _select_multi_channel_circuit_evictions(
         model,
-        reason=alert_reason if is_perf_anomaly else "multi_channel_error_burst",
-        root=root,
+        channel_counts,
+        channels_path=channels_path,
+        unavailable_path=unavailable_path,
         now=now,
-        force_refresh=True,
-        rem_state=rem_state,
     )
-    if sync_res.get("ok"):
-        state_dirty = True
+    to_blacklist: list[int] = list(circuit_plan["to_blacklist"])
+    already_blacklisted: list[int] = list(circuit_plan["already_blacklisted"])
+    skipped_for_width: list[int] = list(circuit_plan["skipped_for_pool_width"])
+    remaining_candidates = circuit_plan["remaining_candidates"]
+    guard_reason = circuit_plan["guard_reason"]
+
+    blacklisted_channels: list[int] = []
+    refreshed_channels: list[int] = []
+    if to_blacklist or already_blacklisted:
+        from .. import a6api_pool_ops_channel_health as _ch_health
+
+        for cid in to_blacklist:
+            try:
+                _ch_health.record_unavailable_channel(
+                    model, cid, ttl_s=TEMP_BLACKLIST_TTL_S, path=unavailable_path, now=now,
+                )
+                blacklisted_channels.append(cid)
+            except Exception:  # noqa: BLE001 — 单条写入失败不阻断其余渠道
+                continue
+        for cid in already_blacklisted:
+            try:
+                _ch_health.record_unavailable_channel(
+                    model, cid, ttl_s=TEMP_BLACKLIST_TTL_S, path=unavailable_path, now=now,
+                )
+                refreshed_channels.append(cid)
+            except Exception:  # noqa: BLE001
+                continue
+
+    active_quarantined = blacklisted_channels + refreshed_channels
+    evicted = False
+    evict_reason = "skipped"
+    sync_res: dict[str, Any] | None = None
+    if active_quarantined:
+        from .._compat import env_get
+
+        due_cids = [
+            cid
+            for cid in active_quarantined
+            if not (
+                rem_state.get(f"evict:{model}:{cid}", 0.0) > 0
+                and 0 <= now - rem_state.get(f"evict:{model}:{cid}", 0.0) < EVICT_COOLDOWN_S
+            )
+        ]
+        if env_get("MAGPIE_A6_ROUTE_APPLY", "DOTAI_A6_ROUTE_APPLY") == "0":
+            evict_reason = "apply_disabled"
+        elif not due_cids:
+            evict_reason = "cooldown"
+        else:
+            evicted, evict_reason = _evict_channel_from_pool(model)
+            if evicted:
+                for cid in due_cids:
+                    rem_state[f"evict:{model}:{cid}"] = now
+                rem_state[f"sync_opt:{model}"] = now
+                state_dirty = True
+    else:
+        sync_res = _sync_optimize_model(
+            model,
+            reason=alert_reason if is_perf_anomaly else "multi_channel_error_burst",
+            root=root,
+            now=now,
+            force_refresh=True,
+            rem_state=rem_state,
+            channels_path=channels_path,
+        )
+        if sync_res.get("ok"):
+            state_dirty = True
 
     notify_key = f"notify:{model}"
     last_notify = rem_state.get(notify_key, 0.0)
     mac_notified = False
     notify_reason = "cooldown"
     if not (last_notify > 0 and 0 <= now - last_notify < MULTI_CHANNEL_NOTIFY_COOLDOWN_S):
-        mac_notified = _notify_multi_channel(model, channel_counts, total_attributed)
+        mac_notified = _notify_multi_channel(
+            model,
+            channel_counts,
+            total_attributed,
+            blacklisted_channels=blacklisted_channels or None,
+            skipped_for_pool_width=skipped_for_width or None,
+            remaining_candidates=remaining_candidates,
+        )
         if mac_notified:
             notify_reason = "sent"
             rem_state[notify_key] = now
@@ -1079,6 +1298,10 @@ def _evaluate_burst_remediation(
             model=model,
             total_errors=total_attributed,
             channel_counts=channel_counts,
+            evict_reason=evict_reason if active_quarantined else "",
+            blacklisted_channels=blacklisted_channels or None,
+            skipped_for_pool_width=skipped_for_width or None,
+            remaining_candidates=remaining_candidates,
         )
         if tg_notified:
             tg_reason = "sent"
@@ -1090,8 +1313,30 @@ def _evaluate_burst_remediation(
     if state_dirty:
         _write_remediation_state(root, rem_state, now=now)
 
-    return {
-        "action": "multi_channel_sync_optimized" if sync_res.get("ok") else "multi_channel_passthrough",
+    if active_quarantined:
+        return {
+            "action": "multi_channel_circuit_evicted",
+            "model": model,
+            "channels": {str(k): v for k, v in sorted(channel_counts.items())},
+            "error_count": total_attributed,
+            "ttl_s": int(TEMP_BLACKLIST_TTL_S),
+            "blacklisted_channels": blacklisted_channels,
+            "already_blacklisted_channels": refreshed_channels,
+            "skipped_for_pool_width": skipped_for_width,
+            "remaining_candidates": remaining_candidates,
+            "pool_width_guard_reason": guard_reason,
+            "evicted": evicted,
+            "evict_reason": evict_reason,
+            "notified": mac_notified or tg_notified,
+            "mac_notified": mac_notified,
+            "notify_reason": notify_reason,
+            "telegram_notified": tg_notified,
+            "telegram_reason": tg_reason,
+            "resolved_channels": resolved_in_window,
+        }
+
+    result: dict[str, Any] = {
+        "action": "multi_channel_sync_optimized" if (sync_res and sync_res.get("ok")) else "multi_channel_passthrough",
         "model": model,
         "channels": {str(k): v for k, v in sorted(channel_counts.items())},
         "error_count": total_attributed,
@@ -1103,12 +1348,18 @@ def _evaluate_burst_remediation(
         "telegram_reason": tg_reason,
         "resolved_channels": resolved_in_window,
     }
+    if skipped_for_width or guard_reason is not None:
+        result["skipped_for_pool_width"] = skipped_for_width
+        result["remaining_candidates"] = remaining_candidates
+        result["pool_width_guard_reason"] = guard_reason
+    return result
 
 
 def investigate(alert: "dict[str, Any]", *, state_dir: str | Path | None = None,
                 wait_s: float = 4.0, balance: bool = True,
                 remediate: bool = True,
                 unavailable_path: str | Path | None = None,
+                channels_path: str | Path | None = None,
                 now: float | None = None,
                 investigator: str = "relay_alert") -> "dict[str, Any]":
     """对单条告警做定向调查并落一行结论（幂等：同一 alert_id 重复调用会再写一行）。"""
@@ -1126,6 +1377,7 @@ def investigate(alert: "dict[str, Any]", *, state_dir: str | Path | None = None,
             root=root,
             now=stamp,
             unavailable_path=Path(unavailable_path) if unavailable_path is not None else None,
+            channels_path=Path(channels_path) if channels_path is not None else None,
             investigator=investigator,
         )
         if remediate
@@ -1611,7 +1863,7 @@ def drain(*, state_dir: str | Path | None = None, max_jobs: int = DEFAULT_DRAIN_
             continue
         investigate(
             alert, state_dir=root, wait_s=wait_s, balance=balance,
-            unavailable_path=unavailable_path, now=stamp,
+            unavailable_path=unavailable_path, channels_path=channels_path, now=stamp,
             investigator="drain",
         )
         processed += 1
