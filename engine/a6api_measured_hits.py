@@ -275,7 +275,7 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
                                 "model_scope": "channel" if cid else "no_channel",
                                 "events": 0, "prompt_tokens": 0,
                                 "cache_read_tokens": 0, "missing_cache_read": 0,
-                                "_w_prompt": 0.0, "_w_cache_read": 0.0})
+                                "_w_prompt": 0.0, "_w_cache_read": 0.0, "_latest_ts": 0.0})
         weight = (
             0.5 ** (max(0.0, now_ts - when) / half_life)
             if (now_ts is not None and when is not None and half_life is not None)
@@ -286,16 +286,20 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
         group["cache_read_tokens"] += cache_read
         group["_w_prompt"] += prompt * weight
         group["_w_cache_read"] += cache_read * weight
+        if when is not None and when > group["_latest_ts"]:
+            group["_latest_ts"] = float(when)
         if missing_cache_read:
             group["missing_cache_read"] += 1
     groups: list[dict] = []
     hits: dict[str, dict[int, float]] = {}
     missing: dict[str, dict[int, float]] = {}
+    latest_ts: dict[str, float] = {}
     for key in sorted(agg):
         group = agg[key]
         prompt = group["prompt_tokens"]
         w_prompt = group.pop("_w_prompt", 0.0)
         w_cache_read = group.pop("_w_cache_read", 0.0)
+        g_latest = group.pop("_latest_ts", 0.0)
         hit: float | None = None
         why: str | None = None
         if group["events"] < min_events:
@@ -310,9 +314,11 @@ def measured_hit_evidence(events, *, models=None, station: str = MEASURED_HIT_ST
         groups.append(group)
         if hit is not None:
             hits.setdefault(group["model"], {})[group["channel_id"]] = hit
+            if group["channel_id"] > 0 and g_latest > 0 and g_latest > latest_ts.get(group["model"], 0.0):
+                latest_ts[group["model"]] = g_latest
         if group["events"] >= min_events:
             missing.setdefault(group["model"], {})[group["channel_id"]] = group["missing_rate"]
-    return {"hits": hits, "missing": missing, "groups": groups, "skipped": skipped,
+    return {"hits": hits, "missing": missing, "latest_ts": latest_ts, "groups": groups, "skipped": skipped,
             "min_events": int(min_events), "protocol": protocol, "station": station,
             "window_s": window, "since_ts": since_ts, "now_ts": now_ts}
 

@@ -455,25 +455,158 @@ def _eligible_snapshot_channel_ids(
     model: str,
     *,
     channels_path: Path | None = None,
+    include_peer_measured: bool = True,
+    now: float | None = None,
 ) -> set[int]:
-    """从 `a6api.channels.json` 提取该模型当前未禁用、未下架、未冷却的可用候选渠道 ID 集合。"""
+    """从 `a6api.channels.json` 提取该模型真正可进池的健康候选集合（含他机实测缓存坍缩与 rank_candidates 同源过滤）。"""
+    from .. import peer_sync as _peer_sync
+
+    mh = None
+    if include_peer_measured:
+        local_rep: dict[str, Any] | None = None
+        try:
+            from .. import a6api_measured_hits as _mh_mod
+            rep = _mh_mod.load_measured_hits([model], now=now)
+            if isinstance(rep, dict) and isinstance(rep.get("hits"), dict):
+                local_rep = rep
+        except Exception:  # noqa: BLE001
+            local_rep = None
+        p_hits: dict[str, dict[int, float]] = {}
+        try:
+            raw_p = _peer_sync.peer_measured_hits([model], now=now)
+            if isinstance(raw_p, dict) and isinstance(raw_p.get(model), dict):
+                p_hits = {model: dict(raw_p[model])}
+        except Exception:  # noqa: BLE001
+            p_hits = {}
+        if local_rep is not None:
+            merged = dict(local_rep)
+            hits_copy = {m: dict(cmap) for m, cmap in local_rep["hits"].items() if isinstance(cmap, dict)}
+            if model in p_hits:
+                dst = hits_copy.setdefault(model, {})
+                for cid, val in p_hits[model].items():
+                    dst.setdefault(cid, val)
+            merged["hits"] = hits_copy
+            mh = merged
+        elif p_hits:
+            mh = {"hits": p_hits, "missing": {}, "groups": [], "skipped": {}, "min_events": 1}
+    return _peer_sync.eligible_channel_ids_from_rows(
+        _load_channels_snapshot(channels_path), model, measured_hit=mh,
+    )
+
+
+def _local_soft_excluded_ids(model: str, *, now: float) -> set[int]:
+    """汇聚本机新鲜软排除集合（soft_deny / slow_denied / overcharge_denied）。"""
+    out: set[int] = set()
+    try:
+        from .. import a6api_pool_ops_channel_health as _ch_health
+        _, l_soft = _ch_health.channel_local_failure_signals(model, now=now, include_peer=False)
+        out.update(l_soft)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from .. import a6api_recent_perf as _rp
+        perf = _rp.load_recent_perf(now=now)
+        out.update(_rp.slow_channels_for(perf, model))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from . import a6api_route_pin as _rpin
+        over_map = _rpin.overcharge_denied_by_model([model])
+        out.update(over_map.get(model) or set())
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _guarded_peer_soft_excluded_ids(
+    model: str,
+    *,
+    eligible_ids: set[int],
+    already_excluded: set[int],
+    now: float,
+) -> set[int]:
+    """按与 `resolve_peer_guarded_exclusions` 完全同源的优先级（overcharge → slow → soft）做池宽护栏合入他机软排除。"""
+    if not eligible_ids:
+        return set()
+    budget = set(already_excluded)
+    accepted: set[int] = set()
+    try:
+        from .. import peer_sync as _peer_sync
+        _, _, p_soft = _peer_sync.peer_channel_health(model, now=now)
+        p_slow, p_over, _ = _peer_sync.peer_recent_perf(model, now=now)
+        for peer_set, weight in ((p_over, 4), (p_slow, 3), (p_soft, 2)):
+            if not peer_set:
+                continue
+            picked = _peer_sync.select_pool_safe_peer_denies(
+                {cid: {"expires_at": 0.0, "errors": weight} for cid in peer_set},
+                eligible_ids=eligible_ids,
+                local_denied=budget,
+            )
+            accepted |= picked
+            budget |= picked
+    except Exception:  # noqa: BLE001
+        pass
+    return accepted
+
+
+def _peer_soft_excluded_ids(
+    model: str,
+    *,
+    now: float,
+    eligible_ids: set[int] | None = None,
+    already_excluded: set[int] | None = None,
+) -> set[int]:
+    """汇聚本机软排除 + 经池宽护栏筛选的他机软排除，供生产态池宽预算与防回声共用。"""
+    local_soft = _local_soft_excluded_ids(model, now=now)
+    if eligible_ids is None:
+        return local_soft
+    base = set(already_excluded or ()) | local_soft
+    return local_soft | _guarded_peer_soft_excluded_ids(
+        model, eligible_ids=eligible_ids, already_excluded=base, now=now,
+    )
+
+
+def _can_safely_blacklist_channel(
+    model: str,
+    cid: int,
+    *,
+    channels_path: Path | None,
+    unavailable_path: Path | None,
+    now: float,
+    min_remaining_width: int = MULTI_CHANNEL_MIN_REMAINING_WIDTH,
+) -> tuple[bool, str | None]:
+    """生产态（`unavailable_path is None`）单渠道写临时拉黑前的统一池宽护栏（空快照 fail-closed + 剩余 ≥ 2）。"""
+    if unavailable_path is not None:
+        return True, None
     from .. import a6api_pool_ops_channel_health as _ch_health
 
-    eligible: set[int] = set()
-    for row in _load_channels_snapshot(channels_path):
-        if row.get("model_name") != model:
-            continue
-        cid = _valid_channel_id(row.get("channel_id"))
-        if cid is None:
-            continue
-        if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
-            continue
-        if row.get("listing_availability", 1) not in (1, True):
-            continue
-        if _ch_health.is_circuit_blocked(row):
-            continue
-        eligible.add(cid)
-    return eligible
+    local_unavail = _ch_health.load_unavailable_channels(model, path=None, now=now, include_peer=False)
+    if cid in local_unavail:
+        return True, None
+    eligible_ids = _eligible_snapshot_channel_ids(
+        model, channels_path=channels_path, include_peer_measured=True, now=now,
+    )
+    if not eligible_ids:
+        return False, "snapshot_unavailable"
+    local_soft = _local_soft_excluded_ids(model, now=now)
+    effective_deny = _ch_health.channel_deny_channels(
+        model, now=now, eligible_ids=eligible_ids, extra_excluded=local_soft,
+    )
+    peer_soft = _guarded_peer_soft_excluded_ids(
+        model, eligible_ids=eligible_ids, already_excluded=effective_deny | local_soft, now=now,
+    )
+    soft_excl = local_soft | peer_soft
+    all_unavail = _ch_health.load_unavailable_channels(model, path=None, now=now, include_peer=True)
+    # 若该渠道已在对端拉黑且本机已生效（经硬风控采纳或本机/对端软排除覆盖），绝不回声复播
+    effective_all = effective_deny | soft_excl
+    if cid in ((all_unavail - local_unavail) & effective_all):
+        return False, "peer_already_blacklisted"
+    remaining = set(eligible_ids) - effective_all
+    if cid in remaining and len(remaining) - 1 < min_remaining_width:
+        return False, "min_pool_width_reached"
+    if cid not in remaining and len(remaining) < min_remaining_width:
+        return False, "min_pool_width_reached"
+    return True, None
 
 
 def _select_multi_channel_circuit_evictions(
@@ -507,30 +640,54 @@ def _select_multi_channel_circuit_evictions(
 
     from .. import a6api_pool_ops_channel_health as _ch_health
 
-    already_unavail = _ch_health.load_unavailable_channels(model, path=unavailable_path, now=now)
-    already_denied = (
-        set(already_unavail)
-        if unavailable_path is not None
-        else (_ch_health.channel_deny_channels(model, now=now) | set(already_unavail))
+    # 严格区分本机拉黑与他机拉黑：绝不把他机条目当本机 already_blacklisted 复播续命（防无限 TTL 回声环）
+    local_unavail = _ch_health.load_unavailable_channels(
+        model, path=unavailable_path, now=now, include_peer=False,
     )
-    eligible_ids = _eligible_snapshot_channel_ids(model, channels_path=channels_path)
+    all_unavail = _ch_health.load_unavailable_channels(
+        model, path=unavailable_path, now=now, include_peer=(unavailable_path is None),
+    )
+    eligible_ids = _eligible_snapshot_channel_ids(
+        model, channels_path=channels_path, include_peer_measured=(unavailable_path is None), now=now,
+    )
     if not eligible_ids:
         return {
             "to_blacklist": [],
-            "already_blacklisted": [cid for cid, _ in tripped if cid in already_unavail],
-            "skipped_for_pool_width": [cid for cid, _ in tripped if cid not in already_unavail],
+            "already_blacklisted": [cid for cid, _ in tripped if cid in local_unavail],
+            "peer_already_blacklisted": [],
+            "skipped_for_pool_width": [cid for cid, _ in tripped if cid not in local_unavail],
             "remaining_candidates": 0,
             "guard_reason": "snapshot_unavailable",
         }
+    if unavailable_path is not None:
+        effective_deny = set(local_unavail)
+        soft_excl: set[int] = set()
+    else:
+        local_soft = _local_soft_excluded_ids(model, now=now)
+        effective_deny = _ch_health.channel_deny_channels(
+            model, now=now, eligible_ids=eligible_ids, extra_excluded=local_soft,
+        )
+        soft_excl = local_soft | _guarded_peer_soft_excluded_ids(
+            model, eligible_ids=eligible_ids, already_excluded=effective_deny | local_soft, now=now,
+        )
+    # 仅将已被本机实际排除（经池宽护栏采纳或软排除覆盖）的对端拉黑计入 peer_only_unavail，
+    # 既不把未采纳条目误报为已生效，也不在 unavailable 与 soft_excl 重叠时回声复播
+    already_denied = effective_deny | soft_excl
+    peer_only_unavail = (all_unavail - local_unavail) & already_denied
 
     remaining = set(eligible_ids) - already_denied
     to_blacklist: list[int] = []
     already_blacklisted: list[int] = []
+    peer_already_blacklisted: list[int] = []
     skipped_for_width: list[int] = []
 
     for cid, _cnt in tripped:
-        if cid in already_unavail:
+        if cid in local_unavail:
             already_blacklisted.append(cid)
+            continue
+        if cid in peer_only_unavail:
+            # 已被他机风控并在本机生效，无需复播回声，直接跳过写入
+            peer_already_blacklisted.append(cid)
             continue
         if cid in remaining:
             if len(remaining) - 1 >= min_remaining_width:
@@ -548,6 +705,7 @@ def _select_multi_channel_circuit_evictions(
     return {
         "to_blacklist": to_blacklist,
         "already_blacklisted": already_blacklisted,
+        "peer_already_blacklisted": peer_already_blacklisted,
         "skipped_for_pool_width": skipped_for_width,
         "remaining_candidates": len(remaining),
         "guard_reason": "min_pool_width_reached" if skipped_for_width else None,
@@ -702,6 +860,11 @@ def _sync_optimize_model(
     opt_key = f"sync_opt:{model}"
     cooldown_s = _sync_opt_cooldown_s()
     last_opt = state.get(opt_key, 0.0)
+    try:
+        from .. import peer_sync as _peer_sync
+        last_opt = max(last_opt, _peer_sync.peer_remediation_stamp(opt_key, now=now))
+    except Exception:  # noqa: BLE001
+        pass
     if last_opt > 0 and 0 <= now - last_opt < cooldown_s:
         return {
             "ok": False,
@@ -750,6 +913,11 @@ def _sync_optimize_model(
         state[opt_key] = now
         if own_state:
             _write_remediation_state(root, state, now=now)
+        try:
+            from .. import peer_sync as _peer_sync
+            _peer_sync.publish_remediation_stamp(opt_key, stamp=now, now=now)
+        except Exception:  # noqa: BLE001
+            pass
 
     summary = ",".join(f"{k}={v}" for k, v in account_results.items())
     return {
@@ -1006,14 +1174,19 @@ def _evaluate_burst_remediation(
         )
         blacklisted = False
         if bad_cid is not None:
-            try:
-                from .. import a6api_pool_ops_channel_health as _ch_health
-                _ch_health.record_unavailable_channel(
-                    model, bad_cid, ttl_s=TEMP_BLACKLIST_TTL_S, path=unavailable_path, now=now,
-                )
-                blacklisted = True
-            except Exception:  # noqa: BLE001
-                blacklisted = False
+            can_bl, _bl_guard = _can_safely_blacklist_channel(
+                model, bad_cid, channels_path=channels_path, unavailable_path=unavailable_path, now=now,
+            )
+            if can_bl:
+                try:
+                    from .. import a6api_pool_ops_channel_health as _ch_health
+                    _ch_health.record_unavailable_channel(
+                        model, bad_cid, ttl_s=TEMP_BLACKLIST_TTL_S, path=unavailable_path, now=now,
+                        reason="channel_offline", errors=1,
+                    )
+                    blacklisted = True
+                except Exception:  # noqa: BLE001
+                    blacklisted = False
         sync_res = _sync_optimize_model(
             model,
             reason="channel_offline_or_pool_empty",
@@ -1021,6 +1194,7 @@ def _evaluate_burst_remediation(
             now=now,
             force_refresh=True,
             rem_state=rem_state,
+            channels_path=channels_path,
         )
         _write_remediation_state(root, rem_state, now=now)
         return {
@@ -1105,6 +1279,7 @@ def _evaluate_burst_remediation(
             now=now,
             force_refresh=True,
             rem_state=rem_state,
+            channels_path=channels_path,
         )
         _write_remediation_state(root, rem_state, now=now)
         return {
@@ -1119,27 +1294,116 @@ def _evaluate_burst_remediation(
             "sync_optimize": sync_res,
         }
 
-    # 分支 1：仅唯一 1 个渠道异常 → 临时拉黑并立刻单模型刷新 + 多账号同步优化
+    # 分支 1：仅唯一 1 个渠道异常 → 检查他机去重与剩余池宽护栏（≥2）后临时拉黑并立刻单模型刷新 + 多账号同步优化
     if len(channel_counts) == 1:
         bad_cid = next(iter(channel_counts))
-        try:
-            from .. import a6api_pool_ops_channel_health as _ch_health
-            _ch_health.record_unavailable_channel(
-                model, bad_cid, ttl_s=TEMP_BLACKLIST_TTL_S, path=unavailable_path, now=now,
+        from .. import a6api_pool_ops_channel_health as _ch_health
+
+        local_unavail = _ch_health.load_unavailable_channels(
+            model, path=unavailable_path, now=now, include_peer=False,
+        )
+        all_unavail = _ch_health.load_unavailable_channels(
+            model, path=unavailable_path, now=now, include_peer=(unavailable_path is None),
+        )
+        eligible_ids = _eligible_snapshot_channel_ids(
+            model, channels_path=channels_path, include_peer_measured=(unavailable_path is None), now=now,
+        )
+        # 生产路径（unavailable_path is None）或显式指定 channels_path 时强制空快照 fail-closed；
+        # 仅保留无快照隔离单测（unavailable_path!=None 且 channels_path=None，不触碰生产/peer 分片）兼容
+        require_snapshot = (channels_path is not None) or (unavailable_path is None)
+        if not eligible_ids and require_snapshot:
+            sync_res = _sync_optimize_model(
+                model,
+                reason=alert_reason or "single_channel_snapshot_unavailable",
+                root=root,
+                now=now,
+                force_refresh=True,
+                rem_state=rem_state,
+                channels_path=channels_path,
             )
-            blacklisted = True
-        except Exception as exc:  # noqa: BLE001 — 写入失败照实记录
+            if sync_res.get("ok"):
+                _write_remediation_state(root, rem_state, now=now)
             return {
-                "action": "blacklist_error",
+                "action": "single_channel_pool_width_guarded",
                 "model": model,
                 "channel_id": bad_cid,
                 "error_count": total_attributed,
-                "reason": f"{type(exc).__name__}: {str(exc)[:160]}",
+                "blacklisted": False,
+                "remaining_candidates": 0,
+                "pool_width_guard_reason": "snapshot_unavailable",
+                "sync_optimize": sync_res,
                 "resolved_channels": resolved_in_window,
             }
+        peer_already_blocked = False
+        if eligible_ids:
+            if unavailable_path is not None:
+                effective_deny = set(local_unavail)
+                soft_excl = set()
+            else:
+                local_soft = _local_soft_excluded_ids(model, now=now)
+                effective_deny = _ch_health.channel_deny_channels(
+                    model, now=now, eligible_ids=eligible_ids, extra_excluded=local_soft,
+                )
+                soft_excl = local_soft | _guarded_peer_soft_excluded_ids(
+                    model, eligible_ids=eligible_ids, already_excluded=effective_deny | local_soft, now=now,
+                )
+            # 已被本机池宽护栏采纳或已被软排除覆盖的对端拉黑均视作已生效（杜绝未采纳绕过护栏与重叠回声续命）
+            already_denied = effective_deny | soft_excl
+            peer_already_blocked = bad_cid in ((all_unavail - local_unavail) & already_denied)
+            remaining = set(eligible_ids) - already_denied
+            if not peer_already_blocked and bad_cid not in local_unavail and (
+                (bad_cid in remaining and len(remaining) - 1 < MULTI_CHANNEL_MIN_REMAINING_WIDTH)
+                or (bad_cid not in remaining and len(remaining) < MULTI_CHANNEL_MIN_REMAINING_WIDTH)
+            ):
+                sync_res = _sync_optimize_model(
+                    model,
+                    reason=alert_reason or "single_channel_pool_width_guarded",
+                    root=root,
+                    now=now,
+                    force_refresh=True,
+                    rem_state=rem_state,
+                    channels_path=channels_path,
+                )
+                if sync_res.get("ok"):
+                    _write_remediation_state(root, rem_state, now=now)
+                return {
+                    "action": "single_channel_pool_width_guarded",
+                    "model": model,
+                    "channel_id": bad_cid,
+                    "error_count": total_attributed,
+                    "blacklisted": False,
+                    "remaining_candidates": len(remaining),
+                    "pool_width_guard_reason": "min_pool_width_reached",
+                    "sync_optimize": sync_res,
+                    "resolved_channels": resolved_in_window,
+                }
+
+        blacklisted = False
+        if not peer_already_blocked:
+            try:
+                _ch_health.record_unavailable_channel(
+                    model, bad_cid, ttl_s=TEMP_BLACKLIST_TTL_S, path=unavailable_path, now=now,
+                    reason=alert_reason or "single_channel_burst", errors=total_attributed,
+                )
+                blacklisted = True
+            except Exception as exc:  # noqa: BLE001 — 写入失败照实记录
+                return {
+                    "action": "blacklist_error",
+                    "model": model,
+                    "channel_id": bad_cid,
+                    "error_count": total_attributed,
+                    "reason": f"{type(exc).__name__}: {str(exc)[:160]}",
+                    "resolved_channels": resolved_in_window,
+                }
 
         evict_key = f"evict:{model}:{bad_cid}"
         last_evict = rem_state.get(evict_key, 0.0)
+        if unavailable_path is None:
+            try:
+                from .. import peer_sync as _peer_sync
+                last_evict = max(last_evict, _peer_sync.peer_remediation_stamp(evict_key, now=now))
+            except Exception:  # noqa: BLE001
+                pass
         evicted = False
         evict_reason = "skipped"
         state_dirty = False
@@ -1155,6 +1419,14 @@ def _evaluate_burst_remediation(
                 rem_state[evict_key] = now
                 rem_state[f"sync_opt:{model}"] = now
                 state_dirty = True
+                if unavailable_path is None:
+                    try:
+                        from .. import peer_sync as _peer_sync
+                        _peer_sync.publish_remediation_stamps(
+                            {evict_key: now, f"sync_opt:{model}": now}, now=now,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
 
         tg_key = f"tg_single:{model}:{bad_cid}"
         last_tg = rem_state.get(tg_key, 0.0)
@@ -1203,6 +1475,7 @@ def _evaluate_burst_remediation(
     )
     to_blacklist: list[int] = list(circuit_plan["to_blacklist"])
     already_blacklisted: list[int] = list(circuit_plan["already_blacklisted"])
+    peer_already_blacklisted: list[int] = list(circuit_plan.get("peer_already_blacklisted") or [])
     skipped_for_width: list[int] = list(circuit_plan["skipped_for_pool_width"])
     remaining_candidates = circuit_plan["remaining_candidates"]
     guard_reason = circuit_plan["guard_reason"]
@@ -1216,6 +1489,7 @@ def _evaluate_burst_remediation(
             try:
                 _ch_health.record_unavailable_channel(
                     model, cid, ttl_s=TEMP_BLACKLIST_TTL_S, path=unavailable_path, now=now,
+                    reason="multi_channel_circuit", errors=int(channel_counts.get(cid, 0)),
                 )
                 blacklisted_channels.append(cid)
             except Exception:  # noqa: BLE001 — 单条写入失败不阻断其余渠道
@@ -1224,6 +1498,7 @@ def _evaluate_burst_remediation(
             try:
                 _ch_health.record_unavailable_channel(
                     model, cid, ttl_s=TEMP_BLACKLIST_TTL_S, path=unavailable_path, now=now,
+                    reason="multi_channel_circuit", errors=int(channel_counts.get(cid, 0)),
                 )
                 refreshed_channels.append(cid)
             except Exception:  # noqa: BLE001
@@ -1236,14 +1511,18 @@ def _evaluate_burst_remediation(
     if active_quarantined:
         from .._compat import env_get
 
-        due_cids = [
-            cid
-            for cid in active_quarantined
-            if not (
-                rem_state.get(f"evict:{model}:{cid}", 0.0) > 0
-                and 0 <= now - rem_state.get(f"evict:{model}:{cid}", 0.0) < EVICT_COOLDOWN_S
-            )
-        ]
+        due_cids = []
+        for cid in active_quarantined:
+            ev_key = f"evict:{model}:{cid}"
+            last_ev = rem_state.get(ev_key, 0.0)
+            if unavailable_path is None:
+                try:
+                    from .. import peer_sync as _peer_sync
+                    last_ev = max(last_ev, _peer_sync.peer_remediation_stamp(ev_key, now=now))
+                except Exception:  # noqa: BLE001
+                    pass
+            if not (last_ev > 0 and 0 <= now - last_ev < EVICT_COOLDOWN_S):
+                due_cids.append(cid)
         if env_get("MAGPIE_A6_ROUTE_APPLY", "DOTAI_A6_ROUTE_APPLY") == "0":
             evict_reason = "apply_disabled"
         elif not due_cids:
@@ -1255,6 +1534,14 @@ def _evaluate_burst_remediation(
                     rem_state[f"evict:{model}:{cid}"] = now
                 rem_state[f"sync_opt:{model}"] = now
                 state_dirty = True
+                if unavailable_path is None:
+                    try:
+                        from .. import peer_sync as _peer_sync
+                        batch = {f"evict:{model}:{cid}": now for cid in due_cids}
+                        batch[f"sync_opt:{model}"] = now
+                        _peer_sync.publish_remediation_stamps(batch, now=now)
+                    except Exception:  # noqa: BLE001
+                        pass
     else:
         sync_res = _sync_optimize_model(
             model,
@@ -1352,6 +1639,8 @@ def _evaluate_burst_remediation(
         result["skipped_for_pool_width"] = skipped_for_width
         result["remaining_candidates"] = remaining_candidates
         result["pool_width_guard_reason"] = guard_reason
+    if peer_already_blacklisted:
+        result["peer_already_blacklisted"] = peer_already_blacklisted
     return result
 
 
@@ -1890,17 +2179,26 @@ def drain(*, state_dir: str | Path | None = None, max_jobs: int = DEFAULT_DRAIN_
             unavail = Path(unavailable_path) if unavailable_path is not None else None
             attempted = 0
             for model, items in by_model.items():
-                # 极端涨价（≥2× 快照标价）先临时拉黑再刷新换池
+                # 极端涨价（≥2× 快照标价）先临时拉黑再刷新换池（生产态严格受剩余池宽护栏保护）
+                ch_path_obj = Path(channels_path) if channels_path is not None else None
                 for item in items:
                     if item.get("blacklist") and _valid_channel_id(item.get("channel_id")):
+                        item_cid = int(item["channel_id"])
+                        can_bl, _bl_guard = _can_safely_blacklist_channel(
+                            model, item_cid, channels_path=ch_path_obj, unavailable_path=unavail, now=stamp,
+                        )
+                        if not can_bl:
+                            continue
                         try:
                             from .. import a6api_pool_ops_channel_health as _ch_health
                             _ch_health.record_unavailable_channel(
                                 model,
-                                int(item["channel_id"]),
+                                item_cid,
                                 ttl_s=TEMP_BLACKLIST_TTL_S,
                                 path=unavail,
                                 now=stamp,
+                                reason=str(item.get("kind") or "price_spike"),
+                                errors=int(item.get("samples") or 1),
                             )
                         except Exception:  # noqa: BLE001
                             pass

@@ -335,6 +335,7 @@ def record_write(
         status=status,
         retry_after_s=retry_after_s,
         account_id=_effective_account_id(account_id),
+        sync_peer=(state_dir is None),
     )
 
 
@@ -352,6 +353,7 @@ def write_gate(
         emergency=emergency,
         state_dir=state_dir if state_dir is not None else _apply_state_dir(),
         account_id=_effective_account_id(account_id),
+        sync_peer=(state_dir is None),
     )
 
 
@@ -1194,11 +1196,9 @@ def recent_perf_evidence() -> dict:
 
 def recent_multipliers_by_model(models: list[str], *,
                                 now: float | None = None,
-                                evidence: dict | None = None) -> dict[str, dict[int, float]]:
-    """本机近窗实测 → 逐模型 `{channel_id: multiplier}`；缺证据返回空 dict（中性）。
-
-    只读本地账本快照；任何读取异常都退化为空证据（不改变平台分、不阻断写面）。
-    """
+                                evidence: dict | None = None,
+                                peer_frame: Any = None) -> dict[str, dict[int, float]]:
+    """本机与他机新鲜近窗实测 → 逐模型 `{channel_id: multiplier}`；缺证据返回空 dict（中性）。"""
     if not models:
         return {}
     try:
@@ -1206,10 +1206,19 @@ def recent_multipliers_by_model(models: list[str], *,
         out: dict[str, dict[int, float]] = {}
         for model in models:
             mults = dict(_recent_perf_mod.multipliers_for(snapshot, model))
-            local_mults, _local_soft = _pool_ops_mod.channel_local_failure_signals(model)
+            local_mults, _local_soft = _pool_ops_mod.channel_local_failure_signals(model, frame=peer_frame)
             for cid, lmult in local_mults.items():
                 if lmult > mults.get(cid, 1.0):
                     mults[cid] = lmult
+            if evidence is None or peer_frame is not None:
+                try:
+                    from .. import peer_sync as _peer_sync
+                    _, _, p_mults = _peer_sync.peer_recent_perf(model, now=now, frame=peer_frame)
+                    for cid, pmult in p_mults.items():
+                        if pmult > mults.get(cid, 1.0):
+                            mults[cid] = pmult
+                except Exception:  # noqa: BLE001
+                    pass
             # 全 1.0 = 中性：不进入缓存键，避免无谓禁用共享 score cache。
             if any(value > 1.0 for value in mults.values()):
                 out[model] = mults
@@ -1236,25 +1245,177 @@ def _verdicts_snapshot() -> dict:
 
 
 def overcharge_denied_by_model(models: list[str], *,
-                               verdicts: dict | None = None) -> dict[str, set[int]]:
-    """verdicts → 逐模型「对比挂牌超收」软排除集合（不写平台永久 block）。"""
+                               verdicts: dict | None = None,
+                               peer_frame: Any = None,
+                               eligible_ids_by_model: dict[str, set[int]] | None = None,
+                               excluded_by_model: dict[str, set[int]] | None = None) -> dict[str, set[int]]:
+    """verdicts → 逐模型「对比挂牌超收」软排除集合（他机软排除受剩余池宽 ≥2 护栏约束）。"""
     snapshot = _verdicts_snapshot() if verdicts is None else verdicts
-    return {
-        model: overcharge_channels(snapshot, model)
-        for model in models
-    }
+    out: dict[str, set[int]] = {}
+    for model in models:
+        denied = set(overcharge_channels(snapshot, model))
+        if (verdicts is None or peer_frame is not None) and eligible_ids_by_model is not None:
+            try:
+                from .. import peer_sync as _peer_sync
+                _, p_over, _ = _peer_sync.peer_recent_perf(model, frame=peer_frame)
+                if p_over:
+                    elig = eligible_ids_by_model.get(model)
+                    base_excl = set(denied) | set((excluded_by_model or {}).get(model) or ())
+                    denied.update(
+                        _peer_sync.select_pool_safe_peer_denies(
+                            {cid: {"expires_at": 0.0, "errors": 4} for cid in p_over},
+                            eligible_ids=elig,
+                            local_denied=base_excl,
+                        )
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        out[model] = denied
+    return out
 
 
 def slow_denied_by_model(models: list[str], *,
-                         evidence: dict | None = None) -> dict[str, set[int]]:
-    """近窗绝对慢渠道（中位 ≥30s、样本≥8）→ 逐模型硬剔集合；全慢时为空（防零池）。"""
+                         evidence: dict | None = None,
+                         peer_frame: Any = None,
+                         eligible_ids_by_model: dict[str, set[int]] | None = None,
+                         excluded_by_model: dict[str, set[int]] | None = None) -> dict[str, set[int]]:
+    """近窗绝对慢渠道（中位 ≥30s、样本≥8）→ 逐模型软剔集合（他机软排除受剩余池宽 ≥2 护栏约束）。"""
     if not models:
         return {}
     snapshot = recent_perf_evidence() if evidence is None else evidence
-    return {
-        model: _recent_perf_mod.slow_channels_for(snapshot, model)
-        for model in models
-    }
+    out: dict[str, set[int]] = {}
+    for model in models:
+        slow = set(_recent_perf_mod.slow_channels_for(snapshot, model))
+        if (evidence is None or peer_frame is not None) and eligible_ids_by_model is not None:
+            try:
+                from .. import peer_sync as _peer_sync
+                p_slow, _, _ = _peer_sync.peer_recent_perf(model, frame=peer_frame)
+                if p_slow:
+                    elig = eligible_ids_by_model.get(model)
+                    base_excl = set(slow) | set((excluded_by_model or {}).get(model) or ())
+                    slow.update(
+                        _peer_sync.select_pool_safe_peer_denies(
+                            {cid: {"expires_at": 0.0, "errors": 3} for cid in p_slow},
+                            eligible_ids=elig,
+                            local_denied=base_excl,
+                        )
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        out[model] = slow
+    return out
+
+
+def merge_peer_measured_hits(measured: Any, models: list[str], *, peer_frame: Any = None) -> Any:
+    """将他机新鲜实测缓存命中率补齐到本机 `measured`（本机已有实测的渠道优先保留本机值）。"""
+    try:
+        from .. import peer_sync as _peer_sync
+        p_hits = _peer_sync.peer_measured_hits(models, frame=peer_frame)
+    except Exception:  # noqa: BLE001
+        return measured
+    if not p_hits:
+        return measured
+    if isinstance(measured, dict) and isinstance(measured.get("hits"), dict):
+        merged = dict(measured)
+        hits_copy = {m: dict(cmap) for m, cmap in measured["hits"].items() if isinstance(cmap, dict)}
+        for m, cmap in p_hits.items():
+            dst = hits_copy.setdefault(m, {})
+            for cid, val in cmap.items():
+                dst.setdefault(cid, val)
+        merged["hits"] = hits_copy
+        return merged
+    if measured is None:
+        return {"hits": p_hits, "missing": {}, "groups": 0, "skipped": 0, "min_events": 1}
+    return measured
+
+
+def resolve_peer_guarded_exclusions(
+    rows: list[dict],
+    models: list[str],
+    *,
+    perf_evidence: dict | None = None,
+    verdicts: dict | None = None,
+    measured_hit: Any = None,
+    peer_frame: Any = None,
+) -> tuple[dict[str, set[int]], dict[str, set[int]], dict[str, set[int]], dict[str, set[int]]]:
+    """统一硬/软/超收/慢速排除预算（先齐算全部本机排除，再按优先级消费他机条目，严格保剩余池宽 ≥ 2）。
+
+    返回 `(hard_denied, overcharge_denied, slow_denied, local_soft_denied)`。
+    """
+    from .. import peer_sync as _peer_sync
+
+    frame = peer_frame if peer_frame is not None else _peer_sync.load_peer_frame()
+    v_snap = _verdicts_snapshot() if verdicts is None else verdicts
+    p_ev = recent_perf_evidence() if perf_evidence is None else perf_evidence
+
+    hard_out: dict[str, set[int]] = {}
+    over_out: dict[str, set[int]] = {}
+    slow_out: dict[str, set[int]] = {}
+    soft_out: dict[str, set[int]] = {}
+
+    for m in models:
+        elig = _peer_sync.eligible_channel_ids_from_rows(rows, m, measured_hit=measured_hit)
+        local_hard = set(_pool_ops_mod.channel_deny_channels(m, include_peer=False, frame=frame))
+        local_over = set(overcharge_channels(v_snap, m))
+        local_slow = set(_recent_perf_mod.slow_channels_for(p_ev, m))
+        _, local_soft = _pool_ops_mod.channel_local_failure_signals(m, include_peer=False, frame=frame)
+        local_soft = set(local_soft)
+
+        # 统一本机排除底座：确保任何他机硬/超收/慢/软排除都不可能与本机其余排除联合打穿池宽 < 2
+        budget_excluded = local_hard | local_over | local_slow | local_soft
+
+        # Priority 1: 他机硬风控（unavailable + channel_health.deny）
+        hard_m = set(
+            _pool_ops_mod.channel_deny_channels(
+                m,
+                eligible_ids=elig,
+                extra_excluded=budget_excluded,
+                frame=frame,
+            )
+        )
+        budget_excluded |= hard_m
+
+        # Priority 2: 他机超收
+        try:
+            p_slow, p_over, _ = _peer_sync.peer_recent_perf(m, frame=frame)
+        except Exception:  # noqa: BLE001 — 损坏 peer 分片永不阻断 plan/apply 主流程
+            p_slow, p_over = set(), set()
+        over_m = set(local_over)
+        if p_over:
+            acc_over = _peer_sync.select_pool_safe_peer_denies(
+                {cid: {"expires_at": 0.0, "errors": 4} for cid in p_over},
+                eligible_ids=elig,
+                local_denied=budget_excluded,
+            )
+            over_m |= acc_over
+            budget_excluded |= acc_over
+
+        # Priority 3: 他机绝对慢
+        slow_m = set(local_slow)
+        if p_slow:
+            acc_slow = _peer_sync.select_pool_safe_peer_denies(
+                {cid: {"expires_at": 0.0, "errors": 3} for cid in p_slow},
+                eligible_ids=elig,
+                local_denied=budget_excluded,
+            )
+            slow_m |= acc_slow
+            budget_excluded |= acc_slow
+
+        # Priority 4: 他机 channel_health.soft_deny
+        _, soft_m = _pool_ops_mod.channel_local_failure_signals(
+            m,
+            eligible_ids=elig,
+            already_excluded=budget_excluded,
+            frame=frame,
+        )
+        soft_m = set(soft_m)
+
+        hard_out[m] = hard_m
+        over_out[m] = over_m
+        slow_out[m] = slow_m
+        soft_out[m] = soft_m
+
+    return hard_out, over_out, slow_out, soft_out
 
 
 def member_targets(rows: list[dict], models: list[str], *,
@@ -1268,19 +1429,51 @@ def member_targets(rows: list[dict], models: list[str], *,
                    slow_denied_by_model: dict[str, set[int]] | None = None,
                    cost_bleed_by_model: dict[str, set[int]] | None = None,
                    in_pool_sched_by_model: dict[str, set[int]] | None = None,
+                   hard_denied_by_model: dict[str, set[int]] | None = None,
+                   soft_denied_by_model: dict[str, set[int]] | None = None,
+                   peer_frame: Any = None,
                    ) -> dict[str, dict]:
     overcharge_map = overcharge_denied_by_model or {}
     slow_map = slow_denied_by_model or {}
     bleed_map = cost_bleed_by_model or {}
+    from .. import peer_sync as _peer_sync
+    frame = peer_frame if peer_frame is not None else _peer_sync.load_peer_frame()
+    eligible_cache: dict[str, set[int]] = {}
+
+    def _eligible_for(model: str) -> set[int]:
+        if model not in eligible_cache:
+            eligible_cache[model] = _peer_sync.eligible_channel_ids_from_rows(rows, model, measured_hit=measured_hit)
+        return eligible_cache[model]
+
     def _slow_for(model: str) -> set[int]:
         return set(slow_map.get(model) or ())
 
     def deny_fn(model: str) -> set[int]:
-        # 请求路径硬证据（channel-health）才进 hard_unhealthy；超收/绝对慢是软排除。
-        return set(_pool_ops_mod.channel_deny_channels(model))
+        if hard_denied_by_model is not None and model in hard_denied_by_model:
+            return set(hard_denied_by_model[model])
+        # 未预计算时仍把本机全部软排除纳入 extra_excluded，防单调 member_targets 联合打穿池宽
+        _, l_soft = _pool_ops_mod.channel_local_failure_signals(model, include_peer=False, frame=frame)
+        extra = set(overcharge_map.get(model) or ()) | _slow_for(model) | set(l_soft)
+        return set(
+            _pool_ops_mod.channel_deny_channels(
+                model,
+                eligible_ids=_eligible_for(model),
+                extra_excluded=extra,
+                frame=frame,
+            )
+        )
 
     def soft_for(model: str) -> set[int]:
-        _lm, local_soft = _pool_ops_mod.channel_local_failure_signals(model)
+        if soft_denied_by_model is not None and model in soft_denied_by_model:
+            return set(overcharge_map.get(model) or ()) | _slow_for(model) | set(soft_denied_by_model[model])
+        elig = _eligible_for(model)
+        base_excl = deny_fn(model) | set(overcharge_map.get(model) or ()) | _slow_for(model)
+        _lm, local_soft = _pool_ops_mod.channel_local_failure_signals(
+            model,
+            eligible_ids=elig,
+            already_excluded=base_excl,
+            frame=frame,
+        )
         return set(overcharge_map.get(model) or ()) | _slow_for(model) | local_soft
     cache_enabled = (
         use_score_cache
@@ -2229,8 +2422,11 @@ def cmd_plan(args: argparse.Namespace) -> int:
         if getattr(args, "active_only", False) and not models:
             print("A6API plan（--active-only）：窗口内无活跃 A6API 模型，跳过巡检（零请求）")
             return 0
+        from .. import peer_sync as _peer_sync
+        peer_frame = _peer_sync.load_peer_frame()
         rows = load_channels(_read_channels_path(args.channels))
-        measured = _measured_for_command(args, models)
+        rows, _adopted_snaps = _peer_sync.merge_fresher_peer_channels(rows, models=models)
+        measured = merge_peer_measured_hits(_measured_for_command(args, models), models, peer_frame=peer_frame)
         peak_ctx = _current_peak_ctx()
         evaluate_pool_inputs(rows, models, denylist=None, measured_hit=measured, peak_ctx=peak_ctx)
         mtok = getattr(auth, "model_token", "") or ""
@@ -2244,16 +2440,17 @@ def cmd_plan(args: argparse.Namespace) -> int:
         for sub in subs:
             subs_by_model.setdefault(sub.get("model_name"), []).append(sub)
         # plan 与 apply 同源：先用订阅在册成员的实时 market_stats 覆盖快照，
-        # 否则 plan 展示的目标集可能不是 apply 实际写入的目标集。
+        # 并使用同一帧 peer_frame 合并他机证据与池宽护栏。
         live_rows = _pool_ops_mod.overlay_live_member_stats(rows, subs_by_model)
         suggested, display_gates = evaluate_pool_inputs(
             live_rows, models, denylist=None, measured_hit=measured, peak_ctx=peak_ctx)
         perf_evidence = recent_perf_evidence()
-        overcharge_denied = overcharge_denied_by_model(models)
-        slow_denied = slow_denied_by_model(models, evidence=perf_evidence)
+        hard_denied_by_model, overcharge_denied, slow_denied, soft_denied_by_model = resolve_peer_guarded_exclusions(
+            live_rows, models, perf_evidence=perf_evidence, measured_hit=measured, peer_frame=peer_frame,
+        )
         excluded_bleed_peers = {
             m: (
-                set(_pool_ops_mod.channel_deny_channels(m))
+                hard_denied_by_model[m]
                 | set(overcharge_denied.get(m) or ())
                 | set(slow_denied.get(m) or ())
             )
@@ -2276,11 +2473,14 @@ def cmd_plan(args: argparse.Namespace) -> int:
             live_rows, models, denylist=None, measured_hit=measured,
             peak_ctx=peak_ctx,
             recent_multipliers_by_model=recent_multipliers_by_model(
-                models, evidence=perf_evidence),
+                models, evidence=perf_evidence, peer_frame=peer_frame),
             overcharge_denied_by_model=overcharge_denied,
             slow_denied_by_model=slow_denied,
             cost_bleed_by_model=cost_bleed,
             in_pool_sched_by_model=in_pool_sched_by_model,
+            hard_denied_by_model=hard_denied_by_model,
+            soft_denied_by_model=soft_denied_by_model,
+            peer_frame=peer_frame,
         )
         allow_create = bool(getattr(args, "allow_create", False))
         quick_fix = bool(getattr(args, "force_recovery", False))

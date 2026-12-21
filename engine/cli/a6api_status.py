@@ -1576,6 +1576,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"[warn] 当日 stat 全量合计读取失败（卡片今日消耗置未知，不回落截断行求和）: {today_error}",
                     file=sys.stderr,
                 )
+    try:
+        from .. import peer_sync as _peer_sync
+        doc["peerSync"] = _peer_sync.cluster_summary()
+    except Exception:  # noqa: BLE001
+        pass
     print(json.dumps(doc, ensure_ascii=False))
     if args.write_status_snapshot:
         try:

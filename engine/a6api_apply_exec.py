@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
 import math
+from pathlib import Path
 import sys
 import time
 import urllib.error
@@ -789,7 +790,38 @@ def _run_apply_with_auth(
         token_id = rp.find_token_id(args.base, sess, uid, token_name, model_token=model_token)
     else:
         token_id = rp.find_token_id(args.base, sess, uid, token_name)
-    if seed_empty and not getattr(args, "read_only", False):
+    from . import peer_sync as _peer_sync
+    peer_frame = _peer_sync.load_peer_frame()
+    effective_acct = rp._effective_account_id(getattr(args, "account", None)) if hasattr(rp, "_effective_account_id") else getattr(args, "account", None)
+    effective_read_only = bool(getattr(args, "read_only", False))
+    if not effective_read_only and not seed_empty:
+        try:
+            higher_peer = _peer_sync.higher_version_peer(frame=peer_frame)
+            if higher_peer is not None:
+                if _peer_sync.version_gate_enforces_readonly():
+                    print(
+                        f"  ⚠ 检测到高版本活跃节点 {higher_peer['host']} "
+                        f"(algo_v{higher_peer['algo_version']} > 本机 v{_peer_sync.ALGO_VERSION})："
+                        "MAGPIE_A6_PEER_VERSION_GATE=readonly 已启用，降级只读观察",
+                        file=sys.stderr,
+                    )
+                    effective_read_only = True
+                else:
+                    print(
+                        f"  ⚠ 检测到高版本活跃节点 {higher_peer['host']} "
+                        f"(algo_v{higher_peer['algo_version']} > 本机 v{_peer_sync.ALGO_VERSION})："
+                        "建议 git pull 同步算法（默认继续运行，设 MAGPIE_A6_PEER_VERSION_GATE=readonly 可切只读）",
+                        file=sys.stderr,
+                    )
+            else:
+                drifted = _peer_sync.algo_drift_peers(frame=peer_frame)
+                if drifted:
+                    summary = ", ".join(f"{d['host']}(v{d['algo_version']}/{d['algo_digest'][:6]})" for d in drifted[:4])
+                    print(f"  ℹ 集群算法策略摘要差异: {summary}", file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if seed_empty and not effective_read_only:
         # setup 非空兜底快路径：先只拉 live 订阅判定空池；全非空时跳过账本/快照/25 模型打分，零写入秒退。
         subs = rp.fetch_subscriptions(args.base, sess, uid, token_id)
         subs_by_model: dict[str, list[dict]] = {}
@@ -810,13 +842,23 @@ def _run_apply_with_auth(
             return 0
         models = empty_models
         rows = rp.load_channels(rp._read_channels_path(args.channels))
-        measured = {"hits": {}, "missing": {}, "groups": [], "min_events": MEASURED_HIT_MIN_EVENTS}
+        local_measured = {"hits": {}, "missing": {}, "groups": [], "min_events": MEASURED_HIT_MIN_EVENTS}
+        measured = local_measured
         peak_ctx = None
         demand_window = 0
         _demand = None
     else:
         rows = rp.load_channels(rp._read_channels_path(args.channels))
-        measured = rp._measured_for_command(args, models)
+        try:
+            rows, _adopted_snaps = _peer_sync.merge_fresher_peer_channels(rows, models=models)
+        except Exception:  # noqa: BLE001
+            _adopted_snaps = {}
+        local_measured = rp._measured_for_command(args, models)
+        measured = (
+            rp.merge_peer_measured_hits(local_measured, models, peer_frame=peer_frame)
+            if hasattr(rp, "merge_peer_measured_hits")
+            else local_measured
+        )
         peak_ctx = None
         demand_window = 0 if seed_empty else int(getattr(args, "demand_window", rp.DEMAND_WINDOW_DEFAULT) or 0)
         with ThreadPoolExecutor(max_workers=2) as prefetch:
@@ -832,6 +874,12 @@ def _run_apply_with_auth(
         subs_by_model = {}
         for sub in subs:
             subs_by_model.setdefault(sub.get("model_name"), []).append(sub)
+    _local_demand = set(_demand) if _demand is not None else None
+    if _demand is not None:
+        try:
+            _demand = set(_demand) | _peer_sync.peer_hot_models(frame=peer_frame)
+        except Exception:  # noqa: BLE001
+            pass
     # 无中心多机实时叠加：先用 GET /subscriptions 返回的在册成员实时 market_stats/effective_price
     # 覆盖本机快照旧行，再算候选与目标池，避免本机旧快照误判刚变化/刚恢复的在册成员。
     live_rows = _pool_ops.overlay_live_member_stats(rows, subs_by_model)
@@ -841,11 +889,22 @@ def _run_apply_with_auth(
         live_rows, models, denylist=None, measured_hit=measured, peak_ctx=peak_ctx
     )
     perf_evidence = rp.recent_perf_evidence()
-    overcharge_denied = rp.overcharge_denied_by_model(models)
-    slow_denied = rp.slow_denied_by_model(models, evidence=perf_evidence)
+    if hasattr(rp, "resolve_peer_guarded_exclusions"):
+        hard_denied_by_model, overcharge_denied, slow_denied, soft_denied_by_model = rp.resolve_peer_guarded_exclusions(
+            live_rows, models, perf_evidence=perf_evidence, measured_hit=measured, peer_frame=peer_frame,
+        )
+    else:
+        eligible_by_model = {m: _peer_sync.eligible_channel_ids_from_rows(live_rows, m, measured_hit=measured) for m in models}
+        hard_denied_by_model = {
+            m: set(_pool_ops.channel_deny_channels(m, eligible_ids=eligible_by_model[m], frame=peer_frame))
+            for m in models
+        }
+        overcharge_denied = rp.overcharge_denied_by_model(models, peer_frame=peer_frame)
+        slow_denied = rp.slow_denied_by_model(models, evidence=perf_evidence, peer_frame=peer_frame)
+        soft_denied_by_model = None
     excluded_bleed_peers = {
         m: (
-            set(_pool_ops.channel_deny_channels(m))
+            hard_denied_by_model[m]
             | set(overcharge_denied.get(m) or ())
             | set(slow_denied.get(m) or ())
         )
@@ -864,16 +923,22 @@ def _run_apply_with_auth(
         _pool_ops.load_a6api_charge_rows(), live_rows, subs_by_model,
         excluded_peers_by_model=excluded_bleed_peers,
     )
-    targets = rp.member_targets(
-        live_rows, models, denylist=None, measured_hit=measured,
-        peak_ctx=peak_ctx,
-        recent_multipliers_by_model=rp.recent_multipliers_by_model(
-            models, evidence=perf_evidence),
-        overcharge_denied_by_model=overcharge_denied,
-        slow_denied_by_model=slow_denied,
-        cost_bleed_by_model=cost_bleed,
-        in_pool_sched_by_model=in_pool_sched_by_model,
-    )
+    recent_mults_map = rp.recent_multipliers_by_model(models, evidence=perf_evidence, peer_frame=peer_frame)
+    mt_kwargs: dict[str, Any] = {
+        "denylist": None,
+        "measured_hit": measured,
+        "peak_ctx": peak_ctx,
+        "recent_multipliers_by_model": recent_mults_map,
+        "overcharge_denied_by_model": overcharge_denied,
+        "slow_denied_by_model": slow_denied,
+        "cost_bleed_by_model": cost_bleed,
+        "in_pool_sched_by_model": in_pool_sched_by_model,
+        "peer_frame": peer_frame,
+    }
+    if soft_denied_by_model is not None:
+        mt_kwargs["hard_denied_by_model"] = hard_denied_by_model
+        mt_kwargs["soft_denied_by_model"] = soft_denied_by_model
+    targets = rp.member_targets(live_rows, models, **mt_kwargs)
     stale_by_model = rp.model_evidence_notes(rows, models)
     if stale_by_model:
         stale_summary = ", ".join(f"{m}:{note}" for m, note in sorted(stale_by_model.items()))
@@ -1011,7 +1076,38 @@ def _run_apply_with_auth(
             )
             decisions[model] = "idle_floor_ok"
         elif entry["actions"]:
-            decisions[model] = "drift"
+            # 跨机写协调：routine 模式下若同/高版本 peer 5 分钟内刚写过该模型，且无紧急配置/硬坏/劫持剔除，跳过重复写
+            peer_recent = None
+            if (
+                is_lazy
+                and not quick_fix
+                and not seed_empty
+                and not any(
+                    a.get("op") == "update_config"
+                    or (
+                        a.get("op") == "remove_member"
+                        and a.get("why") in ("price_asc_hijacker", "hard_unhealthy")
+                    )
+                    for a in (entry.get("actions") or [])
+                )
+            ):
+                try:
+                    peer_recent = _peer_sync.peer_recent_apply(
+                        model, account_id=effective_acct, frame=peer_frame,
+                    )
+                except Exception:  # noqa: BLE001
+                    peer_recent = None
+            if peer_recent is not None:
+                entry["actions"] = [
+                    a for a in (entry.get("actions") or [])
+                    if a.get("op") not in ("add_member", "remove_member")
+                ]
+                entry["reconciled"] = not any(
+                    a.get("op") in rp.ACTIONABLE_OPS for a in entry["actions"]
+                )
+                decisions[model] = f"peer_recent_apply:{peer_recent['host']}({peer_recent['age_s']}s)"
+            else:
+                decisions[model] = "drift"
         else:
             decisions[model] = "converged"
 
@@ -1028,7 +1124,7 @@ def _run_apply_with_auth(
                 if fb:
                     act["fallback_channel_ids"] = fb
 
-    if seed_empty and not getattr(args, "read_only", False):
+    if seed_empty and not effective_read_only:
         seed_work = [
             (m, plan[m]) for m in models
             if decisions.get(m) in ("seed_create_empty", "seed_add_empty")
@@ -1046,7 +1142,7 @@ def _run_apply_with_auth(
     print("公平无状态软规则模式：不拉黑、不 pin、不记仇、动态池宽（好渠道不封顶、少渠道不凑数）、Lazy 防乒乓")
     for model in models:
         entry = plan[model]
-        if getattr(args, "read_only", False):
+        if effective_read_only:
             actions = [a.get("op") for a in entry.get("actions") or []]
             print(
                 f"\n[{model}]{rp._fmt_config_override(entry)} READ-ONLY "
@@ -1078,6 +1174,7 @@ def _run_apply_with_auth(
     degraded_models: list[str] = []
     priced_members: dict[str, list[int]] = {}
     priced_views: dict[str, dict] = {}
+    written_models: set[str] = set()
 
     def emit(model: str, entry: dict, result: dict) -> None:
         status = "OK" if result["ok"] else "FAILED"
@@ -1122,6 +1219,8 @@ def _run_apply_with_auth(
                 priced_views[model] = result["pool_view"]
             if result.get("members") is not None:
                 priced_members[model] = [int(c) for c in result["members"]]
+            if int(result.get("writes") or 0) > 0 and not decisions.get(model, "").startswith("peer_recent_apply:"):
+                written_models.add(model)
 
     workers = int(getattr(args, "workers", rp.DEFAULT_APPLY_WORKERS) or rp.DEFAULT_APPLY_WORKERS)
     parallel = write_lock_held and workers > 1 and len(apply_work) > 1
@@ -1143,16 +1242,170 @@ def _run_apply_with_auth(
                 lock_writes=not write_lock_held, live_subs=subs_by_model.get(model),
             ))
     priced_models = sorted(set(priced_members) | set(priced_views))
-    if not getattr(args, "read_only", False) and priced_models:
+    if not effective_read_only and priced_models:
         rp.sync_omp_pool_prices(
             priced_models, priced_members, rows, pool_views_by_model=priced_views
         )
+    # 同步本机池维护元数据与本机一手质量证据到本机 peer 分片（绝不复播他机证据、writes==0 不刷 last_applied_at）
+    if not effective_read_only:
+        try:
+            import statistics as _stats
+
+            now_pub = time.time()
+            row_ratio_by_key: dict[tuple[str, int], float] = {}
+            for r in live_rows:
+                if not isinstance(r, dict):
+                    continue
+                rm = r.get("model_name")
+                rc = r.get("channel_id")
+                rr = _pool_ops._num(r.get("realtime_ratio_usd")) or _pool_ops._num(r.get("ratio"))
+                if isinstance(rm, str) and isinstance(rc, int) and not isinstance(rc, bool) and rr is not None and rr > 0:
+                    row_ratio_by_key[(rm, rc)] = float(rr)
+
+            pool_updates: dict[str, dict] = {}
+            eff_demand_window = float(demand_window if demand_window > 0 else rp.DEMAND_WINDOW_DEFAULT)
+            hot_horizon = now_pub + eff_demand_window
+            own_root = _peer_sync.peer_sync_dir()
+            raw_own_pm = _peer_sync._load_own_doc(own_root).get("pool_meta") if own_root is not None else None
+            own_pool_meta = raw_own_pm if isinstance(raw_own_pm, dict) else {}
+            for model in models:
+                patch: dict = {}
+                if _local_demand is not None and model in _local_demand:
+                    own_m_meta = own_pool_meta.get(model)
+                    prev_hot = _peer_sync._valid_num(own_m_meta.get("hot_until") if isinstance(own_m_meta, dict) else None) or 0.0
+                    # 仅当剩余热窗不足一半时才续写 hot_until，避免每轮微变触发 Dropbox 写盘抖动
+                    if (prev_hot - now_pub) < (eff_demand_window * 0.5):
+                        patch["hot_until"] = hot_horizon
+                if model in priced_members:
+                    m_list = list(priced_members[model])
+                    patch["members"] = m_list
+                    ratios = [row_ratio_by_key[(model, c)] for c in m_list if (model, c) in row_ratio_by_key]
+                    if ratios:
+                        patch["median_ratio"] = float(_stats.median(ratios))
+                if model in written_models:
+                    patch["last_applied_at"] = now_pub
+                if decisions.get(model):
+                    patch["decision"] = decisions[model]
+                if patch:
+                    pool_updates[model] = patch
+            if pool_updates:
+                _peer_sync.publish_pool_meta(pool_updates, account_id=effective_acct, now=now_pub)
+
+            if not seed_empty:
+                # 仅发布本机一手证据，严格透传各源文件的真实生成时间戳（杜绝把 20h 陈旧 channel-health 洗白为 0 秒龄）
+                from . import a6api_recent_perf as _rp_local
+                local_verdicts = rp._verdicts_snapshot() if hasattr(rp, "_verdicts_snapshot") else {}
+                local_overcharge = rp.overcharge_denied_by_model(models, verdicts=local_verdicts)
+
+                ch_src_ts: float | None = None
+                try:
+                    ch_doc = _pool_ops._load_channel_health_doc(_pool_ops.CHANNEL_HEALTH_PATH, max_age_s=None)
+                    if isinstance(ch_doc, dict):
+                        ch_src_ts = _pool_ops._epoch_of(
+                            ch_doc.get("generated_at") or ch_doc.get("updated_at") or ch_doc.get("observed_at")
+                        )
+                    if ch_src_ts is None and _pool_ops.CHANNEL_HEALTH_PATH.is_file():
+                        ch_src_ts = float(_pool_ops.CHANNEL_HEALTH_PATH.stat().st_mtime)
+                except Exception:  # noqa: BLE001
+                    ch_src_ts = None
+
+                cs_src_ts: float | None = None
+                verdicts_src_ts: float | None = None
+                st_dir: Path | None = None
+                try:
+                    from . import billing_events as _be_local
+                    st_dir = Path(_be_local.state_dir())
+                except Exception:  # noqa: BLE001
+                    st_dir = None
+                if st_dir is not None:
+                    try:
+                        cs_p = st_dir / _rp_local.SNAPSHOT_NAME
+                        if cs_p.is_file():
+                            cs_doc = json.loads(cs_p.read_text(encoding="utf-8"))
+                            a6_sec = ((cs_doc.get("stations") or {}).get("a6api") or {}) if isinstance(cs_doc, dict) else {}
+                            cs_src_ts = _pool_ops._epoch_of(a6_sec.get("imported_at")) or float(cs_p.stat().st_mtime)
+                    except Exception:  # noqa: BLE001
+                        cs_src_ts = None
+                    try:
+                        v_p = st_dir / "verdicts.json"
+                        if v_p.is_file():
+                            verdicts_src_ts = float(v_p.stat().st_mtime)
+                    except Exception:  # noqa: BLE001
+                        verdicts_src_ts = None
+
+                # measured_hits 严格使用逐模型真实事件 latest_ts（绝不借共享 observations 文件 mtime 或 now_ts 洗白）
+                mh_model_ts: dict[str, float] | None = None
+                if isinstance(local_measured, dict) and isinstance(local_measured.get("hits"), dict):
+                    raw_lts = local_measured.get("latest_ts") if isinstance(local_measured.get("latest_ts"), dict) else {}
+                    mh_model_ts = {
+                        str(m): float(ts)
+                        for m, ts in raw_lts.items()
+                        if m in set(models) and isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0
+                    }
+
+                ch_deny_pub: dict[str, list[int]] = {}
+                ch_soft_pub: dict[str, list[int]] = {}
+                ch_pen_pub: dict[str, dict[int, float]] = {}
+                for m in models:
+                    d_set = _pool_ops.channel_deny_channels(m, path=_pool_ops.CHANNEL_HEALTH_PATH, include_peer=False)
+                    l_mult, l_soft = _pool_ops.channel_local_failure_signals(
+                        m, path=_pool_ops.CHANNEL_HEALTH_PATH, include_peer=False,
+                    )
+                    if d_set:
+                        ch_deny_pub[m] = sorted(d_set)
+                    if l_soft:
+                        ch_soft_pub[m] = sorted(l_soft)
+                    if l_mult:
+                        ch_pen_pub[m] = dict(l_mult)
+                rp_slow_pub = {
+                    m: sorted(s_set)
+                    for m in models
+                    for s_set in (_rp_local.slow_channels_for(perf_evidence, m),)
+                    if s_set
+                }
+                rp_over_pub = {
+                    m: sorted(local_overcharge.get(m) or set())
+                    for m in models
+                    if local_overcharge.get(m)
+                }
+                rp_mult_pub = {
+                    m: dict(m_map)
+                    for m in models
+                    for m_map in (_rp_local.multipliers_for(perf_evidence, m),)
+                    if any(v > 1.0 for v in m_map.values())
+                }
+                mh_pub = None
+                if (
+                    not getattr(args, "no_measured_hits", False)
+                    and isinstance(local_measured, dict)
+                    and isinstance(local_measured.get("hits"), dict)
+                ):
+                    mh_pub = {
+                        "hits": {
+                            m: cmap
+                            for m, cmap in local_measured["hits"].items()
+                            if m in set(models) and mh_model_ts is not None and m in mh_model_ts
+                        }
+                    }
+                _peer_sync.publish_evidence(
+                    channel_health={"deny": ch_deny_pub, "soft_deny": ch_soft_pub, "penalties": ch_pen_pub},
+                    channel_health_ts=ch_src_ts,
+                    recent_perf={"slow_denied": rp_slow_pub, "overcharge_denied": rp_over_pub, "multipliers": rp_mult_pub},
+                    recent_perf_ts=cs_src_ts,
+                    overcharge_ts=verdicts_src_ts,
+                    measured_hits=mh_pub,
+                    measured_hits_model_ts=mh_model_ts,
+                    scoped_models=models,
+                    now=now_pub,
+                )
+        except Exception:  # noqa: BLE001
+            pass
     if failures:
         print(f"\nFAILED {len(failures)} 个:")
         for model, err in failures:
             print(f"  - {model}: {err}")
         return 1
-    if getattr(args, "read_only", False):
+    if effective_read_only:
         print("\n只读档：以上为判读结果，未写平台")
         return 0
     waiting = [m for m in models if decisions.get(m) == "needs_provisioning"]

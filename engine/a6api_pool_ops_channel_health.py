@@ -229,33 +229,37 @@ def load_unavailable_channels(
     *,
     path: Path | None = None,
     now: float | None = None,
+    include_peer: bool = True,
+    frame: Any = None,
 ) -> set[int]:
     """读取尚未过期的上游 400 `channel_disabled_or_unavailable` 临时排除集合（6h TTL，自动过期）。"""
     if not model:
         return set()
+    now_ts = time.time() if now is None else float(now)
+    out: set[int] = set()
     target = _unavailable_channels_path(path)
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return set()
-    if not isinstance(data, dict):
-        return set()
-    by_model = data.get("models")
-    if not isinstance(by_model, dict):
-        return set()
-    entries = by_model.get(model)
-    if not isinstance(entries, dict):
-        return set()
-    now_ts = time.time() if now is None else float(now)
-    out: set[int] = set()
-    for raw_cid, raw_exp in entries.items():
+        data = None
+    if isinstance(data, dict):
+        by_model = data.get("models")
+        entries = by_model.get(model) if isinstance(by_model, dict) else None
+        if isinstance(entries, dict):
+            for raw_cid, raw_exp in entries.items():
+                try:
+                    cid = int(raw_cid)
+                    exp = float(raw_exp)
+                except (TypeError, ValueError):
+                    continue
+                if cid > 0 and exp > now_ts:
+                    out.add(cid)
+    if path is None and include_peer:
         try:
-            cid = int(raw_cid)
-            exp = float(raw_exp)
-        except (TypeError, ValueError):
-            continue
-        if cid > 0 and exp > now_ts:
-            out.add(cid)
+            from . import peer_sync as _peer_sync
+            out.update(_peer_sync.peer_unavailable_channels(model, now=now_ts, frame=frame))
+        except Exception:  # noqa: BLE001 — peer 同步失败永不阻断本机读路径
+            pass
     return out
 
 
@@ -266,6 +270,8 @@ def record_unavailable_channel(
     ttl_s: float = UNAVAILABLE_CHANNEL_TTL_S,
     path: Path | None = None,
     now: float | None = None,
+    reason: str = "",
+    errors: int = 0,
 ) -> None:
     """将上游明确返回 `channel_disabled_or_unavailable` 的渠道记入有界 TTL 侧车（自动剪枝过期项）。"""
     if not model or not isinstance(channel_id, int) or isinstance(channel_id, bool) or channel_id <= 0:
@@ -292,7 +298,8 @@ def record_unavailable_channel(
                 continue
         if kept:
             cleaned[m_key] = kept
-    cleaned.setdefault(model, {})[str(int(channel_id))] = round(now_ts + float(ttl_s), 3)
+    expires_at = round(now_ts + float(ttl_s), 3)
+    cleaned.setdefault(model, {})[str(int(channel_id))] = expires_at
     payload = json.dumps({"schema_version": 1, "updated_at": round(now_ts, 3), "models": cleaned}, ensure_ascii=False, indent=2) + "\n"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -301,47 +308,80 @@ def record_unavailable_channel(
         os.replace(tmp, target)
     except OSError:
         pass
+    if path is None:
+        try:
+            from . import peer_sync as _peer_sync
+            _peer_sync.publish_unavailable(
+                model,
+                int(channel_id),
+                expires_at=expires_at,
+                reason=reason,
+                errors=errors,
+                now=now_ts,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def channel_deny_channels(model: str | None,
                           path: Path | None = None,
                           *,
                           now: float | None = None,
-                          max_age_s: float | None = CHANNEL_DENY_MAX_AGE_S) -> set[int]:
+                          max_age_s: float | None = CHANNEL_DENY_MAX_AGE_S,
+                          include_peer: bool = True,
+                          eligible_ids: set[int] | None = None,
+                          extra_excluded: set[int] | None = None,
+                          frame: Any = None) -> set[int]:
     """请求路径线路证据 → 不可选线路集合。
 
     口径：`deny.<model>` 列表恒排除；`events` 明细同模型累计 count ≥ POOL_DENY_EVICT_MIN
-    也排除；默认读面同时并入未过期的上游 400 `channel_disabled_or_unavailable` 临时排除集合。
-    模型名按请求 wire 精确匹配（channel-health 的 key 就是请求 wire）。
-    超龄文件（默认 > 24h）忽略，防止定时采集停止后陈旧故障永久锁死渠道。
+    也排除；默认读面同时并入未过期的本机与他机临时风控集合（传入 `eligible_ids` 时经
+    `select_pool_safe_peer_denies` 守住剩余池宽 ≥2，且计入 `extra_excluded` 防硬/软联合打穿窄池）。
     """
     if not model:
         return set()
-    bad: set[int] = set()
+    eff_now = frame.now if (now is None and frame is not None) else now
+    local_bad: set[int] = set()
     if path is None:
-        bad.update(load_unavailable_channels(model, now=now))
-    data = _load_channel_health_doc(path, max_age_s=max_age_s, now=now)
-    if data is None:
-        return bad
-    deny = data.get("deny") or {}
-    if isinstance(deny, dict):
-        for cid in deny.get(model) or []:
-            if isinstance(cid, int) and not isinstance(cid, bool):
-                bad.add(cid)
-            elif isinstance(cid, str) and cid.isdigit():
-                bad.add(int(cid))
-    events = data.get("events") or []
-    if isinstance(events, list):
-        for row in events:
-            if not isinstance(row, dict) or row.get("model") != model:
-                continue
-            count = row.get("count")
-            if isinstance(count, int) and not isinstance(count, bool) and count >= POOL_DENY_EVICT_MIN:
-                cid = row.get("channel")
+        local_bad.update(load_unavailable_channels(model, now=eff_now, include_peer=False))
+    data = _load_channel_health_doc(path, max_age_s=max_age_s, now=eff_now)
+    if data is not None:
+        deny = data.get("deny") or {}
+        if isinstance(deny, dict):
+            for cid in deny.get(model) or []:
                 if isinstance(cid, int) and not isinstance(cid, bool):
-                    bad.add(cid)
+                    local_bad.add(cid)
                 elif isinstance(cid, str) and cid.isdigit():
-                    bad.add(int(cid))
+                    local_bad.add(int(cid))
+        events = data.get("events") or []
+        if isinstance(events, list):
+            for row in events:
+                if not isinstance(row, dict) or row.get("model") != model:
+                    continue
+                count = row.get("count")
+                if isinstance(count, int) and not isinstance(count, bool) and count >= POOL_DENY_EVICT_MIN:
+                    cid = row.get("channel")
+                    if isinstance(cid, int) and not isinstance(cid, bool):
+                        local_bad.add(cid)
+                    elif isinstance(cid, str) and cid.isdigit():
+                        local_bad.add(int(cid))
+    bad = set(local_bad)
+    if path is None and include_peer and eligible_ids is not None:
+        try:
+            from . import peer_sync as _peer_sync
+            peer_entries = dict(_peer_sync.peer_unavailable_channels(model, now=eff_now, frame=frame))
+            p_deny, _, _ = _peer_sync.peer_channel_health(model, now=eff_now, frame=frame)
+            for cid in p_deny:
+                peer_entries.setdefault(cid, {"expires_at": 0.0, "errors": 3})
+            bad.update(
+                _peer_sync.select_pool_safe_peer_denies(
+                    peer_entries,
+                    eligible_ids=eligible_ids,
+                    local_denied=local_bad | set(extra_excluded or ()),
+                )
+            )
+        except Exception:  # noqa: BLE001
+            pass
     return bad
 
 
@@ -357,6 +397,10 @@ def channel_local_failure_signals(
     *,
     now: float | None = None,
     max_age_s: float | None = CHANNEL_LOCAL_SIGNAL_MAX_AGE_S,
+    include_peer: bool = True,
+    eligible_ids: set[int] | None = None,
+    already_excluded: set[int] | None = None,
+    frame: Any = None,
 ) -> tuple[dict[int, float], set[int]]:
     """从 `channel-health.json`（账号控制台 24h 同窗 ok + events 计数）提炼失败惩罚与软排除。
 
@@ -367,49 +411,68 @@ def channel_local_failure_signals(
     """
     if not model:
         return {}, set()
-    data = _load_channel_health_doc(path, max_age_s=max_age_s, now=now)
-    if data is None:
-        return {}, set()
+    eff_now = frame.now if (now is None and frame is not None) else now
+    data = _load_channel_health_doc(path, max_age_s=max_age_s, now=eff_now)
+    mults: dict[int, float] = {}
+    soft_deny: set[int] = set()
+    if data is not None:
+        ok_map: dict[int, int] = {}
+        ok_section = (data.get("ok") or {}).get(model)
+        if isinstance(ok_section, dict):
+            for raw_cid, cnt in ok_section.items():
+                try:
+                    cid = int(raw_cid)
+                    n = int(cnt)
+                except (TypeError, ValueError):
+                    continue
+                if cid > 0 and n > 0:
+                    ok_map[cid] = n
 
-    ok_map: dict[int, int] = {}
-    ok_section = (data.get("ok") or {}).get(model)
-    if isinstance(ok_section, dict):
-        for raw_cid, cnt in ok_section.items():
+        fail_map: dict[int, int] = {}
+        for row in (data.get("events") or []):
+            if not isinstance(row, dict) or row.get("model") != model:
+                continue
+            raw_cid = row.get("channel")
+            cnt = row.get("count", 0)
             try:
                 cid = int(raw_cid)
                 n = int(cnt)
             except (TypeError, ValueError):
                 continue
             if cid > 0 and n > 0:
-                ok_map[cid] = n
+                fail_map[cid] = fail_map.get(cid, 0) + n
 
-    fail_map: dict[int, int] = {}
-    for row in (data.get("events") or []):
-        if not isinstance(row, dict) or row.get("model") != model:
-            continue
-        raw_cid = row.get("channel")
-        cnt = row.get("count", 0)
+        for cid, fails in fail_map.items():
+            if fails < LOCAL_FAIL_MIN_ERRORS:
+                continue
+            total = fails + ok_map.get(cid, 0)
+            if total < LOCAL_FAIL_MIN_SAMPLES:
+                continue
+            fail_rate = fails / total
+            if fail_rate > LOCAL_FAIL_WARN_RATE:
+                mults[cid] = round(1.0 + min(2.0, fail_rate * 3.0), 4)
+            if fails >= 3 and fail_rate >= LOCAL_FAIL_SOFT_DENY_RATE:
+                soft_deny.add(cid)
+
+    if path is None and include_peer:
         try:
-            cid = int(raw_cid)
-            n = int(cnt)
-        except (TypeError, ValueError):
-            continue
-        if cid > 0 and n > 0:
-            fail_map[cid] = fail_map.get(cid, 0) + n
-
-    mults: dict[int, float] = {}
-    soft_deny: set[int] = set()
-    for cid, fails in fail_map.items():
-        if fails < LOCAL_FAIL_MIN_ERRORS:
-            continue
-        total = fails + ok_map.get(cid, 0)
-        if total < LOCAL_FAIL_MIN_SAMPLES:
-            continue
-        fail_rate = fails / total
-        if fail_rate > LOCAL_FAIL_WARN_RATE:
-            mults[cid] = round(1.0 + min(2.0, fail_rate * 3.0), 4)
-        if fails >= 3 and fail_rate >= LOCAL_FAIL_SOFT_DENY_RATE:
-            soft_deny.add(cid)
+            from . import peer_sync as _peer_sync
+            _, p_mults, p_soft = _peer_sync.peer_channel_health(model, now=eff_now, frame=frame)
+            for cid, pmult in p_mults.items():
+                if pmult > mults.get(cid, 1.0):
+                    mults[cid] = pmult
+            if p_soft and eligible_ids is not None:
+                peer_soft_entries = {cid: {"expires_at": 0.0, "errors": 3} for cid in p_soft}
+                base_excluded = set(soft_deny) | set(already_excluded or ())
+                soft_deny.update(
+                    _peer_sync.select_pool_safe_peer_denies(
+                        peer_soft_entries,
+                        eligible_ids=eligible_ids,
+                        local_denied=base_excluded,
+                    )
+                )
+        except Exception:  # noqa: BLE001
+            pass
     return mults, soft_deny
 
 

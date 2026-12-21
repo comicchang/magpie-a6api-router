@@ -111,16 +111,35 @@ def save_write_state(doc: dict, state_dir: "Path | None" = None,
         pass
 
 
+def _should_sync_peer(state_dir: "Path | None", sync_peer: "bool | None" = None) -> bool:
+    """判定本次读写是否接入 peer_sync（显式 `sync_peer` 优先；否则默认生产目录自动启用）。"""
+    if sync_peer is not None:
+        return bool(sync_peer)
+    if state_dir is None:
+        return True
+    try:
+        resolved = Path(state_dir).expanduser().resolve()
+        return resolved in (
+            _apply_state_dir().expanduser().resolve(),
+            _write_state_path().parent.expanduser().resolve(),
+        )
+    except OSError:
+        return False
+
+
 def record_write(model: str, *, now: float | None = None, ok: bool = True,
                  kind: str = "member", state_dir: "Path | None" = None,
                  status: int | None = None,
                  retry_after_s: float | None = None,
-                 account_id: str | None = None) -> None:
+                 account_id: str | None = None,
+                 sync_peer: "bool | None" = None) -> None:
     """记账一次真实写请求，并写可被 `write_gate` 读到的退避状态。"""
     now = time.time() if now is None else float(now)
+    had_retry_after = False
     with _WRITE_STATE_LOCK:
         doc = load_write_state(state_dir, account_id=account_id)
         st = dict(doc.get(model) or {})
+        had_retry_after = bool(st.get("retry_after_until"))
         day = _beijing_day(now)
         if str(st.get("day")) != day:
             st["day"] = day
@@ -148,6 +167,24 @@ def record_write(model: str, *, now: float | None = None, ok: bool = True,
             st["freeze_reason"] = "write_errors"
         doc[model] = st
         save_write_state(doc, state_dir, account_id=account_id)
+    # 仅在进入或解除平台 429/503 Retry-After 时同步分片（不因每次常规动作放大写盘；last_applied_at 在 apply 收尾统一发布）
+    if _should_sync_peer(state_dir, sync_peer):
+        try:
+            from . import peer_sync as _peer_sync
+            if ok and had_retry_after:
+                _peer_sync.publish_pool_meta(
+                    {model: {"retry_after_until": 0}},
+                    account_id=account_id,
+                    now=now,
+                )
+            elif not ok and status in (429, 503) and st.get("retry_after_until"):
+                _peer_sync.publish_pool_meta(
+                    {model: {"retry_after_until": float(st["retry_after_until"])}},
+                    account_id=account_id,
+                    now=now,
+                )
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _failure_status(error: object) -> int | None:
@@ -159,7 +196,8 @@ def _failure_status(error: object) -> int | None:
 def write_gate(model: str, *, now: float | None = None,
                emergency: bool = False,
                state_dir: "Path | None" = None,
-               account_id: str | None = None) -> tuple[bool, str]:
+               account_id: str | None = None,
+               sync_peer: "bool | None" = None) -> tuple[bool, str]:
     """写前闸：429/503 Retry-After + 失败短退避（返回 `(允许, 原因)`）。
 
     `emergency=True`（空池保底 `--seed-empty`）仍尊重平台 `retry_after_until`，
@@ -168,7 +206,7 @@ def write_gate(model: str, *, now: float | None = None,
     now = time.time() if now is None else float(now)
     st = load_write_state(state_dir, account_id=account_id).get(model) or {}
     if not isinstance(st, dict):
-        return True, "ok"
+        st = {}
     fields = (("retry_after_until", "retry_after"),) if emergency else (
         ("retry_after_until", "retry_after"),
         ("freeze_until", "write_errors"),
@@ -178,6 +216,15 @@ def write_gate(model: str, *, now: float | None = None,
         if isinstance(until, (int, float)) and not isinstance(until, bool) \
                 and float(until) > now:
             return False, f"{reason}:{int(float(until) - now)}s"
+    if not emergency and _should_sync_peer(state_dir, sync_peer):
+        try:
+            from . import peer_sync as _peer_sync
+            peer_ra = _peer_sync.peer_retry_after(model, account_id=account_id, now=now)
+            if peer_ra is not None:
+                until, peer_host = peer_ra
+                return False, f"peer_retry_after({peer_host}):{int(until - now)}s"
+        except Exception:  # noqa: BLE001
+            pass
     return True, "ok"
 
 

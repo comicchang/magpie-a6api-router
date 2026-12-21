@@ -230,17 +230,25 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
     elif active_only:
         scope_mod = getattr(rp, "a6api_scope", a6api_scope)
         active, _inactive, _meta = scope_mod.active_models()
+        # 合并全网他机热模型，避免单机只看本机流量漏管他机重度模型
+        try:
+            from . import peer_sync as _peer_sync
+            peer_hot = _peer_sync.peer_hot_models()
+        except Exception:  # noqa: BLE001
+            peer_hot = set()
         # 顺带补刷快照中已临近/超过 24h 过期线的受管冷模型（>20h），防止冷模型被 observed_at_stale 永久锁死不调池；
         # 当本机无活跃模型时仅补刷快照中已存在且超期的模型，保持「无活跃模型且快照新鲜时零请求跳过」契约。
         tracked = list(rp.load_model_ids())
+        tracked_set = set(tracked)
+        combined_active = list(active) + sorted(m for m in peer_hot if m in tracked_set and m not in set(active))
         stale_topup = _stale_or_missing_models(
             _load_existing_snapshot_rows(dest),
             tracked,
-            include_missing=bool(active),
+            include_missing=bool(combined_active),
         )
         seen_m: set[str] = set()
         models = []
-        for m in list(active) + stale_topup:
+        for m in combined_active + stale_topup:
             if m and m not in seen_m:
                 seen_m.add(m)
                 models.append(m)
@@ -250,6 +258,40 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
             return 0
     else:
         models = rp.load_model_ids()
+
+    # Routine active-only 刷新：若他机 10min 内刚刷过该模型快照，直接复用免重复爬平台
+    peer_reused_rows: list[dict] = []
+    if active_only and not raw_models:
+        try:
+            from . import peer_sync as _peer_sync
+            local_counts: dict[str, int] = {}
+            for _row in _load_existing_snapshot_rows(dest):
+                _m = _row.get("model_name")
+                if isinstance(_m, str) and _m:
+                    local_counts[_m] = local_counts.get(_m, 0) + 1
+            fresh_models, peer_reused_rows = _peer_sync.fresh_peer_models(models, local_counts=local_counts)
+        except Exception:  # noqa: BLE001
+            fresh_models, peer_reused_rows = set(), []
+        if fresh_models:
+            remaining_models = [m for m in models if m not in fresh_models]
+            if not remaining_models:
+                existing_kept = [
+                    row for row in _load_existing_snapshot_rows(dest)
+                    if row.get("model_name") not in fresh_models
+                ]
+                deduped = dedupe_market_rows(existing_kept + peer_reused_rows)
+                payload = json.dumps(deduped, ensure_ascii=False, indent=1) + "\n"
+                if not _same_bytes(dest, payload):
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dest.with_suffix(dest.suffix + ".tmp")
+                    tmp.write_text(payload, encoding="utf-8")
+                    os.replace(tmp, dest)
+                print(
+                    f"refresh-channels: reused peer snapshot models={len(fresh_models)} "
+                    f"rows={len(deduped)} file={dest}"
+                )
+                return 0
+            models = remaining_models
 
     account_arg = getattr(args, "account", None)
     if hasattr(rp, "resolve_account_auth"):
@@ -281,13 +323,14 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
                     f"增量刷新未拉取到任何渠道行（models={models}），"
                     f"不覆盖旧快照 {dest.name}"
                 )
-            target_set = set(models)
+            reused_models_set = {str(r.get("model_name") or "") for r in peer_reused_rows}
+            target_set = set(models) | reused_models_set
             existing_kept = [
                 row
                 for row in _load_existing_snapshot_rows(dest)
                 if row.get("model_name") not in target_set
             ]
-            deduped = dedupe_market_rows(existing_kept + fetched_deduped)
+            deduped = dedupe_market_rows(existing_kept + peer_reused_rows + fetched_deduped)
         else:
             deduped = fetched_deduped
             if len(deduped) < args.min_rows:
@@ -310,6 +353,12 @@ def run_refresh_channels_command(args: Any, rp: Any) -> int:
         tmp = dest.with_suffix(dest.suffix + ".tmp")
         tmp.write_text(payload, encoding="utf-8")
         os.replace(tmp, dest)
+        try:
+            from . import peer_sync as _peer_sync
+            # 仅镜像本机真实抓取的模型行（不复播他机复用行或未动冷模型，杜绝 N 机全量写放大）
+            _peer_sync.publish_channels_snapshot(fetched_deduped, models_fetched=models)
+        except Exception:  # noqa: BLE001
+            pass
         size = dest.stat().st_size
         top = sorted(by_model.items(), key=lambda kv: -kv[1])[:10]
         if scoped:
