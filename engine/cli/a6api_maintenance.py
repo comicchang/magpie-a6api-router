@@ -34,7 +34,7 @@ route-peak 30min）。收口成**一个**定时任务后，由本模块按各阶
 | route-latency   | `a6api_quarantine.py latency-guard [--apply]`               | 1800s                       | **写：病态慢渠道封禁与匿名恢复自动解封** |
 | route-bait      | `a6api_quarantine.py bait-guard [--apply]`                  | 1800s                       | **写：挂羊头卖狗肉/钓鱼渠道全市场扫描封禁** |
 | route-prompt-inject | `a6api_quarantine.py prompt-inject-guard [--apply]` | 1800s | **写：纯旁路提示词注入巡检（市场描述+真实流量膨胀，零主动请求）** |
-| pricing-drift / skills-refresh / a6api-channels / station-models | 见阶段表 | 每日 / 2h | 本地证据与仓库跟踪文件 |
+| pricing-drift / skills-refresh / a6api-channels / station-models / ephemera-gc | 见阶段表 | 每日 / 2h | 本地证据、仓库跟踪文件与运行期短命缓存滚动清理 |
 
 **没有任何隐式写路径**：旧链路「route-plan 报 findings 就注入一个 route-apply」已删除，
 `route-apply` 这个名字退场（`--stage route-apply` 仅作别名映射到 `route-members` 并打印
@@ -146,6 +146,8 @@ KILL_SWITCH_PATH = resolve_cache_path("a6api-maintenance.disabled")
 _DEFAULT_KILL_SWITCH_PATH = KILL_SWITCH_PATH
 LOCK_PATH = resolve_cache_path("a6api-maintenance.lock")
 APPLY_ENV = "MAGPIE_A6_ROUTE_APPLY"
+EPHEMERA_GC_ENV = "MAGPIE_EPHEMERA_GC"
+_FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 
 # ---- 节奏常量（纯函数用；单测直接断言这些数字） ----
 NORMAL_ROUND_S = 3600        # 普通轮：每台机每小时一次
@@ -310,8 +312,12 @@ _ALL_STAGES: tuple[dict, ...] = (
     # 列表走 API：各站 /v1/models（各自 key）或公开 /public-api/pricing；价格仍走浏览器登录态（本阶段不碰价格）。
     {"name": "station-models", "script": "scripts/station_models_sync.py",
      "args": [], "interval_s": 86400, "timeout_s": 180},
+    # 每日滚动清理 Magpie 运行期短命缓存/日志/旧备份（可选宿主脚本 scripts/cleanup.py）：
+    # 独立部署无此脚本时由 STAGES 自动裁剪；运行期若脚本缺失或 MAGPIE_EPHEMERA_GC=0/false/no/off 亦优雅跳过，不降级整体状态。
+    {"name": "ephemera-gc", "script": "scripts/cleanup.py",
+     "args": ["--ephemera-only"], "interval_s": 86400, "timeout_s": 300},
 )
-# 独立仓库模式自动裁剪宿主专属脚本（pricing-drift / skills-refresh / station-models / pool-price-sentinel），
+# 独立仓库模式自动裁剪宿主专属脚本（pricing-drift / skills-refresh / station-models / pool-price-sentinel / ephemera-gc），
 # 宿主模式（脚本在位）保持全量阶段。
 STAGES: tuple[dict, ...] = tuple(
     _s for _s in _ALL_STAGES if (REPO_ROOT / _s["script"]).is_file()
@@ -1331,6 +1337,17 @@ def stage_error_code(stage: str, status: str, detail: str | None = None) -> str:
     return f"{area}-{kind}"
 
 
+def _ephemera_gc_skip_reason(stage: dict) -> str | None:
+    """`ephemera-gc` 优雅跳过判据：环境变量显式停用或宿主脚本不存在。"""
+    if stage.get("name") != "ephemera-gc":
+        return None
+    if env_get(EPHEMERA_GC_ENV).lower() in _FALSY_ENV_VALUES:
+        return "disabled_by_env"
+    if not (REPO_ROOT / stage["script"]).is_file():
+        return "script_missing"
+    return None
+
+
 def run_stage(stage: dict, base: str | None, deadline: float | None = None) -> dict:
     """跑一个阶段。`deadline`（epoch 秒）是本轮剩余预算的硬边界（缺省取 `_ROUND_DEADLINE`，
     由 `run_stages` 在轮开始时设置——保持 `run_stage(stage, base)` 的既有调用契约不变）：
@@ -1339,6 +1356,17 @@ def run_stage(stage: dict, base: str | None, deadline: float | None = None) -> d
       绝不让宿主超时把整轮 SIGTERM 成无包失败）；
     - 剩余不足阶段自身 timeout：按剩余时间收窄，超时仍按 `TIMEOUT` 记。
     """
+    skip_reason = _ephemera_gc_skip_reason(stage)
+    if skip_reason is not None:
+        return {
+            "status": "ok",
+            "ms": 0,
+            "exit_code": 0,
+            "error_code": stage_error_code(stage["name"], "ok"),
+            "summary": {"skip_reason": skip_reason},
+            "skipped": True,
+            "skip_reason": skip_reason,
+        }
     if deadline is None:
         deadline = _ROUND_DEADLINE
     if deadline is not None:
