@@ -1295,6 +1295,12 @@ def test_service_home_fallback_and_round19_hardening(
     ]
     assert ps.eligible_channel_ids_from_rows(rows_z, m_z) == {1, 2}
 
+    # 5. PYTEST_CURRENT_TEST 存在时跨进程锁落入测试目录 root/.peer-sync.lock，绝不污染宿主机 ~/.cache/a6api-router/
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "test_lock_isolation")
+    lock_root = tmp_path / "lock-isolated-sync"
+    assert ps.publish_unavailable("m-lock", 1, expires_at=now + 600, now=now, sync_dir=lock_root) is True
+    assert (lock_root / ".peer-sync.lock").is_file()
+
 
 
 

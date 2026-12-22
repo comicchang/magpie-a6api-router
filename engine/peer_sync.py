@@ -335,8 +335,17 @@ def _is_ignored_filename(name: str) -> bool:
     return False
 
 
-def _open_lock_file(lock_name: str) -> Any:
-    """优先使用与 $TMPDIR 及 service-home 无关的固定本机非 Dropbox 目录（<real_home>/.cache/a6api-router），受限时退回 /tmp。"""
+def _open_lock_file(lock_name: str, *, root: Path | None = None) -> Any:
+    """优先使用与 $TMPDIR 及 service-home 无关的固定本机非 Dropbox 目录（<real_home>/.cache/a6api-router），受限时退回 /tmp。
+
+    测试态（`PYTEST_CURRENT_TEST`）下将锁放进测试自己的 `root/.peer-sync.lock`，随 `tmp_path` 自动回收，绝不污染宿主机 `~/.cache/a6api-router/`。
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST") and root is not None:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            return (root / ".peer-sync.lock").open("a+", encoding="utf-8")
+        except OSError:
+            pass
     candidates: list[Path] = []
     real_home = _real_user_home()
     if real_home is not None:
@@ -363,7 +372,7 @@ def _peer_process_lock(root: Path):
     with _WRITE_LOCK:
         fh = None
         try:
-            fh = _open_lock_file(lock_name)
+            fh = _open_lock_file(lock_name, root=root)
             try:
                 import fcntl
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
