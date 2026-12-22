@@ -7,6 +7,15 @@
 - **Multi-host Dropbox shard peer sync (`engine/peer_sync.py`, `peer_dropbox_sync_v2`)**: per-host atomic shard publishing (`peers/<host>.json`) and read-only cross-node merge of temporary blacklists, strike counters, remediation stamps, pool metadata, measured hits, and recent performance. Surfacing `algo_digest` / `algo_drift_peers` in `GET /api/status` (`data.peerSync`), with real-home fallback (`pwd.getpwuid`) for isolated `service-home` deployments and secret/JWT scrubbing.
 - **Tiered temporary blacklist TTL (`tiered_blacklist_ttl_v1`)**: progressive `5m (300s) -> 10m (600s) -> 30m (1800s)` isolation with a 2-hour quiet strike reset window, non-sliding active-ban protection (prevents 60s drain write churn), and per-billing-row `price_spike` deduplication.
 - **Multi-channel circuit breaker + pool-width guard (`multi_channel_circuit_v1`, `pool_width_guard_v2`)**: isolates repeated failing channels in `a6api_route_alert.py` while preserving minimum healthy pool width.
+- **Daily `ephemera-gc` maintenance stage (`engine/cli/a6api_maintenance.py`)**: schedules optional host cleanup (`scripts/cleanup.py --ephemera-only`) once per day and gracefully skips when the script is absent (standalone mode) or `MAGPIE_EPHEMERA_GC=0/false/no/off`.
+- **Repository hygiene guardrails (`tests/test_repo_hygiene.py`, `.github/CODEOWNERS`, `.github/ISSUE_TEMPLATE/config.yml`)**: enforces the tracked binary allowlist, standalone `.gitignore` self-sufficiency (`core.excludesFile=/dev/null`), secret/path/private-IP hygiene, and valid SVG XML.
+- **Architecture diagram & bilingual README gallery**: added dark-card vector DAG `docs/assets/architecture-overview.svg`, banner header, and synthetic screenshot gallery in `README.md` / `README.zh-CN.md`.
+
+### Changed
+
+- **Modular DAG splits with full compat facades**: split `engine/billing_autopilot.py` (`_core`, `_planner`, `_executor`), `engine/cli/a6api_billing_guard.py` (`_inputs`, `_circuits`, `_cycle`), `engine/cli/a6api_route_alert.py` (`_ops`, `_passive`, `_remediation`), and `engine/cli/a6api_route_pin.py` (`_config`, `_targeting`, `_commands`) into cohesive submodules without breaking public imports.
+- **Deduplicated `scripts/libs/yaml_compat.py`**: replaced the 823-line duplicate copy with a thin compat shim loading `engine/_yaml_compat.py` (matches sibling `scripts/libs/*.py` shims).
+- **Package & CI metadata**: synced `package.json` version `0.3.5` → `0.3.6`, removed legacy `"macpi"` keyword, hardened `.gitignore` for local state/runtime artifacts, and pinned `.github/workflows/check.yml` to valid `actions/checkout@v4` / `actions/setup-python@v5` tags with an explicit hygiene check step.
 
 ### Fixed
 

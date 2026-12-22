@@ -173,4 +173,4 @@ Atomic write pattern: temp file in the same directory, `fsync`, `chmod 0600`, `o
 
 The `scripts/` tree maps the historical entrypoint names (`scripts/a6api_status.py`, `scripts/provider_status.py`, and so on) onto `engine/cli/*`. This keeps documentation, scheduler argv, and operator muscle memory stable.
 
-`scripts/libs/*` are shims for engine modules. A few pure helpers (`yaml_compat`, `env_names`, `role_routes`, `native_providers`, `setup_env`, `usage_snapshot`) are vendored because they are small and stdlib-only. `magpie_projection` is a minimal compatibility surface; full OMP route projection belongs to a larger workspace and is not required for the dashboard, accounts, market refresh, or pool planning.
+`scripts/libs/*` are shims for engine modules (including `yaml_compat` → `engine/_yaml_compat.py`). A few pure helpers (`env_names`, `role_routes`, `native_providers`, `setup_env`, `usage_snapshot`) are vendored because they are small and stdlib-only. `magpie_projection` is a minimal compatibility surface; full OMP route projection belongs to a larger workspace and is not required for the dashboard, accounts, market refresh, or pool planning.

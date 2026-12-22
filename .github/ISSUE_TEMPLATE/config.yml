@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability report
+    url: https://github.com/comicchang/magpie-a6api-router/blob/main/SECURITY.md
+    about: Please report exposed keys, credentials, or security issues following SECURITY.md rather than opening a public issue.
+  - name: Troubleshooting guide
+    url: https://github.com/comicchang/magpie-a6api-router/blob/main/docs/TROUBLESHOOTING.md
+    about: Check common setup, snapshot freshness, and routing diagnostics before filing a bug report.

@@ -12,8 +12,8 @@ jobs:
       matrix:
         python-version: ["3.10", "3.12"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - uses: oven-sh/setup-bun@v2.2.0
@@ -25,6 +25,9 @@ jobs:
         run: |
           python3 -m pip install pytest pyyaml
           python3 -m pytest tests -q
+      - name: Hygiene & binary allowlist
+        if: matrix.python-version == '3.12'
+        run: python3 -m pytest tests/test_repo_hygiene.py -q
       - name: JavaScript tests
         run: bun test index.test.mjs page/usage-panel-logic.test.mjs
       - name: Docs links

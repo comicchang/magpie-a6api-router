@@ -2,10 +2,12 @@
 .env
 .env.*
 !.env.example
+/.envs/
 profiles/common/
 profiles/omp/models.yml
 profiles/magpie/subscriptions.json
 profiles/magpie/plugin-auth.json
+stations.json
 *.pem
 *.key
 *.p12
@@ -15,12 +17,17 @@ profiles/magpie/plugin-auth.json
 .cache/
 .state/
 .pytest-state/
+state.json
 page/usage-data.js
 *.jsonl
 *.sqlite
+*.sqlite3
 *.db
+*.db-wal
+*.db-shm
 logs/
 *.log
+tmp/
 
 # Python
 __pycache__/
@@ -30,7 +37,9 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .coverage
+coverage/
 htmlcov/
+dist/
 .venv/
 venv/
 

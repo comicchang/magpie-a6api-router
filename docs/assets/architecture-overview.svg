@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" role="img" aria-labelledby="title desc">
+  <title id="title">A6API Router — 3-Layer Engine DAG &amp; Magpie Plugin Host</title>
+  <desc id="desc">Architecture overview showing the Magpie Plugin Host connecting to a strict one-way three-layer Python engine: Layer 1 pure scoring and policy, Layer 2 marketplace and protocol adapters, and Layer 3 state, orchestration, peer sync, and CLIs.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111b33"/>
+    </linearGradient>
+    <linearGradient id="hostGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#172554"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="l1Grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0f2928"/>
+      <stop offset="100%" stop-color="#111b2e"/>
+    </linearGradient>
+    <linearGradient id="l2Grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0e253b"/>
+      <stop offset="100%" stop-color="#111b2e"/>
+    </linearGradient>
+    <linearGradient id="l3Grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#2c2212"/>
+      <stop offset="100%" stop-color="#111b2e"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#60a5fa"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="620" rx="18" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="618" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Subtle accent dots -->
+  <circle cx="96" cy="40" r="5" fill="#34d399" opacity="0.85"/>
+  <circle cx="114" cy="40" r="5" fill="#38bdf8" opacity="0.85"/>
+  <circle cx="132" cy="40" r="5" fill="#fbbf24" opacity="0.85"/>
+
+  <!-- Header -->
+  <text x="154" y="45" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="22" font-weight="700">A6API Router</text>
+  <text x="314" y="45" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="16" font-weight="500">3-Layer Engine DAG &amp; Magpie Plugin Host</text>
+  <rect x="972" y="25" width="180" height="30" rx="15" fill="#172038" stroke="#334155" stroke-width="1"/>
+  <text x="1062" y="45" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">CONTROL PLANE ONLY</text>
+
+  <!-- Magpie Plugin Host Band -->
+  <rect x="48" y="76" width="1104" height="114" rx="14" fill="url(#hostGrad)" stroke="#3b82f6" stroke-opacity="0.5" stroke-width="1.5"/>
+  <text x="72" y="106" fill="#bfdbfe" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="15" font-weight="700">Magpie Plugin Host</text>
+  <text x="230" y="106" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">index.mjs</text>
+  <text x="1128" y="106" text-anchor="end" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">CSRF · Host/Origin checked · Read-only UI</text>
+
+  <!-- Host Sub-cards -->
+  <rect x="68" y="122" width="344" height="52" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="86" y="144" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="600">Local Loopback API · 127.0.0.1:3481</text>
+  <text x="86" y="162" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">/api/status · /refresh · /billing-protection</text>
+
+  <rect x="428" y="122" width="344" height="52" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="446" y="144" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="600">Dashboard &amp; Usage Panel</text>
+  <text x="446" y="162" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">page/index.html · usage-panel.html · /usage-data.js</text>
+
+  <rect x="788" y="122" width="344" height="52" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="806" y="144" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="600">60s Maintenance Scheduler</text>
+  <text x="806" y="162" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">a6api-maintenance · a6api-status · ephemera-gc</text>
+
+  <!-- Vertical connector Host -> Engine -->
+  <line x1="600" y1="190" x2="600" y2="222" stroke="#60a5fa" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <rect x="614" y="196" width="218" height="20" rx="6" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="723" y="210" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">child-process CLI &amp; JSON snapshots</text>
+
+  <!-- Engine Outer Frame -->
+  <rect x="48" y="226" width="1104" height="308" rx="14" fill="#0c1427" stroke="#334155" stroke-width="1.5"/>
+  <text x="72" y="254" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="700">Python Engine</text>
+  <text x="174" y="254" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">engine/ · strict one-way DAG · no Layer 1 → Layer 3 imports</text>
+  <text x="1128" y="254" text-anchor="end" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">compat shims: scripts/libs/*</text>
+
+  <!-- Layer 1 Card -->
+  <rect x="72" y="270" width="316" height="242" rx="12" fill="url(#l1Grad)" stroke="#34d399" stroke-opacity="0.55" stroke-width="1.5"/>
+  <rect x="88" y="286" width="76" height="22" rx="11" fill="#064e3b"/>
+  <text x="126" y="301" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">LAYER 1</text>
+  <text x="176" y="302" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="15" font-weight="700">Pure Policy &amp; Scoring</text>
+  <text x="88" y="328" fill="#6ee7b7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5">Deterministic math, zero network &amp; zero Layer 3 deps</text>
+  <line x1="88" y1="340" x2="372" y2="340" stroke="#1f3d3b" stroke-width="1"/>
+  <text x="88" y="365" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· channel_ranker</text>
+  <text x="88" y="387" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· routing_policy</text>
+  <text x="88" y="409" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· latency_gate · pool_preview</text>
+  <text x="88" y="431" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· cache_hit_rate · cache_hit_stats</text>
+  <text x="88" y="453" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· a6api_pool_ops · a6api_pool_gates</text>
+  <text x="88" y="475" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">· budget_eval · quality_signals</text>
+  <text x="88" y="497" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">· billing_tariff · a6api_recent_perf</text>
+
+  <!-- Arrow L1 -> L2 -->
+  <line x1="392" y1="391" x2="436" y2="391" stroke="#94a3b8" stroke-width="2.2" marker-end="url(#arrowSlate)"/>
+  <text x="414" y="380" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">feeds</text>
+
+  <!-- Layer 2 Card -->
+  <rect x="442" y="270" width="316" height="242" rx="12" fill="url(#l2Grad)" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5"/>
+  <rect x="458" y="286" width="76" height="22" rx="11" fill="#0c4a6e"/>
+  <text x="496" y="301" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">LAYER 2</text>
+  <text x="546" y="302" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="15" font-weight="700">Protocol &amp; Adapters</text>
+  <text x="458" y="328" fill="#7dd3fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5">Marketplace fetches, HTTP transport &amp; evidence</text>
+  <line x1="458" y1="340" x2="742" y2="340" stroke="#1e3a5f" stroke-width="1"/>
+  <text x="458" y="365" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· a6api_http</text>
+  <text x="458" y="387" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· a6api_channel_refresh</text>
+  <text x="458" y="409" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· station_adapters</text>
+  <text x="458" y="431" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· billing_adapter · billing_adapters</text>
+  <text x="458" y="453" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· model_probe · probe_evidence</text>
+  <text x="458" y="479" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Unknown prices/rates stay null,</text>
+  <text x="458" y="497" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">never coerced to 0</text>
+
+  <!-- Arrow L2 -> L3 -->
+  <line x1="762" y1="391" x2="806" y2="391" stroke="#94a3b8" stroke-width="2.2" marker-end="url(#arrowSlate)"/>
+  <text x="784" y="380" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">drives</text>
+
+  <!-- Layer 3 Card -->
+  <rect x="812" y="270" width="316" height="242" rx="12" fill="url(#l3Grad)" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1.5"/>
+  <rect x="828" y="286" width="76" height="22" rx="11" fill="#78350f"/>
+  <text x="866" y="301" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">LAYER 3</text>
+  <text x="916" y="302" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="15" font-weight="700">State, Sync &amp; CLIs</text>
+  <text x="828" y="328" fill="#fcd34d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5">Orchestration, multi-host shards &amp; write gates</text>
+  <line x1="828" y1="340" x2="1112" y2="340" stroke="#4b3818" stroke-width="1"/>
+  <text x="828" y="365" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· a6api_accounts · a6api_scope</text>
+  <text x="828" y="387" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· a6api_score_cache · write_state</text>
+  <text x="828" y="409" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· billing_autopilot* · route_catalog</text>
+  <text x="828" y="431" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">· peer_sync (Dropbox host shards)</text>
+  <text x="828" y="453" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">cli/: a6api_maintenance · status</text>
+  <text x="828" y="475" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">cli/: billing_guard* · route_pin*</text>
+  <text x="828" y="497" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">cli/: route_alert* · quarantine</text>
+
+  <!-- Footer Strip -->
+  <rect x="48" y="550" width="1104" height="46" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <circle cx="76" cy="573" r="4" fill="#34d399"/>
+  <text x="90" y="577" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Pure stdlib Python 3.10+ (_yaml_compat / _toml_compat)</text>
+
+  <circle cx="516" cy="573" r="4" fill="#38bdf8"/>
+  <text x="530" y="577" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Atomic 0600 local state &amp; secret scrubbing</text>
+
+  <circle cx="848" cy="573" r="4" fill="#fbbf24"/>
+  <text x="862" y="577" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Magpie remains the inference data plane</text>
+</svg>

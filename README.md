@@ -1,14 +1,22 @@
+![A6API Router](docs/assets/a6api-router-banner.png)
+
 # A6API Router
 
 [中文](README.zh-CN.md) · [Install](docs/INSTALL.md) · [Configuration](docs/CONFIGURATION.md) · [Features](docs/FEATURES.md) · [Algorithms](docs/ALGORITHMS.md) · [Architecture](docs/ARCHITECTURE.md) · [Operations](docs/OPERATIONS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Glossary](docs/GLOSSARY.md) · [Agent install](docs/AGENT-INSTALL.md)
 
 A **Magpie** plugin for A6API: market intelligence, route-deviation analysis, and real usage evidence in one local dashboard.
 
-![A6API Router dashboard](docs/assets/dashboard.png)
-
-*Screenshot uses synthetic demo data.*
-
 > **Magpie** is the macOS app (CLI: `magpie`) that puts every coding agent behind one local OpenAI-compatible gateway. It hosts providers and plugins, keeps accounts signed in, records usage, and selects models per agent. Magpie is installed separately. This repository is a plugin, not a Magpie installer.
+
+---
+
+## Screenshots
+
+*All screenshots use synthetic demo data.*
+
+| Dashboard overview | Routing deviation & Pareto frontier | Usage & billing evidence |
+|---|---|---|
+| ![A6API Router dashboard](docs/assets/dashboard.png) | ![A6API Router routing view](docs/assets/routing.png) | ![A6API Router usage view](docs/assets/usage.png) |
 
 ---
 
@@ -121,6 +129,8 @@ Full reference: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 ---
 
 ## How it works
+
+![A6API Router architecture overview](docs/assets/architecture-overview.svg)
 
 ```text
 Magpie host

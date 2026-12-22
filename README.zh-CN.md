@@ -1,14 +1,22 @@
+![A6API Router](docs/assets/a6api-router-banner.png)
+
 # A6API Router
 
 [English](README.md) · [安装](docs/INSTALL.zh-CN.md) · [配置](docs/CONFIGURATION.md) · [功能](docs/FEATURES.md) · [算法](docs/ALGORITHMS.md) · [架构](docs/ARCHITECTURE.md) · [运维](docs/OPERATIONS.md) · [排障](docs/TROUBLESHOOTING.md) · [术语](docs/GLOSSARY.md) · [Agent 一键安装](docs/AGENT-INSTALL.md)
 
 **Magpie** 的 A6API 插件：一个本地看板，回答三个问题——市场怎么样、我们的路由离最优差多少、实际调用走了哪些渠道。
 
-![A6API Router 看板](docs/assets/dashboard.png)
-
-*截图为合成演示数据。*
-
 > **Magpie** 是 macOS 上的模型网关应用（命令行入口 `magpie`）。它把各个编码 Agent 统一接到本机 OpenAI 兼容网关，托管供应商与插件、保存账号登录态、记录用量，并按 Agent 选择模型。Magpie 由用户自行安装；本仓库只提供插件。
+
+---
+
+## 界面预览
+
+*以下截图均为合成演示数据。*
+
+| 看板总览 | 路由偏差与 Pareto 前沿 | 用量与账单证据 |
+|---|---|---|
+| ![A6API Router 看板](docs/assets/dashboard.png) | ![A6API Router 路由视图](docs/assets/routing.png) | ![A6API Router 用量视图](docs/assets/usage.png) |
 
 ---
 
@@ -119,6 +127,8 @@ A6API_ACTIVE_MODEL_WINDOW_S=21600
 ---
 
 ## 工作方式
+
+![A6API Router 架构总览](docs/assets/architecture-overview.svg)
 
 ```text
 Magpie 宿主
