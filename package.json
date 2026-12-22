@@ -34,6 +34,10 @@
     "CODE_OF_CONDUCT.md",
     "ROADMAP.md"
   ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/comicchang/magpie-a6api-router.git"
+  },
   "keywords": [
     "magpie",
     "magpie-plugin",
