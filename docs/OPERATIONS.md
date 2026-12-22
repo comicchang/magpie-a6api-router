@@ -56,11 +56,14 @@ The host runs one job, `a6api-maintenance`, every 60 seconds. The orchestrator r
 | `a6api-status` | 600s | read-only + snapshots | dashboard snapshot + A6API account cards |
 | `route-plan` | 900s | read-only | pool plan and deviation report |
 | `route-members` | 3600s | **writes membership** | only pool membership writer |
-| `route-alerts` | 60s | read-only | error-event drain |
+| `route-alerts` | 60s | **writes temp-blacklist & evictions** | error-event drain, multi-channel circuit breaker + pool-width guard, tiered `5m→10m→30m` blacklist TTL, Telegram alerts |
 | `route-health` | 900s | read-only | pool health readback |
 | `route-log-health` | 900s | read-only | error logs and measured slow channels |
 | `route-latency` | 1800s | **writes blocks** | slow-channel quarantine |
 | `route-bait` | 1800s | **writes blocks** | bait / price-bait quarantine |
+| `peak-profile` | 3600s | writes local profile | hourly peak/off-peak latency & price profile |
+| `route-prompt-inject` | 3600s | read-only + local cache | prompt-injection risk scan |
+| `test-guard` | 1800s | read-only | route/billing guard regression self-check |
 | `a6api-channels` | 7200s | writes local market snapshot | incremental market refresh |
 
 Route membership and quarantine stages honor `MAGPIE_A6_ROUTE_APPLY=0`; billing-guard uses `--apply --enable-executors` plus `billing-guard.executors-on`.
@@ -99,11 +102,19 @@ touch ~/.cache/magpie/billing-guard.disabled
 
 Delete the file to re-enable.
 
-## 6. Troubleshooting
+## 6. Multi-host peer sync & tiered circuit breaker
+
+- **Tiered temporary blacklist TTL** (`engine/a6api_pool_ops_channel_health.py`, feature `tiered_blacklist_ttl_v1`): progressive escalation `300s (5m) -> 600s (10m) -> 1800s (30m)` within a 2h strike reset window. Active unexpired bans do not slide/extend on repeated drain ticks; `price_spike` alerts are deduplicated per billing row timestamp.
+- **Multi-channel circuit breaker + pool-width guard** (`engine/cli/a6api_route_alert.py`, features `multi_channel_circuit_v1`, `pool_width_guard_v2`): isolates failing channels while ensuring the pool keeps at least the configured minimum surviving width.
+- **Per-host Dropbox shard sync** (`engine/peer_sync.py`, feature `peer_dropbox_sync_v2`): each gateway node atomically publishes only its own shard `<sync_dir>/peers/<host>.json` and merges read-only peer shards (unavailable channels, strikes, remediation stamps, pool meta, recent perf, measured hits). Algorithm parity across nodes is surfaced via `algo_digest` and `algo_drift_peers` in `GET /api/status` (`data.peerSync`).
+  - Override directory: `MAGPIE_PEER_SYNC_DIR=/path/to/sync` (default: `<real_home>/Dropbox/Config/a6api-sync`, resolving real user home even under `service-home`).
+  - Disable peer sync: `MAGPIE_PEER_SYNC_OFF=1`.
+
+## 7. Troubleshooting
 
 See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for the consolidated install and runtime table.
 
-## 7. Verification
+## 8. Verification
 
 ```bash
 python3 -m compileall -q engine scripts

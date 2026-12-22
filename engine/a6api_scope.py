@@ -49,7 +49,7 @@ except ImportError:
 
 REPO_ROOT = _find_optional_repo_root(__file__)
 if REPO_ROOT is not None and str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from ._host_bridge import yaml_safe_load as _yaml_load  # noqa: E402  # type: ignore[assignment]
 

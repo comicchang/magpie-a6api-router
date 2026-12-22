@@ -696,8 +696,16 @@ class _BlockParser:
 
 # ── 公共 API：safe_load ────────────────────────────────────
 
-def safe_load(text: str) -> Any:
-    """解析 YAML 字符串为 Python 对象（dict / list / str / int / float / bool / None）。"""
+def safe_load(stream: Any) -> Any:
+    """解析 YAML 字符串/字节串/文件对象为 Python 对象（兼容 PyYAML safe_load）。"""
+    if stream is None:
+        return None
+    if hasattr(stream, "read"):
+        stream = stream.read()
+    if isinstance(stream, (bytes, bytearray)):
+        text = bytes(stream).decode("utf-8")
+    else:
+        text = str(stream)
     if not text or not text.strip():
         return None
     parser = _BlockParser(text)

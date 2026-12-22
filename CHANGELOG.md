@@ -1,6 +1,20 @@
 # Changelog
 
-## [Unreleased] - 2026-12-13
+## [Unreleased] - 2026-12-22
+
+### Added
+
+- **Multi-host Dropbox shard peer sync (`engine/peer_sync.py`, `peer_dropbox_sync_v2`)**: per-host atomic shard publishing (`peers/<host>.json`) and read-only cross-node merge of temporary blacklists, strike counters, remediation stamps, pool metadata, measured hits, and recent performance. Surfacing `algo_digest` / `algo_drift_peers` in `GET /api/status` (`data.peerSync`), with real-home fallback (`pwd.getpwuid`) for isolated `service-home` deployments and secret/JWT scrubbing.
+- **Tiered temporary blacklist TTL (`tiered_blacklist_ttl_v1`)**: progressive `5m (300s) -> 10m (600s) -> 30m (1800s)` isolation with a 2-hour quiet strike reset window, non-sliding active-ban protection (prevents 60s drain write churn), and per-billing-row `price_spike` deduplication.
+- **Multi-channel circuit breaker + pool-width guard (`multi_channel_circuit_v1`, `pool_width_guard_v2`)**: isolates repeated failing channels in `a6api_route_alert.py` while preserving minimum healthy pool width.
+
+### Fixed
+
+- Resolved Layer 1 -> Layer 3 import in `engine/a6api_recent_perf.py` (uses `_compat.resolve_billing_state_dir` directly) and added explicit `stderr` logging for temporary blacklist write errors in `engine/cli/a6api_route_alert.py`.
+- Avoided shadowing plugin `scripts/` when `engine/a6api_scope.py` discovers an enclosing host repository (`sys.path.append` instead of `insert(0)`).
+- Isolated `pytest` peer-sync lock files under test temp directories (`PYTEST_CURRENT_TEST`) so production `~/.cache/a6api-router/` keeps exactly one lock file per host.
+
+## [0.3.6] - 2026-12-13
 
 ### Removed
 

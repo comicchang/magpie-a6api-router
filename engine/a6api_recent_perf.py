@@ -407,12 +407,12 @@ def load_recent_perf(
     report: dict = {"models": {}, "notes": [], "samples": 0,
                     "station": STATION}
     try:
-        from . import billing_events as be  # 惰性：与账本共用状态目录口径
+        from ._compat import resolve_billing_state_dir
     except (ImportError, ValueError) as exc:  # pragma: no cover - 环境损坏路径
-        report["notes"].append(f"事件账本不可用（{type(exc).__name__}: {exc}）；近窗性能微调跳过")
+        report["notes"].append(f"账单状态路径不可用（{type(exc).__name__}: {exc}）；近窗性能微调跳过")
         return report
     try:
-        base = state_dir if state_dir is not None else be.state_dir()
+        base = state_dir if state_dir is not None else resolve_billing_state_dir()
         path = __import__("pathlib").Path(base) / SNAPSHOT_NAME
         snapshot = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:

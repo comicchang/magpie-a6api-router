@@ -1522,7 +1522,11 @@ def _evaluate_burst_remediation(
                 blacklisted_channels.append(cid)
                 channel_ttl_s[cid] = c_ttl
                 channel_tiers[cid] = c_tier
-            except Exception:  # noqa: BLE001 — 单条写入失败不阻断其余渠道
+            except Exception as exc:  # noqa: BLE001 — 单条写入失败不阻断其余渠道，但显式记录
+                print(
+                    f"[route-alert] WARN 写入临时黑名单失败 ({model}/#{cid}): {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
                 continue
         for cid in already_blacklisted:
             try:
@@ -1535,7 +1539,11 @@ def _evaluate_burst_remediation(
                 refreshed_channels.append(cid)
                 channel_ttl_s[cid] = c_ttl
                 channel_tiers[cid] = c_tier
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 — 单条刷新失败不阻断其余渠道，但显式记录
+                print(
+                    f"[route-alert] WARN 刷新临时黑名单失败 ({model}/#{cid}): {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
                 continue
 
     active_quarantined = blacklisted_channels + refreshed_channels

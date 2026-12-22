@@ -128,7 +128,7 @@ export function loadStationsOverlay(env = process.env) {
   const empty = {
     path: "",
     schemaVersion: 1,
-    defaultFxRmbPerUsd: 6.72,
+    defaultFxRmbPerUsd: 7.0,
     privateModelPrefix: "",
     scenarioPriority: {},
     balanceAliases: {},
@@ -243,7 +243,7 @@ export function loadStationsOverlay(env = process.env) {
   return {
     path: file,
     schemaVersion: Number.isFinite(Number(meta.schema_version)) ? Number(meta.schema_version) : 1,
-    defaultFxRmbPerUsd: Number.isFinite(Number(meta.default_fx_rmb_per_usd)) ? Number(meta.default_fx_rmb_per_usd) : 6.72,
+    defaultFxRmbPerUsd: Number.isFinite(Number(meta.default_fx_rmb_per_usd)) ? Number(meta.default_fx_rmb_per_usd) : 7.0,
     privateModelPrefix: String(meta.private_model_prefix || "").trim().toLowerCase(),
     scenarioPriority,
     balanceAliases,

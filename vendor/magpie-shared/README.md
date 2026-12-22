@@ -13,13 +13,14 @@ Zero-dependency shared ESM library for [Magpie](https://github.com/yetone/magpie
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `MAGPIE_STATE_DIR` | `~/.local/share/magpie` | Base directory for persistent state ledgers |
-| `MAGPIE_CACHE_DIR` | `~/.cache/magpie` | Base directory for local snapshots & kill switches |
-| `MAGPIE_WORKSPACE` | *(auto-detect)* | Optional workspace root containing CLI adapters |
-| `MAGPIE_ENV_FILE` | *(none)* | Optional explicit env file (credentials are passed by Magpie via plugin `options.env` / `auth` hooks) |
-| `MAGPIE_PYTHON` | `command -v python3` | Runtime Python 3 executable override |
-| `MAGPIE_USAGE_SIDECAR` | `1` | Set to `0` to disable background usage sidecar polling |
-| `MAGPIE_BILLING_STATE_DIR` | `<state>/billing-guard` | Billing protection state directory |
+| `MAGPIE_STATE_DIR` | `~/.local/share/magpie` (falls back to existing `~/.local/share/dotai`, also reads `DOTAI_STATE_DIR`) | Base directory for persistent state ledgers |
+| `MAGPIE_CACHE_DIR` | `~/.cache/magpie` (falls back to existing `~/.cache/dotai`, also reads `DOTAI_CACHE_DIR`) | Base directory for local snapshots & kill switches |
+| `MAGPIE_STATIONS_FILE` | `~/.config/magpie/stations.json` *(if present; also reads `DOTAI_STATIONS_FILE`)* | Optional external station overlay JSON for custom provider domains & station metadata |
+| `MAGPIE_WORKSPACE` | *(auto-detect; also reads `DOTAI_REPO`)* | Optional workspace root containing CLI adapters |
+| `MAGPIE_ENV_FILE` | *(none; also reads `DOTAI_ENV_FILE`)* | Optional explicit env file (credentials are passed by Magpie via plugin `options.env` / `auth` hooks) |
+| `MAGPIE_PYTHON` | `command -v python3` *(also reads `DOTAI_PYTHON`)* | Runtime Python 3 executable override |
+| `MAGPIE_USAGE_SIDECAR` | `1` *(also reads `DOTAI_USAGE_SIDECAR`)* | Set to `0` to disable background usage sidecar polling |
+| `MAGPIE_BILLING_STATE_DIR` | `<state>/billing-guard` *(also reads `DOTAI_BILLING_STATE_DIR` / `BILLING_GUARD_STATE_DIR`)* | Billing protection state directory |
 
 ## Testing
 
