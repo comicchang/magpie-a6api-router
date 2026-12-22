@@ -128,7 +128,7 @@ A6API_CONSOLE_UID；绝不打印/落盘。
            更划算的候选页；锚取 p25 而非 min，且注入本地账本实测命中），逐行盖
            真实抓取时刻 `observed_at`（服务端自带值保留）后按
            (model_name, channel_id) 去重，原子覆盖写快照
-           docs/pricing-evidence/a6api.channels.json（归档纪律：覆盖同名文件、
+           data/pricing-evidence/a6api.channels.json（归档纪律：覆盖同名文件、
            禁新建日期后缀、历史由 git 管）。行集语义 = 每模型便宜端（非全市场
            13720 行）。拉取失败或行数 < --min-rows（默认 1000）→ exit 2 且
            不覆盖旧快照。供 ranker/供给检查/自愈器的静态判断。
@@ -409,7 +409,7 @@ UA = "curl/8.7.1"
 DEFAULT_BASE = (os.environ.get("A6API_BASE_URL") or "").strip().rstrip("/") or "https://cf.a6api.net"
 DEFAULT_TOKEN_NAME = env_get("MAGPIE_DEFAULT_TOKEN_NAME", "DOTAI_DEFAULT_TOKEN_NAME") or "dotai"
 MODELS_YML = REPO_ROOT / "profiles" / "omp" / "models.yml"
-TRACKED_CHANNELS = REPO_ROOT / "docs" / "pricing-evidence" / "a6api.channels.json"
+TRACKED_CHANNELS = REPO_ROOT / "data" / "pricing-evidence" / "a6api.channels.json"
 
 LOCAL_CHANNELS = resolve_state_path("pricing-evidence", "a6api.channels.json")
 # 自动刷新写本机状态，绝不覆盖仓库跟踪的快照（跨机 pull 冲突根因）。

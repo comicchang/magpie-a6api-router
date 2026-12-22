@@ -21,13 +21,13 @@
   "extra_model_prefixes": ["custom-gw"],
   "extra_target_models": [],
   "archive_files": {
-    "internal-corp": ["docs/pricing-evidence/internal-models-pricing.json", true, "rmb_per_million"]
+    "internal-corp": ["data/pricing-evidence/internal-models-pricing.json", true, "rmb_per_million"]
   },
   "local_pricing_drifts": [
     {
       "station_id": "internal-corp",
       "label": "internal-corp",
-      "pricing_file": "docs/pricing-evidence/internal-models-pricing.json",
+      "pricing_file": "data/pricing-evidence/internal-models-pricing.json",
       "rmb_per_usd": 7.18
     }
   ],

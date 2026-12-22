@@ -102,7 +102,7 @@ EXECUTORS_ON_PATH = resolve_cache_path("billing-guard.executors-on")
 # 名单门读点（scripts/a6api_route_pin.GUARD_VERDICTS_PATH）：verdicts 的派生投影。
 DENYLIST_VERDICTS_PATH = resolve_cache_path("billing-guard", "verdicts.json")
 MODELS_YML = REPO_ROOT / "profiles" / "omp" / "models.yml"
-TRACKED_QUOTES_PATH = REPO_ROOT / "docs" / "pricing-evidence" / "a6api.channels.json"
+TRACKED_QUOTES_PATH = REPO_ROOT / "data" / "pricing-evidence" / "a6api.channels.json"
 QUOTES_PATH = resolve_state_path("pricing-evidence", "a6api.channels.json")
 FALLBACK_PATH = REPO_ROOT / "profiles" / "omp" / "billing-route-fallback.json"
 GENERATED_DIR = REPO_ROOT / "magpie" / "generated"

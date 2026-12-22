@@ -325,7 +325,7 @@ def load_route_failures(state_dir=None, *, now=None,
 def _channels_snapshot_path(root) -> Path:
     """自动刷新写本机缓存；缓存缺失才读仓库快照（避免跟踪文件被脚本改写）。"""
     local = _resolve_state_path("pricing-evidence", "a6api.channels.json")
-    return local if local.is_file() else Path(root) / "docs/pricing-evidence/a6api.channels.json"
+    return local if local.is_file() else Path(root) / "data/pricing-evidence/a6api.channels.json"
 
 
 def _load_yaml(path) -> dict:
@@ -921,10 +921,10 @@ def collect_inputs(*, now=None, env: str | None = None, models_doc: dict | None 
             "notes": notes, "generated_at": _iso(now_ts)}
 
 
-# 站 → 本地存档证据文件（`docs/pricing-evidence/`）。只在**能复算归一价**时才自动比价；
+# 站 → 本地存档证据文件（`data/pricing-evidence/`）。只在**能复算归一价**时才自动比价；
 # 其余显式记 `comparable=false` + 原因，绝不半猜一个换算去指控价目漂移。
 ARCHIVE_FILES = {
-    "A6API": ("docs/pricing-evidence/a6api.channels.json", True,
+    "A6API": ("data/pricing-evidence/a6api.channels.json", True,
               "official_price_per_channel_row"),
     **(_OVERLAY.get("archive_files") or {}),
 }
@@ -1312,7 +1312,7 @@ def _drift(models_doc, channel_rows, root, notes) -> list[dict]:
                                 "registered_micros": int(registered),
                                 "evidence_micros": int(math.ceil(evidenced)),
                                 "basis": "registered_channel_reference_vs_official_list",
-                                "evidence": "docs/pricing-evidence/a6api.channels.json"})
+                                "evidence": "data/pricing-evidence/a6api.channels.json"})
     overlay_drifts = _load_stations_overlay().get("local_pricing_drifts") or ()
     for spec in overlay_drifts:
         if not isinstance(spec, dict):
