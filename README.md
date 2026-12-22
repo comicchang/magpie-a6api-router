@@ -208,3 +208,9 @@ The Python engine is a strict three-layer DAG. See [CONTRIBUTING.md](CONTRIBUTIN
 ## License
 
 MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE). A6API is a third-party service; this project is an independent client and is not affiliated with A6API.
+
+<!--
+  Routing Fortune (run `make fortune` for more):
+  Favor low-latency direct lanes, keep a safe backup pool width,
+  and never fight a 429 head-on.
+-->
