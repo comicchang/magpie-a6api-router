@@ -177,6 +177,8 @@ from ._compat import env_get, resolve_cache_path
 CHANNEL_HEALTH_PATH = resolve_cache_path("a6api-router", "channel-health.json")
 UNAVAILABLE_CHANNELS_PATH: Path | None = None
 UNAVAILABLE_CHANNEL_TTL_S = 6 * 3600
+TEMP_BLACKLIST_TTL_TIERS_S: tuple[int, ...] = (5 * 60, 10 * 60, 30 * 60)  # 分级递进熔断 TTL：5m → 10m → 30m
+TEMP_BLACKLIST_STRIKE_WINDOW_S = 2 * 3600.0  # 2 小时回溯窗：连续 2h 无再犯自动重置回 5 分钟档
 
 
 def _unavailable_channels_path(path: Path | None = None) -> Path:
@@ -263,6 +265,51 @@ def load_unavailable_channels(
     return out
 
 
+def _prune_strike_map(raw_strikes: Any, now_ts: float, strike_window_s: float) -> dict[str, dict[str, dict[str, Any]]]:
+    """清理超过回溯窗的历史熔断计数，返回干净的 `{model: {cid_str: {count, last_ts, last_expires_at}}}`。"""
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    if not isinstance(raw_strikes, dict):
+        return out
+    for m_key, m_entries in raw_strikes.items():
+        if not isinstance(m_key, str) or not m_key or not isinstance(m_entries, dict):
+            continue
+        kept: dict[str, dict[str, Any]] = {}
+        for k, v in m_entries.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                cid = int(k)
+                cnt = int(v.get("count") or 0)
+                last_ts = float(v.get("last_ts") or 0.0)
+                last_exp = float(v.get("last_expires_at") or last_ts)
+            except (TypeError, ValueError):
+                continue
+            anchor = max(last_ts, last_exp)
+            if cid > 0 and cnt > 0 and anchor > 0 and (now_ts - anchor) <= float(strike_window_s):
+                kept[str(cid)] = {
+                    "count": cnt,
+                    "last_ts": round(last_ts, 3),
+                    "last_expires_at": round(last_exp, 3),
+                }
+        if kept:
+            out[m_key] = kept
+    return out
+
+
+def _write_unavailable_doc(target: Path, now_ts: float, models_clean: dict[str, dict[str, float]], strikes_clean: dict[str, dict[str, dict[str, Any]]]) -> None:
+    doc: dict[str, Any] = {"schema_version": 1, "updated_at": round(now_ts, 3), "models": models_clean}
+    if strikes_clean:
+        doc["strikes"] = strikes_clean
+    payload = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+
 def record_unavailable_channel(
     model: str,
     channel_id: int,
@@ -272,8 +319,9 @@ def record_unavailable_channel(
     now: float | None = None,
     reason: str = "",
     errors: int = 0,
+    strikes: int = 0,
 ) -> None:
-    """将上游明确返回 `channel_disabled_or_unavailable` 的渠道记入有界 TTL 侧车（自动剪枝过期项）。"""
+    """将上游明确返回 `channel_disabled_or_unavailable` 的渠道记入有界 TTL 侧车（自动剪枝过期项并保留分级计数）。"""
     if not model or not isinstance(channel_id, int) or isinstance(channel_id, bool) or channel_id <= 0:
         return
     target = _unavailable_channels_path(path)
@@ -298,16 +346,14 @@ def record_unavailable_channel(
                 continue
         if kept:
             cleaned[m_key] = kept
+    strikes_clean = _prune_strike_map(
+        existing.get("strikes") if isinstance(existing, dict) else None,
+        now_ts,
+        TEMP_BLACKLIST_STRIKE_WINDOW_S,
+    )
     expires_at = round(now_ts + float(ttl_s), 3)
     cleaned.setdefault(model, {})[str(int(channel_id))] = expires_at
-    payload = json.dumps({"schema_version": 1, "updated_at": round(now_ts, 3), "models": cleaned}, ensure_ascii=False, indent=2) + "\n"
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
-        tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, target)
-    except OSError:
-        pass
+    _write_unavailable_doc(target, now_ts, cleaned, strikes_clean)
     if path is None:
         try:
             from . import peer_sync as _peer_sync
@@ -317,10 +363,100 @@ def record_unavailable_channel(
                 expires_at=expires_at,
                 reason=reason,
                 errors=errors,
+                strikes=strikes,
                 now=now_ts,
             )
         except Exception:  # noqa: BLE001
             pass
+
+
+def record_tiered_unavailable_channel(
+    model: str,
+    channel_id: int,
+    *,
+    tiers: tuple[float, ...] = TEMP_BLACKLIST_TTL_TIERS_S,
+    strike_window_s: float = TEMP_BLACKLIST_STRIKE_WINDOW_S,
+    path: Path | None = None,
+    now: float | None = None,
+    reason: str = "",
+    errors: int = 0,
+) -> tuple[float, int]:
+    """分级递进临时熔断（默认 5m → 10m → 30m）：
+
+    - 首次熔断（或距上次解禁已过回溯窗 `strike_window_s`）：1 档（5 分钟，短平快释放）；
+    - 同一次仍在封禁期内收到重复告警（`now < prev_exp`）：维持当前档位不误升级，且不缩短原到期时间；
+    - 解禁回池后在回溯窗内再次出问题（`now >= prev_exp`）：递增升级（5m → 10m → 30m 封顶）。
+    返回 `(applied_ttl_s, tier_level)`。
+    """
+    eff_tiers = tuple(float(t) for t in tiers if float(t) > 0) or (300.0, 600.0, 1800.0)
+    if not model or not isinstance(channel_id, int) or isinstance(channel_id, bool) or channel_id <= 0:
+        return eff_tiers[0], 1
+    target = _unavailable_channels_path(path)
+    now_ts = time.time() if now is None else float(now)
+    try:
+        existing = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        existing = {}
+    models_map = existing.get("models") if isinstance(existing, dict) else {}
+    if not isinstance(models_map, dict):
+        models_map = {}
+    cleaned: dict[str, dict[str, float]] = {}
+    for m_key, m_entries in models_map.items():
+        if not isinstance(m_key, str) or not isinstance(m_entries, dict):
+            continue
+        kept = {}
+        for k, v in m_entries.items():
+            try:
+                if int(k) > 0 and float(v) > now_ts:
+                    kept[str(int(k))] = float(v)
+            except (TypeError, ValueError):
+                continue
+        if kept:
+            cleaned[m_key] = kept
+
+    strikes_clean = _prune_strike_map(
+        existing.get("strikes") if isinstance(existing, dict) else None,
+        now_ts,
+        strike_window_s,
+    )
+    cid_str = str(int(channel_id))
+    prev_exp = float((cleaned.get(model) or {}).get(cid_str) or 0.0)
+    prev_strike = (strikes_clean.get(model) or {}).get(cid_str)
+    prev_count = int(prev_strike.get("count") or 0) if isinstance(prev_strike, dict) else 0
+
+    if prev_exp > now_ts:
+        # 仍在当前封禁窗口内：属同一次突发，维持原档位避免单次风暴秒升最高档
+        strike_count = max(1, min(prev_count or 1, len(eff_tiers)))
+    elif prev_count > 0:
+        # 上一次封禁已到期放回池子，在回溯窗内再次故障：递增升级
+        strike_count = min(prev_count + 1, len(eff_tiers))
+    else:
+        strike_count = 1
+
+    ttl_s = eff_tiers[strike_count - 1]
+    expires_at = round(max(prev_exp, now_ts + ttl_s), 3)
+    cleaned.setdefault(model, {})[cid_str] = expires_at
+    strikes_clean.setdefault(model, {})[cid_str] = {
+        "count": strike_count,
+        "last_ts": round(now_ts, 3),
+        "last_expires_at": expires_at,
+    }
+    _write_unavailable_doc(target, now_ts, cleaned, strikes_clean)
+    if path is None:
+        try:
+            from . import peer_sync as _peer_sync
+            _peer_sync.publish_unavailable(
+                model,
+                int(channel_id),
+                expires_at=expires_at,
+                reason=reason,
+                errors=errors,
+                strikes=strike_count,
+                now=now_ts,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    return float(ttl_s), int(strike_count)
 
 
 def channel_deny_channels(model: str | None,
@@ -790,6 +926,8 @@ __all__ = [
     "POOL_EVICT_CACHE_HIT_BPS",
     "PRICE_ASC_HIJACK_ADMIT_TOL",
     "PRICE_ASC_HIJACK_EVICT_TOL",
+    "TEMP_BLACKLIST_STRIKE_WINDOW_S",
+    "TEMP_BLACKLIST_TTL_TIERS_S",
     "UNAVAILABLE_CHANNELS_PATH",
     "UNAVAILABLE_CHANNEL_TTL_S",
     "_BLEED_BAD_FAILURE_CODES",
@@ -818,5 +956,6 @@ __all__ = [
     "is_circuit_blocked",
     "load_a6api_charge_rows",
     "load_unavailable_channels",
+    "record_tiered_unavailable_channel",
     "record_unavailable_channel",
 ]

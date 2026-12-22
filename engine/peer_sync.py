@@ -270,6 +270,7 @@ def algo_manifest() -> dict[str, Any]:
         spec.update({
             "multi_circuit_min_errors": _ra.MULTI_CHANNEL_CIRCUIT_MIN_ERRORS,
             "multi_min_remaining_width": _ra.MULTI_CHANNEL_MIN_REMAINING_WIDTH,
+            "temp_blacklist_ttl_tiers_s": list(_ra.TEMP_BLACKLIST_TTL_TIERS_S),
         })
     except Exception:  # noqa: BLE001
         pass
@@ -278,6 +279,7 @@ def algo_manifest() -> dict[str, Any]:
     ).hexdigest()[:12]
     features = [
         "multi_channel_circuit_v1",
+        "tiered_blacklist_ttl_v1",
         "pool_width_guard_v2",
         "peer_dropbox_sync_v2",
         "account_scoped_meta_v1",
@@ -528,6 +530,9 @@ def _prune_unavailable(raw_map: Any, now_ts: float) -> dict[str, dict[str, dict[
                 errs = _valid_num(info.get("errors"))
                 if errs is not None and errs > 0:
                     meta["errors"] = int(errs)
+                stks = _valid_num(info.get("strikes"))
+                if stks is not None and stks > 0:
+                    meta["strikes"] = int(stks)
             else:
                 continue
             # 拒绝异常超长未来 TTL（>24h）
@@ -848,6 +853,7 @@ def publish_unavailable(
     expires_at: float,
     reason: str = "",
     errors: int = 0,
+    strikes: int = 0,
     now: float | None = None,
     sync_dir: str | Path | None = None,
 ) -> bool:
@@ -874,6 +880,9 @@ def publish_unavailable(
         err_n = _valid_num(errors)
         if err_n is not None and err_n > 0:
             entry["errors"] = int(err_n)
+        stk_n = _valid_num(strikes)
+        if stk_n is not None and stk_n > 0:
+            entry["strikes"] = int(stk_n)
         m_map[str(cid)] = entry
 
     return _update_own_doc(_mutate, now=now, sync_dir=sync_dir)

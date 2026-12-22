@@ -216,3 +216,91 @@ def test_failed_sync_optimize_does_not_poison_cooldown_for_drain(
     res_ok = ra._sync_optimize_model("deepseek-v4.1-flash-1214", reason="test_drain", root=tmp_path, now=now + 30, force_refresh=True)
     assert res_ok["ok"] is True
     assert res_ok["reason"] == "applied"
+
+
+def test_tiered_blacklist_ttl_escalates_on_repeat_offense_and_resets_after_quiet_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """分级递进封禁：首犯 5m → 封禁期内不误升级 → 解禁后再犯升 10m → 再犯升 30m 封顶 → 静默 >2h 重置回 5m。"""
+    model = "deepseek-v4.1-flash-1214"
+    unavail = tmp_path / "unavailable.json"
+    t0 = 1_797_920_000.0
+
+    # 1. 首次触发：1 档 5 分钟（300s）
+    ttl1, tier1 = ch_health.record_tiered_unavailable_channel(
+        model, 7986, path=unavail, now=t0, reason="multi_channel_circuit", errors=4,
+    )
+    assert (ttl1, tier1) == (300.0, 1)
+    assert 7986 in ch_health.load_unavailable_channels(model, path=unavail, now=t0 + 290)
+    assert 7986 not in ch_health.load_unavailable_channels(model, path=unavail, now=t0 + 305)
+
+    # 2. 同一次仍在封禁期内（t0+30 < t0+300）重复告警：不误升级，保持 1 档
+    ttl_mid, tier_mid = ch_health.record_tiered_unavailable_channel(
+        model, 7986, path=unavail, now=t0 + 30, reason="multi_channel_circuit", errors=5,
+    )
+    assert (ttl_mid, tier_mid) == (300.0, 1)
+
+    # 3. 5 分钟解禁回池后再次故障（t1 = t0 + 400）：升至 2 档 10 分钟（600s）
+    t1 = t0 + 400
+    ttl2, tier2 = ch_health.record_tiered_unavailable_channel(
+        model, 7986, path=unavail, now=t1, reason="multi_channel_circuit", errors=4,
+    )
+    assert (ttl2, tier2) == (600.0, 2)
+    assert 7986 in ch_health.load_unavailable_channels(model, path=unavail, now=t1 + 590)
+    assert 7986 not in ch_health.load_unavailable_channels(model, path=unavail, now=t1 + 605)
+
+    # 4. 10 分钟解禁回池后第 3 次故障（t2 = t1 + 700）：升至 3 档 30 分钟（1800s）
+    t2 = t1 + 700
+    ttl3, tier3 = ch_health.record_tiered_unavailable_channel(
+        model, 7986, path=unavail, now=t2, reason="multi_channel_circuit", errors=6,
+    )
+    assert (ttl3, tier3) == (1800.0, 3)
+    assert 7986 in ch_health.load_unavailable_channels(model, path=unavail, now=t2 + 1790)
+
+    # 5. 第 4 次再犯（t3 = t2 + 1900）：保持 30 分钟封顶
+    t3 = t2 + 1900
+    ttl4, tier4 = ch_health.record_tiered_unavailable_channel(
+        model, 7986, path=unavail, now=t3, reason="multi_channel_circuit", errors=6,
+    )
+    assert (ttl4, tier4) == (1800.0, 3)
+
+    # 6. 上次封禁结束后安静超过 2 小时（t4 = t3 + 1800 + 7205）：重置回 1 档 5 分钟
+    t4 = t3 + 1800 + 7205
+    ttl_reset, tier_reset = ch_health.record_tiered_unavailable_channel(
+        model, 7986, path=unavail, now=t4, reason="multi_channel_circuit", errors=3,
+    )
+    assert (ttl_reset, tier_reset) == (300.0, 1)
+
+    # 7. 端到端通过 investigate 触发多渠道熔断，首轮返回 ttl_s=300 与 channel_tiers={"7986": 1}
+    channels = tmp_path / "a6api.channels.json"
+    _write_channels_snapshot(channels, model, [{"channel_id": cid} for cid in (7986, 7896, 5243, 5244)])
+    monkeypatch.delenv("MAGPIE_A6_ROUTE_APPLY", raising=False)
+    monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default"])
+    monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (True, "ok"))
+    monkeypatch.setattr(ra, "_notify_telegram_burst", lambda **kw: True)
+    monkeypatch.setattr(ra, "_notify_multi_channel", lambda *a, **kw: True)
+    mapping = {
+        **{f"r-a-{i}": {"channel_id": 7896, "model_name": model, "type": 5} for i in range(4)},
+        "r-b-0": {"channel_id": 5243, "model_name": model, "type": 5},
+    }
+    monkeypatch.setattr(ra, "_resolve_batch", lambda rids: ({r: mapping[r] for r in rids if r in mapping}, None))
+    alert = {
+        "alert_id": "a-tier-1",
+        "ts": _iso(t4 + 10),
+        "station": "a6api",
+        "provider": "a6api",
+        "model": model,
+        "status": 400,
+        "reason": "stream_mid_failure",
+        "request_id": "r-a-3",
+        "burst_request_ids": list(mapping.keys()),
+    }
+    res = ra.investigate(
+        alert, state_dir=tmp_path, wait_s=0, balance=False,
+        unavailable_path=unavail, channels_path=channels, now=t4 + 12, investigator="drain",
+    )
+    rem = res["remediation"]
+    assert rem["action"] == "multi_channel_circuit_evicted"
+    assert rem["ttl_s"] == 300
+    assert rem["channel_tiers"] == {"7896": 1}
+
