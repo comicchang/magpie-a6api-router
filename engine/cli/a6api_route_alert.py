@@ -2009,6 +2009,7 @@ def scan_passive_anomalies(
         rows = a6.get("rows") if isinstance(a6, dict) else None
         if isinstance(rows, list):
             billed_by_ch: dict[tuple[str, int], list[float]] = defaultdict(list)
+            billed_latest_ts: dict[tuple[str, int], float] = {}
             eff_by_model: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])  # [quota, prompt, count]
             cs_frt_by_model: dict[str, list[float]] = defaultdict(list)
             cs_tps_by_model: dict[str, list[float]] = defaultdict(list)
@@ -2035,6 +2036,8 @@ def scan_passive_anomalies(
                 billed_inp = _num(other.get("marketplace_price_input_micros"))
                 if cid is not None and billed_inp is not None and billed_inp > 0:
                     billed_by_ch[(model, cid)].append(billed_inp)
+                    if ts > billed_latest_ts.get((model, cid), 0.0):
+                        billed_latest_ts[(model, cid)] = ts
                 quota = _num(row.get("quota"))
                 ptok = _num(row.get("prompt_tokens"))
                 if quota is not None and quota > 0 and ptok is not None and ptok >= 10_000:
@@ -2086,6 +2089,7 @@ def scan_passive_anomalies(
                         "billed_micros": round(med_billed, 1),
                         "snapshot_micros": round(snap_price, 1),
                         "samples": len(prices),
+                        "latest_ts": round(billed_latest_ts.get((model, cid), 0.0), 3),
                         "blacklist": ratio >= PRICE_SPIKE_LISTED_BLACKLIST_RATIO,
                     })
 
@@ -2223,6 +2227,12 @@ def drain(*, state_dir: str | Path | None = None, max_jobs: int = DEFAULT_DRAIN_
                 for item in items:
                     if item.get("blacklist") and _valid_channel_id(item.get("channel_id")):
                         item_cid = int(item["channel_id"])
+                        ps_key = f"price_spike_bl:{model}:{item_cid}"
+                        cur_sample_ts = _num(item.get("latest_ts"))
+                        prev_sample_ts = float(rem_state.get(ps_key, 0.0) or 0.0)
+                        # 仅当出现晚于上次已处置账单的新样本时才再次封禁/升级，避免 30 分钟回看窗把同一批旧涨价反复重判
+                        if cur_sample_ts is not None and cur_sample_ts > 0 and prev_sample_ts > 0 and cur_sample_ts <= prev_sample_ts:
+                            continue
                         can_bl, _bl_guard = _can_safely_blacklist_channel(
                             model, item_cid, channels_path=ch_path_obj, unavailable_path=unavail, now=stamp,
                         )
@@ -2240,6 +2250,8 @@ def drain(*, state_dir: str | Path | None = None, max_jobs: int = DEFAULT_DRAIN_
                                 reason=str(item.get("kind") or "price_spike"),
                                 errors=int(item.get("samples") or 1),
                             )
+                            rem_state[ps_key] = float(cur_sample_ts) if (cur_sample_ts is not None and cur_sample_ts > 0) else float(stamp)
+                            state_dirty = True
                         except Exception:  # noqa: BLE001
                             pass
                 if attempted >= MAX_SYNC_OPT_PER_DRAIN:

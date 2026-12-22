@@ -234,11 +234,13 @@ def test_tiered_blacklist_ttl_escalates_on_repeat_offense_and_resets_after_quiet
     assert 7986 in ch_health.load_unavailable_channels(model, path=unavail, now=t0 + 290)
     assert 7986 not in ch_health.load_unavailable_channels(model, path=unavail, now=t0 + 305)
 
-    # 2. 同一次仍在封禁期内（t0+30 < t0+300）重复告警：不误升级，保持 1 档
+    # 2. 同一次仍在封禁期内（t0+30 < t0+300）重复告警：不误升级、不滑动延寿原到期时间
+    exp_before = json.loads(unavail.read_text(encoding="utf-8"))["models"][model]["7986"]
     ttl_mid, tier_mid = ch_health.record_tiered_unavailable_channel(
         model, 7986, path=unavail, now=t0 + 30, reason="multi_channel_circuit", errors=5,
     )
     assert (ttl_mid, tier_mid) == (300.0, 1)
+    assert json.loads(unavail.read_text(encoding="utf-8"))["models"][model]["7986"] == exp_before
 
     # 3. 5 分钟解禁回池后再次故障（t1 = t0 + 400）：升至 2 档 10 分钟（600s）
     t1 = t0 + 400
@@ -303,4 +305,64 @@ def test_tiered_blacklist_ttl_escalates_on_repeat_offense_and_resets_after_quiet
     assert rem["action"] == "multi_channel_circuit_evicted"
     assert rem["ttl_s"] == 300
     assert rem["channel_tiers"] == {"7896": 1}
+
+
+def test_drain_price_spike_does_not_slide_or_reban_same_stale_rows_after_5m_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """drain() 30m 涨价回看窗不滑动续期、5m 解禁后不对同一批旧账单重判升级，仅新账单才升 2 档 10m。"""
+    model = "deepseek-v4.1-flash-1214"
+    t0 = 1_797_930_000.0
+    unavail = tmp_path / "unavail.json"
+    channels = tmp_path / "a6api.channels.json"
+    channels.write_text(
+        json.dumps([
+            {"model_name": model, "channel_id": 7986, "listing_availability": 1, "input_price_micros": 1000, "observed_at": _iso(t0 - 60)},
+        ]),
+        encoding="utf-8",
+    )
+    cs_path = tmp_path / "charge_snapshot.json"
+
+    def _write_cs(row_ts: float) -> None:
+        cs_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "stations": {
+                    "a6api": {
+                        "rows": [
+                            {"type": 2, "created_at": row_ts - 10, "model_name": model, "channel": 7986, "prompt_tokens": 50000, "quota": 200, "other": json.dumps({"marketplace_price_input_micros": 2500})},
+                            {"type": 2, "created_at": row_ts, "model_name": model, "channel": 7986, "prompt_tokens": 50000, "quota": 210, "other": json.dumps({"marketplace_price_input_micros": 2600})},
+                        ]
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+
+    monkeypatch.delenv("MAGPIE_A6_ROUTE_APPLY", raising=False)
+    monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default"])
+    monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (True, "ok"))
+
+    _write_cs(t0 - 30)
+    ra.drain(state_dir=tmp_path, now=t0, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
+    doc1 = json.loads(unavail.read_text(encoding="utf-8"))
+    exp1 = doc1["models"][model]["7986"]
+    assert exp1 == pytest.approx(t0 + 300.0, abs=0.01)
+    assert doc1["strikes"][model]["7986"]["count"] == 1
+
+    # 60s 后再跑 drain：仍在封禁期内，不滑动延寿
+    ra.drain(state_dir=tmp_path, now=t0 + 60, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
+    assert json.loads(unavail.read_text(encoding="utf-8"))["models"][model]["7986"] == exp1
+
+    # 360s 后（5 分钟解禁到期）：同一批旧账单（t0-30）不得触发重拉黑或升级
+    ra.drain(state_dir=tmp_path, now=t0 + 360, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
+    assert ch_health.load_unavailable_channels(model, path=unavail, now=t0 + 360) == set()
+
+    # 420s 时出现真正的新涨价账单（t0+400）：正常再次拉黑并升至 2 档 10 分钟（600s）
+    _write_cs(t0 + 400)
+    ra.drain(state_dir=tmp_path, now=t0 + 420, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
+    doc2 = json.loads(unavail.read_text(encoding="utf-8"))
+    assert doc2["models"][model]["7986"] == pytest.approx(t0 + 420 + 600.0, abs=0.01)
+    assert doc2["strikes"][model]["7986"]["count"] == 2
+
 

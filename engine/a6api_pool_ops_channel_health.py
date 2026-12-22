@@ -425,16 +425,17 @@ def record_tiered_unavailable_channel(
     prev_count = int(prev_strike.get("count") or 0) if isinstance(prev_strike, dict) else 0
 
     if prev_exp > now_ts:
-        # 仍在当前封禁窗口内：属同一次突发，维持原档位避免单次风暴秒升最高档
+        # 仍在当前封禁窗口内：属同一次事件，严禁滑动延寿原到期时间或重复刷盘/刷 Dropbox
         strike_count = max(1, min(prev_count or 1, len(eff_tiers)))
-    elif prev_count > 0:
+        return float(eff_tiers[strike_count - 1]), int(strike_count)
+    if prev_count > 0:
         # 上一次封禁已到期放回池子，在回溯窗内再次故障：递增升级
         strike_count = min(prev_count + 1, len(eff_tiers))
     else:
         strike_count = 1
 
     ttl_s = eff_tiers[strike_count - 1]
-    expires_at = round(max(prev_exp, now_ts + ttl_s), 3)
+    expires_at = round(now_ts + ttl_s, 3)
     cleaned.setdefault(model, {})[cid_str] = expires_at
     strikes_clean.setdefault(model, {})[cid_str] = {
         "count": strike_count,
