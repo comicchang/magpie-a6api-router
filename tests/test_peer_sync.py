@@ -1506,6 +1506,33 @@ def test_route_alert_and_prompt_inject_telegram_dedup_across_peers(
     assert len(sent_calls) == 1
 
 
+def test_host_bridge_notify_telegram_does_not_double_dedup_when_delegating_to_host(monkeypatch):
+    """委托宿主 scripts.notify_telegram 时绝不先调 /v1/dedup/check，避免 mutating check-and-set 自吞告警。"""
+    import types
+    import urllib.request
+    from engine import _host_bridge as hb
+
+    http_calls: list[str] = []
+
+    def _boom_urlopen(req, *args, **kwargs):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        http_calls.append(url)
+        raise AssertionError(f"unexpected direct HTTP call before host delegation: {url}")
+
+    host_calls: list[tuple[str, str, str]] = []
+    fake_host = types.SimpleNamespace(
+        notify=lambda title, message, url="", timeout=8.0: (host_calls.append((title, message, url)) or True)
+    )
+    monkeypatch.setenv("TELEGRAM_RELAY_URL", "http://relay.example.invalid:8877")
+    monkeypatch.setattr(urllib.request, "urlopen", _boom_urlopen)
+    monkeypatch.setattr(hb, "_try_import", lambda name: fake_host if name == "scripts.notify_telegram" else None)
+
+    assert hb.notify_telegram("title", "body", url="https://cf.a6api.net/") is True
+    assert http_calls == []
+    assert host_calls == [("title", "body", "https://cf.a6api.net/")]
+
+
+
 
 
 

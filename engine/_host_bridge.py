@@ -211,21 +211,9 @@ def notify_telegram(
 
     if env_get("MAGPIE_A6_NO_NOTIFY", "DOTAI_A6_NO_NOTIFY") == "1":
         return False
-    # Client-side dedup: check relay for recent identical alerts before sending.
-    relay_base = env_get(
-        "TELEGRAM_RELAY_URL", "MAGPIE_TELEGRAM_RELAY_URL", "DOTAI_TELEGRAM_RELAY_URL"
-    ).rstrip("/")
-    if relay_base:
-        check_url = relay_base.rstrip("/") + "/v1/dedup/check"
-        try:
-            from urllib.parse import quote as _q
-            import urllib.request as _ur
-            with _ur.urlopen(f"{check_url}?text={_q(message[:300])}", timeout=3.0) as _r:
-                _d = json.loads(_r.read().decode("utf-8", errors="replace"))
-            if _d.get("deduped"):
-                return True
-        except Exception:
-            pass  # network error on check -> proceed with send
+
+    # 优先委托宿主 scripts.notify_telegram（由其单次执行去重与投递，
+    # 严禁在委托前先调 /v1/dedup/check，否则 mutating check-and-set 会让宿主二次检查必然命中 deduped=true 而吞掉整条告警）。
     mod = _try_import("scripts.notify_telegram")
     if mod is not None and hasattr(mod, "notify"):
         return bool(mod.notify(title, message, url=url, timeout=timeout))
@@ -234,6 +222,18 @@ def notify_telegram(
         "TELEGRAM_RELAY_URL", "MAGPIE_TELEGRAM_RELAY_URL", "DOTAI_TELEGRAM_RELAY_URL"
     ).rstrip("/")
     if relay_url:
+        if env_get("MAGPIE_A6_DEDUP_DISABLE", "DOTAI_A6_DEDUP_DISABLE") != "1":
+            relay_base = relay_url[:-len("/v1/send")] if relay_url.endswith("/v1/send") else relay_url
+            check_url = f"{relay_base}/v1/dedup/check"
+            try:
+                from urllib.parse import quote as _q
+
+                with urllib.request.urlopen(f"{check_url}?text={_q(message[:300])}", timeout=3.0) as _r:
+                    _d = json.loads(_r.read().decode("utf-8", errors="replace"))
+                if _d.get("deduped"):
+                    return True
+            except Exception:
+                pass  # network error on check -> proceed with send
         endpoint = relay_url if relay_url.endswith("/v1/send") else f"{relay_url}/v1/send"
         html_text = _format_telegram_html(title, message, url)
         if not html_text:
@@ -246,8 +246,8 @@ def notify_telegram(
         chat_id = (os.environ.get("TELEGRAM_RELAY_CHAT_ID") or "").strip()
         if chat_id:
             payload_dict["chat_id"] = chat_id
-        thread_id = (os.environ.get("TELEGRAM_RELAY_THREAD_ID") or "").strip()
-        if thread_id:
+        thread_id = env_get("TELEGRAM_RELAY_THREAD_ID", "DOTAI_TELEGRAM_RELAY_THREAD_ID")
+        if thread_id and thread_id.lower() not in ("none", "off", "0"):
             payload_dict["thread_id"] = thread_id
         payload = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
