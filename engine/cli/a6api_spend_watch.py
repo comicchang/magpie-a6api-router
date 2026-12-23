@@ -166,12 +166,13 @@ DEFAULT_FETCH_WORKERS = a6api_scope.DEFAULT_FETCH_WORKERS
 
 DEFAULT_THRESHOLDS = {
     "min_balance": 1.0,
-    "hourly_budget": 0.50,  # 2026-11-13 事故校准：事故前一小时峰值为 $0.214（16 时），事故第 2 小时 $2.168；0.50 在两态间留 ≥2.3× 余量（原 0.75 不影响本次触发轮次，下调是为更慢烧钱形态提前一轮）
+    "hourly_budget": 1.50,  # 常规重度编码峰值为 $0.4–$0.6/h；$1.50/h 对应异常失控烧钱才告警
     "daily_budget": None,  # 默认不设每日消费限额（仅显式传 --daily-budget > 0 时启用）
-    "max_model_share": 0.6,  # 2026-11-13 校准：0.55 在当日 17:00 轮询误报 deepseek 56% 集中度（无事故日）；0.6 时 gemini mix 21:00 触发，debt/hourly/daily 已于 20:00 覆盖，无需提前
+    "max_model_share": 0.6,
     # 命中门槛不自持数值：None = 按模型取 route_pin.CACHE_FLOORS 派生值
     # （= max(告警下界, 生效池地板)，池会剔除的区段不静默）；显式传值仍有最高优先级。
     "min_cache_bps": None,
+    "min_cache_channel_reqs": 10,  # 单渠道至少 10 次流量才评 24h 低命中（杜绝 1 次流量误报）
     "price_drift_ratio": 2.0,
     # 峰时溢价路由（peak）：渠道挂牌价随小时浮动（实测 deepseek #7076 12h 7400µ → 14h 14800µ=2×，
     # #6932 7500µ → 13500µ；而 #3853/#7085 全天平价）。平台 price_asc 只看基础挂牌价，
@@ -801,13 +802,17 @@ def evaluate(
         used_channels = entry.get("channels") or {}
         limit = _alert_bps(thresholds, "min_cache_bps", model)
         low: list[tuple[int, float, int]] = []  # (channel, 24h 命中 bps, 当日流量次数)
+        min_ch_reqs = int(thresholds.get("min_cache_channel_reqs") or 10)
         for row in market_rows:
             channel = int(row.get("channel_id") or 0)
             if channel not in used_channels:
                 continue
+            ch_reqs = int(used_channels[channel])
+            if ch_reqs < min_ch_reqs:
+                continue
             hit = row.get("cache_hit_rate_24h")
             if isinstance(hit, (int, float)) and hit < limit:
-                low.append((channel, float(hit), int(used_channels[channel])))
+                low.append((channel, float(hit), ch_reqs))
         if low:
             alerts.append(_cache_alert(model, low, limit))
         billed = entry.get("billed_input_micros")
@@ -1467,12 +1472,26 @@ def notify(alerts: list[dict]) -> bool:
         except OSError:
             mac_ok = False
     tg_ok = False
-    if not os.environ.get("PYTEST_CURRENT_TEST"):
+    # Telegram 仅推送 P0 资金/监控故障告警；P1 诊断项（peak/drift/stale-price/cache/served-drift）
+    # 仍完整落盘 alerts.jsonl / alerts-latest.json / 完成包，不再轰炸 Telegram。
+    tg_alerts = [
+        a for a in alerts
+        if (
+            a.get("kind") in ALERTS_P0_KINDS
+            or a.get("kind") == "monitor_error"
+            or a.get("severity") == "P0"
+            or "kind" not in a
+        )
+    ]
+    if tg_alerts and not os.environ.get("PYTEST_CURRENT_TEST"):
+        tg_p0_text = "\n".join(f"- {a['msg']}" for a in tg_alerts)[:3500]
         try:
             from .._host_bridge import notify_telegram as _tg_notify
-            tg_ok = bool(_tg_notify(f"[{_HOST.split('.')[0]}] {title}", tg_text, url=url))
+            tg_ok = bool(_tg_notify(f"[{_HOST.split('.')[0]}] {title}", tg_p0_text, url=url))
         except Exception:
             tg_ok = False
+    if not tg_alerts:
+        return True
     return mac_ok or tg_ok
 
 
@@ -1829,8 +1848,9 @@ def main(argv: list[str] | None = None) -> int:
                     bal = d.get("balance_usd")
                     if not aid or aid == resolved_account_id:
                         continue
+                    # 已耗尽（≤$0.01）的非主用备用账号不再按 P0 反复推送告警
                     if (isinstance(bal, (int, float)) and not isinstance(bal, bool)
-                            and bal < args.min_balance):
+                            and 0.01 < bal < args.min_balance):
                         alerts.append({
                             "kind": "balance", "key": f"balance:{aid}",
                             "severity": "P0", "account": aid,
@@ -1961,6 +1981,17 @@ def main(argv: list[str] | None = None) -> int:
                     peer_last = _peer_sync.peer_notify_stamp(
                         _spend_sync_key(key), now=now_epoch, max_age_s=cd, frame=peer_frame,
                     )
+                    if key == "balance":
+                        # 与 billing-guard 低余额 runway P0 共享 2h 去重，避免两套监控重叠推余额告警
+                        bg_last = _peer_sync.peer_notify_stamp(
+                            "billing_p0:default:runway",
+                            now=now_epoch,
+                            max_age_s=7200.0,
+                            include_self=True,
+                            frame=peer_frame,
+                        )
+                        if bg_last > 0 and 0 <= now_epoch - bg_last < 7200.0:
+                            continue
                     if peer_last > 0 and 0 <= now_epoch - peer_last < cd:
                         continue
                     filtered_due.add(key)

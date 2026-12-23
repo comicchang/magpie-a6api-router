@@ -47,7 +47,8 @@ SYNC_OPT_REFRESH_STALE_S = 180.0  # 触发同步优化时，若该模型快照�
 SYNC_OPT_CHARGE_FRESH_S = 90.0  # 单模型近 2h 账单快照增量刷新最小间隔（避免重复拉 /api/log/self）
 SYNC_OPT_CHARGE_WINDOW_S = 2 * 3600.0  # 同步优化前拉取单模型近 2h 实结行供 recent_perf 实时识别劣化渠道
 MAX_SYNC_OPT_PER_DRAIN = 2  # 单次 60s drain 最多执行 2 个模型的同步优化（保超时预算）
-MULTI_CHANNEL_NOTIFY_COOLDOWN_S = 900.0  # 同模型多渠道透传提醒最小间隔（15 分钟）
+MULTI_CHANNEL_NOTIFY_COOLDOWN_S = 1800.0  # 同模型 Telegram 告警最小间隔（30 分钟）
+ALERT_MIN_BLACKLIST_TTL_S = 1800.0  # 仅当渠道拉黑满 30 分钟（≥1800s）才推送 Telegram，5m/10m 短风控静默处理
 REMEDIATION_STATE_NAME = "route-alert-remediation-state.json"
 BURST_ELIGIBLE_STATUS = {400, 404, 408, 429}
 BURST_ELIGIBLE_REASONS = {
@@ -836,18 +837,25 @@ def _notify_telegram_burst(
     remaining_candidates: int | None = None,
     ttl_s: float | None = None,
     channel_ttl_s: dict[int, float] | None = None,
+    alert_reason: str = "",
 ) -> bool:
-    """高频报错时投递 Telegram 提醒（单渠道/多渠道分级风控移出 或 多渠道透传待人工排查）。"""
+    """渠道风控拉黑满 30 分钟时投递 Telegram 提醒（区分报错 vs 性能异常，绝不把缓存/慢响应误报为报错）。"""
     host = _facade_attr("_host_tag", _host_tag)()
     url = os.environ.get("A6API_CONSOLE_URL", "https://cf.a6api.net/")
+    _reason_labels = {
+        "a6api_cache_drop": ("缓存掉档", "次低缓存"),
+        "a6api_slow_response": ("响应过慢", "次慢响应"),
+        "a6api_price_spike": ("计费涨价", "次涨价"),
+    }
+    label, unit = _reason_labels.get(alert_reason, ("高频报错", "次报错"))
     if kind == "single_channel":
         cid = next(iter(channel_counts))
         eff_ttl = float(ttl_s) if ttl_s is not None else float(TEMP_BLACKLIST_TTL_TIERS_S[0])
         ttl_min = max(1, int(round(eff_ttl / 60)))
-        title = f"[A6API 单渠道高频报错] {model}"
+        title = f"[A6API 单渠道{label}] {model}"
         message = (
             f"节点: {host}\n"
-            f"近5分钟 {total_errors} 次报错均来自渠道 #{cid}，已临时拉黑 {ttl_min} 分钟"
+            f"近5分钟 {total_errors} {unit}均来自渠道 #{cid}，已临时拉黑 {ttl_min} 分钟"
             f"（移出订阅池: {evict_reason or 'skipped'}）"
         )
     else:
@@ -855,7 +863,7 @@ def _notify_telegram_burst(
         ch_summary = ", ".join(f"#{cid}×{cnt}" for cid, cnt in ordered[:5])
         if len(ordered) > 5:
             ch_summary += f" 等{len(ordered)}个渠道"
-        title = f"[A6API 多渠道高频报错] {model}"
+        title = f"[A6API 多渠道{label}] {model}"
         if blacklisted_channels:
             ttl_map = channel_ttl_s or {}
             ev_str = ", ".join(
@@ -870,14 +878,14 @@ def _notify_telegram_burst(
             )
             message = (
                 f"节点: {host}\n"
-                f"近5分钟 {total_errors} 次报错涉及 {len(ordered)} 个渠道（{ch_summary}）\n"
+                f"近5分钟 {total_errors} {unit}涉及 {len(ordered)} 个渠道（{ch_summary}）\n"
                 f"已风控临时移出 {ev_str}（换池: {evict_reason or 'skipped'}{rem_str}）"
                 f"{skip_str}"
             )
         else:
             message = (
                 f"节点: {host}\n"
-                f"近5分钟 {total_errors} 次报错涉及 {len(ordered)} 个渠道（{ch_summary}），"
+                f"近5分钟 {total_errors} {unit}涉及 {len(ordered)} 个渠道（{ch_summary}），"
                 "已原样透传未拉黑，请人工排查"
             )
     try:

@@ -8,6 +8,7 @@ from typing import Any
 
 from .. import route_alerts
 from ._route_alert_ops import (
+    ALERT_MIN_BLACKLIST_TTL_S,
     ANOMALY_REASONS,
     ATTRIBUTE_DELAY_S,
     BALANCE_EXHAUSTED_USD,
@@ -629,41 +630,47 @@ def _evaluate_burst_remediation(
                         pass
 
         tg_key = f"tg_single:{model}:{bad_cid}"
-        last_tg = rem_state.get(tg_key, 0.0)
-        if unavailable_path is None:
-            try:
-                from .. import peer_sync as _peer_sync
-                last_tg = max(
-                    last_tg,
-                    _peer_sync.peer_notify_stamp(
-                        tg_key, now=now, max_age_s=MULTI_CHANNEL_NOTIFY_COOLDOWN_S,
-                    ),
-                )
-            except Exception:  # noqa: BLE001
-                pass
         tg_notified = False
-        tg_reason = "cooldown"
-        if not (last_tg > 0 and 0 <= now - last_tg < MULTI_CHANNEL_NOTIFY_COOLDOWN_S):
-            tg_notified = notify_tg_fn(
-                kind="single_channel",
-                model=model,
-                total_errors=total_attributed,
-                channel_counts=channel_counts,
-                evict_reason=evict_reason,
-                ttl_s=applied_ttl_s,
-            )
-            if tg_notified:
-                tg_reason = "sent"
-                rem_state[tg_key] = now
-                state_dirty = True
-                if unavailable_path is None:
-                    try:
-                        from .. import peer_sync as _peer_sync
-                        _peer_sync.publish_notify_stamp(tg_key, stamp=now, now=now)
-                    except Exception:  # noqa: BLE001
-                        pass
-            else:
-                tg_reason = "delivery_failed"
+        # 仅当本轮拉黑档位达到 ≥30 分钟（ALERT_MIN_BLACKLIST_TTL_S）时推送 Telegram，
+        # 5m/10m 短期临时风控与对端已拉黑场景静默自动移出换池，避免报警轰炸。
+        if not blacklisted or applied_ttl_s < ALERT_MIN_BLACKLIST_TTL_S:
+            tg_reason = "below_alert_ttl"
+        else:
+            last_tg = rem_state.get(tg_key, 0.0)
+            if unavailable_path is None:
+                try:
+                    from .. import peer_sync as _peer_sync
+                    last_tg = max(
+                        last_tg,
+                        _peer_sync.peer_notify_stamp(
+                            tg_key, now=now, max_age_s=MULTI_CHANNEL_NOTIFY_COOLDOWN_S,
+                        ),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            tg_reason = "cooldown"
+            if not (last_tg > 0 and 0 <= now - last_tg < MULTI_CHANNEL_NOTIFY_COOLDOWN_S):
+                tg_notified = notify_tg_fn(
+                    kind="single_channel",
+                    model=model,
+                    total_errors=total_attributed,
+                    channel_counts=channel_counts,
+                    evict_reason=evict_reason,
+                    ttl_s=applied_ttl_s,
+                    alert_reason=alert_reason,
+                )
+                if tg_notified:
+                    tg_reason = "sent"
+                    rem_state[tg_key] = now
+                    state_dirty = True
+                    if unavailable_path is None:
+                        try:
+                            from .. import peer_sync as _peer_sync
+                            _peer_sync.publish_notify_stamp(tg_key, stamp=now, now=now)
+                        except Exception:  # noqa: BLE001
+                            pass
+                else:
+                    tg_reason = "delivery_failed"
         if state_dirty:
             write_state(root, rem_state, now=now)
 
@@ -814,44 +821,55 @@ def _evaluate_burst_remediation(
             notify_reason = "delivery_failed"
 
     tg_key = f"tg_multi:{model}"
-    last_tg = rem_state.get(tg_key, 0.0)
-    if unavailable_path is None:
-        try:
-            from .. import peer_sync as _peer_sync
-            last_tg = max(
-                last_tg,
-                _peer_sync.peer_notify_stamp(
-                    tg_key, now=now, max_age_s=MULTI_CHANNEL_NOTIFY_COOLDOWN_S,
-                ),
-            )
-        except Exception:  # noqa: BLE001
-            pass
+    # 仅当本轮新进入/升级到 ≥30 分钟拉黑（ALERT_MIN_BLACKLIST_TTL_S）时才推送 Telegram；
+    # 5m/10m 短期风控、已在黑名单中的 refreshed_channels 及未达拉黑门槛的多渠道抖动一律静默处理，
+    # 彻底消除「已拉黑却被误报为已原样透传未拉黑」与频繁轰炸。
+    alertable_30m = [
+        cid for cid in blacklisted_channels
+        if float(channel_ttl_s.get(cid, 0.0)) >= ALERT_MIN_BLACKLIST_TTL_S
+    ]
     tg_notified = False
-    tg_reason = "cooldown"
-    if not (last_tg > 0 and 0 <= now - last_tg < MULTI_CHANNEL_NOTIFY_COOLDOWN_S):
-        tg_notified = notify_tg_fn(
-            kind="multi_channel",
-            model=model,
-            total_errors=total_attributed,
-            channel_counts=channel_counts,
-            evict_reason=evict_reason if active_quarantined else "",
-            blacklisted_channels=blacklisted_channels or None,
-            skipped_for_pool_width=skipped_for_width or None,
-            remaining_candidates=remaining_candidates,
-            channel_ttl_s=channel_ttl_s or None,
-        )
-        if tg_notified:
-            tg_reason = "sent"
-            rem_state[tg_key] = now
-            state_dirty = True
-            if unavailable_path is None:
-                try:
-                    from .. import peer_sync as _peer_sync
-                    _peer_sync.publish_notify_stamp(tg_key, stamp=now, now=now)
-                except Exception:  # noqa: BLE001
-                    pass
-        else:
-            tg_reason = "delivery_failed"
+    if not alertable_30m:
+        tg_reason = "below_alert_ttl"
+    else:
+        last_tg = rem_state.get(tg_key, 0.0)
+        if unavailable_path is None:
+            try:
+                from .. import peer_sync as _peer_sync
+                last_tg = max(
+                    last_tg,
+                    _peer_sync.peer_notify_stamp(
+                        tg_key, now=now, max_age_s=MULTI_CHANNEL_NOTIFY_COOLDOWN_S,
+                    ),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        tg_reason = "cooldown"
+        if not (last_tg > 0 and 0 <= now - last_tg < MULTI_CHANNEL_NOTIFY_COOLDOWN_S):
+            tg_notified = notify_tg_fn(
+                kind="multi_channel",
+                model=model,
+                total_errors=total_attributed,
+                channel_counts=channel_counts,
+                evict_reason=evict_reason if active_quarantined else "",
+                blacklisted_channels=alertable_30m,
+                skipped_for_pool_width=skipped_for_width or None,
+                remaining_candidates=remaining_candidates,
+                channel_ttl_s=channel_ttl_s or None,
+                alert_reason=alert_reason,
+            )
+            if tg_notified:
+                tg_reason = "sent"
+                rem_state[tg_key] = now
+                state_dirty = True
+                if unavailable_path is None:
+                    try:
+                        from .. import peer_sync as _peer_sync
+                        _peer_sync.publish_notify_stamp(tg_key, stamp=now, now=now)
+                    except Exception:  # noqa: BLE001
+                        pass
+            else:
+                tg_reason = "delivery_failed"
 
     if state_dirty:
         write_state(root, rem_state, now=now)

@@ -1361,14 +1361,14 @@ def test_billing_alert_notifications_preserves_cooldown_across_idle_ticks_and_pe
         state_a, [alert_p0_mac], now, billing_guard_ran_ok=True, sync_keys_out=keys_a,
     )
     assert len(notifs_a) == 1
-    assert keys_a == ["billing_p0:default:runway:p0"]
+    assert keys_a == ["billing_p0:default:runway"]
     assert ps.publish_notify_stamps({keys_a[0]: now}, now=now) is True
 
     # 2. 60 秒后仅跑 route-alerts（billing_guard_ran_ok=False），绝不清空 state_a 冷却
     assert maint.billing_alert_notifications(state_a, [], now + 60, billing_guard_ran_ok=False) == []
-    assert "billing_p0:default:runway:p0" in state_a[maint.BILLING_ALERT_NOTIFY_KEY]
+    assert "billing_p0:default:runway" in state_a[maint.BILLING_ALERT_NOTIFY_KEY]
 
-    # 3. 40 分钟后 Node A 再跑 billing-guard，仍在 3600s 冷却内 → 静默；但同机不同账号 [backup] 同 key 不冲突
+    # 3. 40 分钟后 Node A 再跑 billing-guard，仍在 7200s 冷却内 → 静默；但同机不同账号 [backup] 同 key 不冲突
     alert_backup_same_node = {
         "stage": "billing-guard",
         "severity": "P0",
@@ -1395,7 +1395,7 @@ def test_billing_alert_notifications_preserves_cooldown_across_idle_ticks_and_pe
         state_b, [alert_p0_mini], now + 1860, billing_guard_ran_ok=True,
     ) == []
 
-    # 5. 升级到 runway:critical（<1h）或另一账号 [backup] → 立即通知不被抑制
+    # 5. runway:critical 与 runway:p0 归入同一 runway 冷却族（不跨节点连发），但另一账号 [backup] 仍立即通知
     alert_crit = {
         "stage": "billing-guard",
         "severity": "P0",
@@ -1411,7 +1411,8 @@ def test_billing_alert_notifications_preserves_cooldown_across_idle_ticks_and_pe
     notifs_esc = maint.billing_alert_notifications(
         state_b, [alert_p0_mini, alert_crit, alert_backup], now + 2000, billing_guard_ran_ok=True,
     )
-    assert len(notifs_esc) == 2
+    assert len(notifs_esc) == 1
+    assert "[backup]" in notifs_esc[0][1]
 
     # 6. billing-guard 真实跑完且条件消失后重置本机冷却
     monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "OA-MIANYIN-MAC")
@@ -1460,23 +1461,56 @@ def test_route_alert_and_prompt_inject_telegram_dedup_across_peers(
     monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (True, "ok"))
     monkeypatch.setattr(ra, "_sync_optimize_model", lambda *a, **kw: {"ok": False})
     monkeypatch.setattr(ra, "_notify_multi_channel", lambda *a, **kw: False)
-    rid_map = {
+    # 2a. 未达 30m 拉黑门槛（未触发拉黑 / 5m / 10m 短风控）一律静默不推 Telegram
+    rid_sub = {
         "rid-1": {"channel_id": 7947, "model_name": model, "type": 5},
         "rid-2": {"channel_id": 7947, "model_name": model, "type": 5},
         "rid-3": {"channel_id": 6469, "model_name": model, "type": 5},
         "rid-4": {"channel_id": 6735, "model_name": model, "type": 5},
     }
-    monkeypatch.setattr(ra, "_resolve_batch", lambda rids: ({r: rid_map[r] for r in rids if r in rid_map}, None))
-    alert_multi = {
-        "alert_id": "a-tg-multi", "ts": "2026-12-23T10:41:00+0800",
+    monkeypatch.setattr(ra, "_resolve_batch", lambda rids: ({r: rid_sub[r] for r in rids if r in rid_sub}, None))
+    alert_sub = {
+        "alert_id": "a-tg-sub", "ts": "2026-12-23T10:41:00+0800",
         "station": "a6api", "provider": "a6api", "model": model,
         "status": 500, "reason": "upstream_status",
-        "request_id": "rid-4", "burst_request_ids": list(rid_map.keys()),
+        "request_id": "rid-4", "burst_request_ids": list(rid_sub.keys()),
+    }
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-a")
+    sent_calls: list[dict] = []
+    monkeypatch.setattr(ra, "_notify_telegram_burst", lambda **kw: (sent_calls.append(kw) or True))
+    res_sub = ra.investigate(
+        alert_sub, state_dir=tmp_path / "root-sub", wait_s=0, balance=False, channels_path=snap, now=now,
+    )
+    assert res_sub["remediation"]["telegram_notified"] is False
+    assert res_sub["remediation"]["telegram_reason"] == "below_alert_ttl"
+    assert sent_calls == []
+
+    # 2b. 渠道 #7947 累计 2 次短拉黑过期后第 3 次命中 → 升级 30m (1800s) 拉黑才触发 Telegram，并验证跨机去重与失败回滚
+    unavail_path = tmp_path / "tg-unavail.json"
+    monkeypatch.setattr(ch_health, "UNAVAILABLE_CHANNELS_PATH", unavail_path)
+    ch_health.record_tiered_unavailable_channel(
+        model, 7947, tiers=ra.TEMP_BLACKLIST_TTL_TIERS_S,
+        strike_window_s=ra.TEMP_BLACKLIST_STRIKE_WINDOW_S, path=unavail_path, now=now - 2400,
+    )
+    ch_health.record_tiered_unavailable_channel(
+        model, 7947, tiers=ra.TEMP_BLACKLIST_TTL_TIERS_S,
+        strike_window_s=ra.TEMP_BLACKLIST_STRIKE_WINDOW_S, path=unavail_path, now=now - 1200,
+    )
+    rid_map = {
+        "rid-a1": {"channel_id": 7947, "model_name": model, "type": 5},
+        "rid-a2": {"channel_id": 7947, "model_name": model, "type": 5},
+        "rid-a3": {"channel_id": 7947, "model_name": model, "type": 5},
+        "rid-a4": {"channel_id": 6469, "model_name": model, "type": 5},
+    }
+    monkeypatch.setattr(ra, "_resolve_batch", lambda rids: ({r: rid_map[r] for r in rids if r in rid_map}, None))
+    alert_multi = {
+        "alert_id": "a-tg-multi-30m", "ts": "2026-12-23T10:41:00+0800",
+        "station": "a6api", "provider": "a6api", "model": model,
+        "status": 500, "reason": "upstream_status",
+        "request_id": "rid-a4", "burst_request_ids": list(rid_map.keys()),
     }
 
     # 先模拟 Node A 投递失败 → 不写 peer notify_stamps
-    sent_calls: list[dict] = []
-    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-a")
     monkeypatch.setattr(ra, "_notify_telegram_burst", lambda **kw: False)
     res_fail = ra.investigate(
         alert_multi, state_dir=tmp_path / "root-a", wait_s=0, balance=False, channels_path=snap, now=now,
@@ -1484,7 +1518,18 @@ def test_route_alert_and_prompt_inject_telegram_dedup_across_peers(
     assert res_fail["remediation"]["telegram_reason"] == "delivery_failed"
     assert ps.peer_notify_stamp(f"tg_multi:{model}", now=now + 10, include_self=True) == 0.0
 
-    # Node A 重试成功 → 写入 peer notify_stamps
+    # 模拟 Node A 下一轮（独立黑名单文件含 2 次历史 strike）新进入 30m 拉黑并投递成功
+    unavail_a2 = tmp_path / "tg-unavail-a2.json"
+    monkeypatch.setattr(ch_health, "UNAVAILABLE_CHANNELS_PATH", unavail_a2)
+    ch_health.record_tiered_unavailable_channel(
+        model, 7947, tiers=ra.TEMP_BLACKLIST_TTL_TIERS_S,
+        strike_window_s=ra.TEMP_BLACKLIST_STRIKE_WINDOW_S, path=unavail_a2, now=now - 2400,
+    )
+    ch_health.record_tiered_unavailable_channel(
+        model, 7947, tiers=ra.TEMP_BLACKLIST_TTL_TIERS_S,
+        strike_window_s=ra.TEMP_BLACKLIST_STRIKE_WINDOW_S, path=unavail_a2, now=now - 1200,
+    )
+
     def _ok_tg(**kw):
         sent_calls.append(kw)
         return True
@@ -1496,10 +1541,33 @@ def test_route_alert_and_prompt_inject_telegram_dedup_across_peers(
     assert res_ok["remediation"]["telegram_notified"] is True
     assert len(sent_calls) == 1
 
-    # Node B 1 分钟后遇同模型多渠道报错 → 读到 Node A 邮戳直接 cooldown 抑制
+    # Node B 1 分钟后遇同模型另一渠道 #6469 升级 30m → 读到 Node A 的 tg_multi 邮戳直接 cooldown 抑制
+    unavail_b = tmp_path / "tg-unavail-b.json"
+    monkeypatch.setattr(ch_health, "UNAVAILABLE_CHANNELS_PATH", unavail_b)
+    ch_health.record_tiered_unavailable_channel(
+        model, 6469, tiers=ra.TEMP_BLACKLIST_TTL_TIERS_S,
+        strike_window_s=ra.TEMP_BLACKLIST_STRIKE_WINDOW_S, path=unavail_b, now=now - 2400,
+    )
+    ch_health.record_tiered_unavailable_channel(
+        model, 6469, tiers=ra.TEMP_BLACKLIST_TTL_TIERS_S,
+        strike_window_s=ra.TEMP_BLACKLIST_STRIKE_WINDOW_S, path=unavail_b, now=now - 1200,
+    )
+    rid_map_b = {
+        "rid-b1": {"channel_id": 6469, "model_name": model, "type": 5},
+        "rid-b2": {"channel_id": 6469, "model_name": model, "type": 5},
+        "rid-b3": {"channel_id": 6469, "model_name": model, "type": 5},
+        "rid-b4": {"channel_id": 6735, "model_name": model, "type": 5},
+    }
+    monkeypatch.setattr(ra, "_resolve_batch", lambda rids: ({r: rid_map_b[r] for r in rids if r in rid_map_b}, None))
+    alert_multi_b = {
+        "alert_id": "a-tg-multi-30m-b", "ts": "2026-12-23T10:42:30+0800",
+        "station": "a6api", "provider": "a6api", "model": model,
+        "status": 500, "reason": "upstream_status",
+        "request_id": "rid-b4", "burst_request_ids": list(rid_map_b.keys()),
+    }
     monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-b")
     res_b = ra.investigate(
-        alert_multi, state_dir=tmp_path / "root-b", wait_s=0, balance=False, channels_path=snap, now=now + 90,
+        alert_multi_b, state_dir=tmp_path / "root-b", wait_s=0, balance=False, channels_path=snap, now=now + 90,
     )
     assert res_b["remediation"]["telegram_notified"] is False
     assert res_b["remediation"]["telegram_reason"] == "cooldown"

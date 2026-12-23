@@ -1902,7 +1902,7 @@ def persist_spend_alerts_latest(alerts: list[dict], now_ts: float,
     return target
 
 BILLING_ALERT_NOTIFY_KEY = "_billing_alert_notify"
-BILLING_ALERT_NOTIFY_COOLDOWN_S = 3600
+BILLING_ALERT_NOTIFY_COOLDOWN_S = 7200
 
 
 _MSG_ACCOUNT_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9._-]{1,48})\]\s+")
@@ -1919,7 +1919,9 @@ def _billing_p0_sync_key(alert: Mapping[str, Any], key: str) -> str:
         scope = _peer_sync.account_scope(str(acct) if acct else None)
     except Exception:  # noqa: BLE001
         scope = "default"
-    return f"billing_p0:{scope}:{key}"
+    # runway:p0 与 runway:critical 同属低余额 runway 告警族，统一冷却键避免跨节点十几分钟连发
+    norm_key = "runway" if key.startswith("runway:") else key
+    return f"billing_p0:{scope}:{norm_key}"
 
 
 def billing_alert_notifications(
@@ -1953,8 +1955,8 @@ def billing_alert_notifications(
         active.add(sync_key)
         raw_local = seen.get(sync_key)
         if raw_local is None and sync_key.startswith("billing_p0:default:"):
-            # 兼容升级前按裸 key 写入的旧 state 记录（仅 default 作用域），命中时就地迁移到 sync_key
-            raw_local = seen.get(key)
+            # 兼容升级前按裸 key 或细分 runway:* 写入的旧 state 记录（仅 default 作用域）
+            raw_local = seen.get(key) or seen.get(f"billing_p0:default:{key}")
         try:
             local_last = float(raw_local) if raw_local is not None else None
         except (TypeError, ValueError):
