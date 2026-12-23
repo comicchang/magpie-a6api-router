@@ -1939,6 +1939,17 @@ def main(argv: list[str] | None = None) -> int:
     attempts: dict[str, int] = dict(state.get("attempts") or {})
     due = set(keys_to_notify(keys, seen_raw, now_dt, p0_keys=p0_keys))
     now_epoch = now_dt.timestamp()
+    def _spend_sync_key(k: str) -> str:
+        # 剥离 balance:<account_name> 中的明文账号名，改用非明文 account_scope 防止账号标识进入 Dropbox
+        if k.startswith("balance:"):
+            rest = k[len("balance:"):]
+            try:
+                from .. import peer_sync as _ps
+                return f"spend:balance:{_ps.account_scope(rest)}"
+            except Exception:  # noqa: BLE001
+                return "spend:balance:default"
+        return f"spend:{k}"
+
     if due and not args.quiet:
         try:
             from .. import peer_sync as _peer_sync
@@ -1948,7 +1959,7 @@ def main(argv: list[str] | None = None) -> int:
                 for key in due:
                     cd = P0_RENOTIFY_S if key in p0_keys else P1_RENOTIFY_S
                     peer_last = _peer_sync.peer_notify_stamp(
-                        f"spend:{key}", now=now_epoch, max_age_s=cd, frame=peer_frame,
+                        _spend_sync_key(key), now=now_epoch, max_age_s=cd, frame=peer_frame,
                     )
                     if peer_last > 0 and 0 <= now_epoch - peer_last < cd:
                         continue
@@ -2002,7 +2013,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 from .. import peer_sync as _peer_sync
                 _peer_sync.publish_notify_stamps(
-                    {f"spend:{k}": now_epoch for k in due}, now=now_epoch,
+                    {_spend_sync_key(k): now_epoch for k in due}, now=now_epoch,
                 )
             except Exception:  # noqa: BLE001
                 pass

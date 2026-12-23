@@ -1953,18 +1953,20 @@ def billing_alert_notifications(
         active.add(sync_key)
         raw_local = seen.get(sync_key)
         if raw_local is None and sync_key.startswith("billing_p0:default:"):
-            # 兼容升级前按裸 key 写入的旧 state 记录（仅 default 作用域）
+            # 兼容升级前按裸 key 写入的旧 state 记录（仅 default 作用域），命中时就地迁移到 sync_key
             raw_local = seen.get(key)
         try:
             local_last = float(raw_local) if raw_local is not None else None
         except (TypeError, ValueError):
             local_last = None
+        if local_last is not None and sync_key not in seen:
+            seen[sync_key] = local_last
         peer_last = 0.0
         if sync_peer:
             try:
                 from .. import peer_sync as _peer_sync
                 peer_last = _peer_sync.peer_notify_stamp(
-                    sync_key, now=now_ts, max_age_s=BILLING_ALERT_NOTIFY_COOLDOWN_S,
+                    sync_key, now=now_ts, max_age_s=BILLING_ALERT_NOTIFY_COOLDOWN_S, include_self=True,
                 )
             except Exception:  # noqa: BLE001
                 peer_last = 0.0
