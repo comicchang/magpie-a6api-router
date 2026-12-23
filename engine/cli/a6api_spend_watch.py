@@ -1938,6 +1938,24 @@ def main(argv: list[str] | None = None) -> int:
     seen_raw: dict = state.get("seen") or {}
     attempts: dict[str, int] = dict(state.get("attempts") or {})
     due = set(keys_to_notify(keys, seen_raw, now_dt, p0_keys=p0_keys))
+    now_epoch = now_dt.timestamp()
+    if due and not args.quiet:
+        try:
+            from .. import peer_sync as _peer_sync
+            if _peer_sync.peer_sync_dir() is not None:
+                peer_frame = _peer_sync.load_peer_frame(now=now_epoch)
+                filtered_due: set[str] = set()
+                for key in due:
+                    cd = P0_RENOTIFY_S if key in p0_keys else P1_RENOTIFY_S
+                    peer_last = _peer_sync.peer_notify_stamp(
+                        f"spend:{key}", now=now_epoch, max_age_s=cd, frame=peer_frame,
+                    )
+                    if peer_last > 0 and 0 <= now_epoch - peer_last < cd:
+                        continue
+                    filtered_due.add(key)
+                due = filtered_due
+        except Exception:  # noqa: BLE001
+            pass
     seen: dict[str, dict] = {}
     for k, v in seen_raw.items():
         ts = v.get("ts") if isinstance(v, dict) else v  # 兼容旧 str 形态
@@ -1980,6 +1998,14 @@ def main(argv: list[str] | None = None) -> int:
         for key in due:
             prev = seen.get(key)
             seen[key] = {"ts": result["at"], "attempts": (prev.get("attempts", 0) if prev else 0) + 1}
+        if delivery == "sent":
+            try:
+                from .. import peer_sync as _peer_sync
+                _peer_sync.publish_notify_stamps(
+                    {f"spend:{k}": now_epoch for k in due}, now=now_epoch,
+                )
+            except Exception:  # noqa: BLE001
+                pass
     save_state(state_path, {
         "alert_keys": keys, "seen": seen, "at": result["at"],
         "attempts": {k: v for k, v in attempts.items() if k in set(keys) or k.startswith("monitor:")},

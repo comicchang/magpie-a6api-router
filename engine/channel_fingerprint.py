@@ -125,11 +125,24 @@ def notify_anomaly(channel_name: str, model: str, details: str, target_url: str 
     title = "⚠ 活跃渠道指纹异常告警"
     msg = f"渠道 {channel_name} ({model}) 确诊指纹逻辑异常！答题推导失败：{details}"
     if env_get("MAGPIE_A6_NO_NOTIFY", "DOTAI_A6_NO_NOTIFY") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
+        fp_key = f"fp_anomaly:{model}:{channel_name}"
+        already_sent = False
         try:
-            from ._host_bridge import notify_telegram as _tg_notify
-            _tg_notify(title, msg)
+            from . import peer_sync as _peer_sync
+            already_sent = _peer_sync.peer_notify_stamp(fp_key, max_age_s=3600.0, include_self=True) > 0
         except Exception:
-            pass
+            already_sent = False
+        if not already_sent:
+            try:
+                from ._host_bridge import notify_telegram as _tg_notify
+                if _tg_notify(title, msg):
+                    try:
+                        from . import peer_sync as _peer_sync
+                        _peer_sync.publish_notify_stamp(fp_key, stamp=time.time())
+                    except Exception:
+                        pass
+            except Exception:
+                pass
     tn = next(
         (p for p in ("/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier") if os.path.exists(p)),
         None,

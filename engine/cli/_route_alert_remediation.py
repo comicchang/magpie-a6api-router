@@ -630,6 +630,17 @@ def _evaluate_burst_remediation(
 
         tg_key = f"tg_single:{model}:{bad_cid}"
         last_tg = rem_state.get(tg_key, 0.0)
+        if unavailable_path is None:
+            try:
+                from .. import peer_sync as _peer_sync
+                last_tg = max(
+                    last_tg,
+                    _peer_sync.peer_notify_stamp(
+                        tg_key, now=now, max_age_s=MULTI_CHANNEL_NOTIFY_COOLDOWN_S,
+                    ),
+                )
+            except Exception:  # noqa: BLE001
+                pass
         tg_notified = False
         tg_reason = "cooldown"
         if not (last_tg > 0 and 0 <= now - last_tg < MULTI_CHANNEL_NOTIFY_COOLDOWN_S):
@@ -645,6 +656,12 @@ def _evaluate_burst_remediation(
                 tg_reason = "sent"
                 rem_state[tg_key] = now
                 state_dirty = True
+                if unavailable_path is None:
+                    try:
+                        from .. import peer_sync as _peer_sync
+                        _peer_sync.publish_notify_stamp(tg_key, stamp=now, now=now)
+                    except Exception:  # noqa: BLE001
+                        pass
             else:
                 tg_reason = "delivery_failed"
         if state_dirty:
@@ -798,6 +815,17 @@ def _evaluate_burst_remediation(
 
     tg_key = f"tg_multi:{model}"
     last_tg = rem_state.get(tg_key, 0.0)
+    if unavailable_path is None:
+        try:
+            from .. import peer_sync as _peer_sync
+            last_tg = max(
+                last_tg,
+                _peer_sync.peer_notify_stamp(
+                    tg_key, now=now, max_age_s=MULTI_CHANNEL_NOTIFY_COOLDOWN_S,
+                ),
+            )
+        except Exception:  # noqa: BLE001
+            pass
     tg_notified = False
     tg_reason = "cooldown"
     if not (last_tg > 0 and 0 <= now - last_tg < MULTI_CHANNEL_NOTIFY_COOLDOWN_S):
@@ -816,6 +844,12 @@ def _evaluate_burst_remediation(
             tg_reason = "sent"
             rem_state[tg_key] = now
             state_dirty = True
+            if unavailable_path is None:
+                try:
+                    from .. import peer_sync as _peer_sync
+                    _peer_sync.publish_notify_stamp(tg_key, stamp=now, now=now)
+                except Exception:  # noqa: BLE001
+                    pass
         else:
             tg_reason = "delivery_failed"
 

@@ -1264,7 +1264,8 @@ def _summary_of(stage: str, stdout: str) -> dict:
         return {"packet": payload,
                 "alerts": [{"key": a.get("key"), "kind": a.get("kind"),
                             "severity": a.get("severity"), "msg": a.get("msg"),
-                            "scope": a.get("scope"), "reason": a.get("reason")}
+                            "scope": a.get("scope"), "reason": a.get("reason"),
+                            **({"account": a.get("account")} if a.get("account") else {})}
                            for a in guard_alerts if isinstance(a, dict)][:20],
                 **{k: payload.get(k) for k in ("status", "armed", "dry_run", "new_events", "degraded")
                    if k in payload}}
@@ -1904,10 +1905,33 @@ BILLING_ALERT_NOTIFY_KEY = "_billing_alert_notify"
 BILLING_ALERT_NOTIFY_COOLDOWN_S = 3600
 
 
+_MSG_ACCOUNT_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9._-]{1,48})\]\s+")
+
+
+def _billing_p0_sync_key(alert: Mapping[str, Any], key: str) -> str:
+    acct = alert.get("account")
+    if not acct:
+        m = _MSG_ACCOUNT_PREFIX_RE.match(str(alert.get("msg") or ""))
+        if m:
+            acct = m.group(1)
+    try:
+        from .. import peer_sync as _peer_sync
+        scope = _peer_sync.account_scope(str(acct) if acct else None)
+    except Exception:  # noqa: BLE001
+        scope = "default"
+    return f"billing_p0:{scope}:{key}"
+
+
 def billing_alert_notifications(
-    state: dict, alerts: Iterable[Mapping[str, Any]], now_ts: float
+    state: dict,
+    alerts: Iterable[Mapping[str, Any]],
+    now_ts: float,
+    *,
+    billing_guard_ran_ok: bool = True,
+    sync_peer: bool = True,
+    sync_keys_out: list[str] | None = None,
 ) -> list[tuple[str, str]]:
-    """billing-guard 的 P0 告警 → 系统通知（按 key 冷却，条件消失即重置）。
+    """billing-guard 的 P0 告警 → 系统通知（按 key 本机 + 跨机同步冷却，仅在 billing-guard 实跑确认消失后重置）。
 
     只处理 `stage == "billing-guard"` 的 `severity == "P0"` 条目：runway critical/P0、
     insufficient_quota、station_balance 这类「马上要断供」的信号必须在余额烧穿前到达用户，
@@ -1925,26 +1949,51 @@ def billing_alert_notifications(
         key = str(alert.get("key") or "")
         if not key:
             continue
-        active.add(key)
+        sync_key = _billing_p0_sync_key(alert, key)
+        active.add(sync_key)
+        raw_local = seen.get(sync_key)
+        if raw_local is None and sync_key.startswith("billing_p0:default:"):
+            # 兼容升级前按裸 key 写入的旧 state 记录（仅 default 作用域）
+            raw_local = seen.get(key)
         try:
-            last = float(seen.get(key))
+            local_last = float(raw_local) if raw_local is not None else None
         except (TypeError, ValueError):
-            last = None
-        if last is not None and now_ts - last < BILLING_ALERT_NOTIFY_COOLDOWN_S:
+            local_last = None
+        peer_last = 0.0
+        if sync_peer:
+            try:
+                from .. import peer_sync as _peer_sync
+                peer_last = _peer_sync.peer_notify_stamp(
+                    sync_key, now=now_ts, max_age_s=BILLING_ALERT_NOTIFY_COOLDOWN_S,
+                )
+            except Exception:  # noqa: BLE001
+                peer_last = 0.0
+        effective_last = max(local_last if local_last is not None else 0.0, peer_last)
+        if effective_last > 0 and 0 <= now_ts - effective_last < BILLING_ALERT_NOTIFY_COOLDOWN_S:
             continue
         msg = str(alert.get("msg") or key)
         out.append(("A6API 防护告警 P0", msg))
-        seen[key] = now_ts
-    # 条件消失即清冷却：下一次再触发要能立刻通知，而不是等满冷却窗。
-    for key in list(seen):
-        if key not in active:
-            seen.pop(key, None)
+        if sync_keys_out is not None:
+            sync_keys_out.append(sync_key)
+        seen[sync_key] = now_ts
+    # 仅在 billing-guard 本轮真实正常跑完且条件消失时才清冷却：
+    # 防止 60s 仅跑 route-alerts 的空轮把 seen 清空导致每 15-40 分钟反复重发。
+    if billing_guard_ran_ok:
+        for k in list(seen):
+            if k not in active:
+                seen.pop(k, None)
     state[BILLING_ALERT_NOTIFY_KEY] = seen
     return out
 
 
-def prompt_inject_notifications(stages: Mapping[str, Mapping[str, Any]]) -> list[tuple[str, str]]:
-    """`route-prompt-inject` 本轮新建平台拉黑（并读回生效）时发一次系统通知；dry-run/0 拉黑静默。"""
+def prompt_inject_notifications(
+    stages: Mapping[str, Mapping[str, Any]],
+    *,
+    now_ts: float | None = None,
+    sync_peer: bool = True,
+    sync_keys_out: list[str] | None = None,
+) -> list[tuple[str, str]]:
+    """`route-prompt-inject` 本轮新建平台拉黑（并读回生效）时发一次系统通知；dry-run/0 拉黑静默，并经 peer_sync 跨机去重。"""
     entry = stages.get("route-prompt-inject")
     if not isinstance(entry, Mapping):
         return []
@@ -1958,14 +2007,46 @@ def prompt_inject_notifications(stages: Mapping[str, Mapping[str, Any]]) -> list
     raw_blocked = summary.get("blocked")
     blocked_count = int(raw_blocked) if isinstance(raw_blocked, int) and not isinstance(raw_blocked, bool) else 0
     if blocked_items:
+        fresh_items: list[Mapping[str, Any]] = []
+        fresh_keys: list[str] = []
+        for it in blocked_items:
+            skey = f"prompt_inject:{it.get('model')}:{it.get('channel_id')}"
+            if sync_peer:
+                try:
+                    from .. import peer_sync as _peer_sync
+                    last = _peer_sync.peer_notify_stamp(
+                        skey, now=now_ts, max_age_s=BILLING_ALERT_NOTIFY_COOLDOWN_S, include_self=True,
+                    )
+                    if last > 0:
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
+            fresh_items.append(it)
+            fresh_keys.append(skey)
+        if not fresh_items:
+            return []
         desc = ", ".join(
             f"{it.get('model')} #{it.get('channel_id')}({it.get('prompt_tokens')})"
-            for it in blocked_items[:4]
+            for it in fresh_items[:4]
         )
-        if len(blocked_items) > 4:
-            desc += f" 等 {len(blocked_items)} 条"
+        if len(fresh_items) > 4:
+            desc += f" 等 {len(fresh_items)} 条"
+        if sync_keys_out is not None:
+            sync_keys_out.extend(fresh_keys)
         return [("A6API 注入渠道已自动拉黑", desc)]
     if mode == "apply" and blocked_count > 0:
+        skey = "prompt_inject:summary"
+        if sync_peer:
+            try:
+                from .. import peer_sync as _peer_sync
+                if _peer_sync.peer_notify_stamp(
+                    skey, now=now_ts, max_age_s=BILLING_ALERT_NOTIFY_COOLDOWN_S, include_self=True,
+                ) > 0:
+                    return []
+            except Exception:  # noqa: BLE001
+                pass
+        if sync_keys_out is not None:
+            sync_keys_out.append(skey)
         return [("A6API 注入渠道已自动拉黑", f"本轮已自动禁用 {blocked_count} 个提示词注入渠道")]
     return []
 
@@ -2329,10 +2410,42 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
     alerts.extend(net_alerts)
     for title, msg in net_notifs:
         _notify_user(title, msg)
-    for title, msg in billing_alert_notifications(state, alerts, now_ts):
-        _notify_user(title, msg)
-    for title, msg in prompt_inject_notifications(stages):
-        _notify_user(title, msg)
+    bg_entry = stages.get("billing-guard")
+    bg_ran_ok = (
+        isinstance(bg_entry, Mapping)
+        and not bg_entry.get("skipped")
+        and str(bg_entry.get("status") or "") in ("ok", "findings", "healthy")
+    )
+    prev_billing_seen = dict(state.get(BILLING_ALERT_NOTIFY_KEY) or {}) if isinstance(state.get(BILLING_ALERT_NOTIFY_KEY), Mapping) else {}
+    billing_sync_keys: list[str] = []
+    billing_notifs = billing_alert_notifications(
+        state, alerts, now_ts, billing_guard_ran_ok=bg_ran_ok, sync_keys_out=billing_sync_keys,
+    )
+    delivered_stamps: dict[str, float] = {}
+    billing_seen_live = state.get(BILLING_ALERT_NOTIFY_KEY)
+    for idx, (title, msg) in enumerate(billing_notifs):
+        skey = billing_sync_keys[idx] if idx < len(billing_sync_keys) else ""
+        if _notify_user(title, msg):
+            if skey:
+                delivered_stamps[skey] = now_ts
+        elif skey and isinstance(billing_seen_live, dict):
+            # 投递失败不得消费本机冷却：回滚至旧值（无旧值则删除），确保下轮可重试
+            if skey in prev_billing_seen:
+                billing_seen_live[skey] = prev_billing_seen[skey]
+            else:
+                billing_seen_live.pop(skey, None)
+    pi_sync_keys: list[str] = []
+    pi_notifs = prompt_inject_notifications(stages, now_ts=now_ts, sync_keys_out=pi_sync_keys)
+    for title, msg in pi_notifs:
+        if _notify_user(title, msg):
+            for skey in pi_sync_keys:
+                delivered_stamps[skey] = now_ts
+    if delivered_stamps:
+        try:
+            from .. import peer_sync as _peer_sync
+            _peer_sync.publish_notify_stamps(delivered_stamps, now=now_ts)
+        except Exception:  # noqa: BLE001
+            pass
 
     save_state(state)
     failed_stages = persistent_failed_stages(state, only=only)

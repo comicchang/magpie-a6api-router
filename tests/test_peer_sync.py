@@ -1302,6 +1302,211 @@ def test_service_home_fallback_and_round19_hardening(
     assert (lock_root / ".peer-sync.lock").is_file()
 
 
+def test_peer_notify_stamps_cross_node_dedup_and_secret_safe_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """跨机通知邮戳：单调递增、过期清理、未来时钟拒信、敏感词键名哈希防静默丢键。"""
+    sync_dir = tmp_path / "notify-sync"
+    now = 1_798_000_000.0
+    monkeypatch.setenv("MAGPIE_A6_PEER_SYNC_DIR", str(sync_dir))
+
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-mac")
+    assert ps.publish_notify_stamp("billing_p0:default:runway:p0", stamp=now, now=now) is True
+    # 含 _FORBIDDEN_KEY_FRAGMENTS（如 session / api_key）的告警键自动哈希，不被 _strip_secrets 静默丢弃
+    sensitive_key = "spend:session_limit_exceeded"
+    assert ps.publish_notify_stamp(sensitive_key, stamp=now, now=now) is True
+    # 旧时间戳不得倒退新时间戳
+    ps.publish_notify_stamp("billing_p0:default:runway:p0", stamp=now - 500, now=now + 10)
+
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-mini")
+    assert ps.peer_notify_stamp("billing_p0:default:runway:p0", now=now + 1800, max_age_s=3600) == now
+    assert ps.peer_notify_stamp(sensitive_key, now=now + 1800, max_age_s=3600) == now
+    # 超过 max_age_s 视作过期
+    assert ps.peer_notify_stamp("billing_p0:default:runway:p0", now=now + 4000, max_age_s=3600) == 0.0
+    # 异常未来时间戳被拒信
+    (sync_dir / "peers" / "node-future.json").write_text(
+        json.dumps({
+            "host": "node-future",
+            "algo_version": ps.ALGO_VERSION,
+            "updated_at": now,
+            "notify_stamps": {"billing_p0:default:runway:p0": now + 9999},
+        }),
+        encoding="utf-8",
+    )
+    assert ps.peer_notify_stamp("billing_p0:default:runway:p0", now=now + 4000, max_age_s=3600) == 0.0
+
+
+def test_billing_alert_notifications_preserves_cooldown_across_idle_ticks_and_peers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """billing-guard P0 通知：60s 空轮不清空冷却、跨机同账号同 key 去重、升级 critical 与不同账号不互抑。"""
+    from engine.cli import a6api_maintenance as maint
+
+    sync_dir = tmp_path / "billing-notify-sync"
+    now = 1_798_010_000.0
+    monkeypatch.setenv("MAGPIE_A6_PEER_SYNC_DIR", str(sync_dir))
+
+    # 1. Node A 11:32 发出 runway:p0（带 [default] 前缀）
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "OA-MIANYIN-MAC")
+    state_a: dict = {}
+    keys_a: list[str] = []
+    alert_p0_mac = {
+        "stage": "billing-guard",
+        "severity": "P0",
+        "key": "runway:p0",
+        "account": "default",
+        "msg": "[default] 余额 $0.9857 / 24h 烧 $3.9497 → runway 5.99h",
+    }
+    notifs_a = maint.billing_alert_notifications(
+        state_a, [alert_p0_mac], now, billing_guard_ran_ok=True, sync_keys_out=keys_a,
+    )
+    assert len(notifs_a) == 1
+    assert keys_a == ["billing_p0:default:runway:p0"]
+    assert ps.publish_notify_stamps({keys_a[0]: now}, now=now) is True
+
+    # 2. 60 秒后仅跑 route-alerts（billing_guard_ran_ok=False），绝不清空 state_a 冷却
+    assert maint.billing_alert_notifications(state_a, [], now + 60, billing_guard_ran_ok=False) == []
+    assert "billing_p0:default:runway:p0" in state_a[maint.BILLING_ALERT_NOTIFY_KEY]
+
+    # 3. 40 分钟后 Node A 再跑 billing-guard，仍在 3600s 冷却内 → 静默；但同机不同账号 [backup] 同 key 不冲突
+    alert_backup_same_node = {
+        "stage": "billing-guard",
+        "severity": "P0",
+        "key": "runway:p0",
+        "account": "backup",
+        "msg": "[backup] 余额 $0.50 / 24h 烧 $3.00 → runway 4.00h",
+    }
+    notifs_a2 = maint.billing_alert_notifications(
+        state_a, [alert_p0_mac, alert_backup_same_node], now + 2400, billing_guard_ran_ok=True,
+    )
+    assert len(notifs_a2) == 1
+    assert "[backup]" in notifs_a2[0][1]
+
+    # 4. 31 分钟后 Node B（cc-mac-mini，无 [default] 前缀）跑出同 key runway:p0 → 经 peer_sync 去重静默
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "cc-mac-mini")
+    state_b: dict = {}
+    alert_p0_mini = {
+        "stage": "billing-guard",
+        "severity": "P0",
+        "key": "runway:p0",
+        "msg": "余额 $0.4432 / 24h 烧 $4.2160 → runway 2.52h",
+    }
+    assert maint.billing_alert_notifications(
+        state_b, [alert_p0_mini], now + 1860, billing_guard_ran_ok=True,
+    ) == []
+
+    # 5. 升级到 runway:critical（<1h）或另一账号 [backup] → 立即通知不被抑制
+    alert_crit = {
+        "stage": "billing-guard",
+        "severity": "P0",
+        "key": "runway:critical",
+        "msg": "余额 $0.10 / 24h 烧 $4.20 → runway 0.57h",
+    }
+    alert_backup = {
+        "stage": "billing-guard",
+        "severity": "P0",
+        "key": "runway:p0",
+        "msg": "[backup] 余额 $0.50 / 24h 烧 $3.00 → runway 4.00h",
+    }
+    notifs_esc = maint.billing_alert_notifications(
+        state_b, [alert_p0_mini, alert_crit, alert_backup], now + 2000, billing_guard_ran_ok=True,
+    )
+    assert len(notifs_esc) == 2
+
+    # 6. billing-guard 真实跑完且条件消失后重置本机冷却
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "OA-MIANYIN-MAC")
+    assert maint.billing_alert_notifications(state_a, [], now + 4000, billing_guard_ran_ok=True) == []
+    assert state_a[maint.BILLING_ALERT_NOTIFY_KEY] == {}
+
+
+def test_route_alert_and_prompt_inject_telegram_dedup_across_peers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单/多渠道高频报错 Telegram 与 prompt-inject 通知跨机去重；投递失败不发布邮戳。"""
+    from engine.cli import a6api_maintenance as maint
+
+    sync_dir = tmp_path / "alert-tg-sync"
+    now = 1_798_020_000.0
+    monkeypatch.setenv("MAGPIE_A6_PEER_SYNC_DIR", str(sync_dir))
+
+    # 1. prompt-inject 跨机去重
+    stages = {
+        "route-prompt-inject": {
+            "summary": {
+                "mode": "apply",
+                "blocked": 1,
+                "blocked_items": [{"model": "glm-5.3", "channel_id": 7972, "prompt_tokens": 9999}],
+            }
+        }
+    }
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-a")
+    pi_keys: list[str] = []
+    assert len(maint.prompt_inject_notifications(stages, now_ts=now, sync_keys_out=pi_keys)) == 1
+    assert pi_keys == ["prompt_inject:glm-5.3:7972"]
+    ps.publish_notify_stamps({pi_keys[0]: now}, now=now)
+
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-b")
+    assert maint.prompt_inject_notifications(stages, now_ts=now + 120) == []
+
+    # 2. route_alert 多渠道 Telegram 跨机去重（且投递失败不抑制他机）
+    model = "deepseek-v4.1-flash-1214"
+    snap = tmp_path / "tg-dedup.channels.json"
+    snap.write_text(
+        json.dumps([_market_row(model, cid, observed_at=now - 5) for cid in (7947, 6469, 6735, 5243, 5244)]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ch_health, "UNAVAILABLE_CHANNELS_PATH", tmp_path / "tg-unavail.json")
+    monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default"])
+    monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (True, "ok"))
+    monkeypatch.setattr(ra, "_sync_optimize_model", lambda *a, **kw: {"ok": False})
+    monkeypatch.setattr(ra, "_notify_multi_channel", lambda *a, **kw: False)
+    rid_map = {
+        "rid-1": {"channel_id": 7947, "model_name": model, "type": 5},
+        "rid-2": {"channel_id": 7947, "model_name": model, "type": 5},
+        "rid-3": {"channel_id": 6469, "model_name": model, "type": 5},
+        "rid-4": {"channel_id": 6735, "model_name": model, "type": 5},
+    }
+    monkeypatch.setattr(ra, "_resolve_batch", lambda rids: ({r: rid_map[r] for r in rids if r in rid_map}, None))
+    alert_multi = {
+        "alert_id": "a-tg-multi", "ts": "2026-12-23T10:41:00+0800",
+        "station": "a6api", "provider": "a6api", "model": model,
+        "status": 500, "reason": "upstream_status",
+        "request_id": "rid-4", "burst_request_ids": list(rid_map.keys()),
+    }
+
+    # 先模拟 Node A 投递失败 → 不写 peer notify_stamps
+    sent_calls: list[dict] = []
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-a")
+    monkeypatch.setattr(ra, "_notify_telegram_burst", lambda **kw: False)
+    res_fail = ra.investigate(
+        alert_multi, state_dir=tmp_path / "root-a", wait_s=0, balance=False, channels_path=snap, now=now,
+    )
+    assert res_fail["remediation"]["telegram_reason"] == "delivery_failed"
+    assert ps.peer_notify_stamp(f"tg_multi:{model}", now=now + 10, include_self=True) == 0.0
+
+    # Node A 重试成功 → 写入 peer notify_stamps
+    def _ok_tg(**kw):
+        sent_calls.append(kw)
+        return True
+
+    monkeypatch.setattr(ra, "_notify_telegram_burst", _ok_tg)
+    res_ok = ra.investigate(
+        alert_multi, state_dir=tmp_path / "root-a2", wait_s=0, balance=False, channels_path=snap, now=now + 30,
+    )
+    assert res_ok["remediation"]["telegram_notified"] is True
+    assert len(sent_calls) == 1
+
+    # Node B 1 分钟后遇同模型多渠道报错 → 读到 Node A 邮戳直接 cooldown 抑制
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-b")
+    res_b = ra.investigate(
+        alert_multi, state_dir=tmp_path / "root-b", wait_s=0, balance=False, channels_path=snap, now=now + 90,
+    )
+    assert res_b["remediation"]["telegram_notified"] is False
+    assert res_b["remediation"]["telegram_reason"] == "cooldown"
+    assert len(sent_calls) == 1
+
+
+
 
 
 

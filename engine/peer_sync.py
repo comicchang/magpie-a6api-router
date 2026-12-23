@@ -47,6 +47,8 @@ PEER_MEASURED_HITS_MAX_AGE_S = 6 * 3600.0
 PEER_SNAPSHOT_MAX_AGE_S = 24 * 3600.0
 PEER_POOL_META_MAX_AGE_S = 24 * 3600.0
 PEER_REMEDIATION_MAX_AGE_S = 3600.0
+PEER_NOTIFY_MAX_AGE_S = 7 * 86400.0
+PEER_NOTIFY_MAX_ENTRIES = 256
 PEER_MIN_REMAINING_WIDTH = 2
 
 _FORBIDDEN_KEY_FRAGMENTS = (
@@ -283,6 +285,7 @@ def algo_manifest() -> dict[str, Any]:
         "pool_width_guard_v2",
         "peer_dropbox_sync_v2",
         "account_scoped_meta_v1",
+        "peer_alert_dedup_v1",
     ]
     _ALGO_MANIFEST_CACHE = {
         "algo_version": ALGO_VERSION,
@@ -1634,6 +1637,110 @@ def peer_remediation_stamp(
     return newest
 
 
+def _normalize_notify_key(key: str) -> str:
+    """规范化跨机通知去重键：安全可读键原样保留，含敏感片段/空白/超长键折叠为确定性哈希（防静默丢键或泄密）。"""
+    raw = str(key or "").strip()
+    if not raw:
+        return ""
+    if (
+        len(raw) > 120
+        or any(ch.isspace() or ord(ch) < 32 for ch in raw)
+        or _is_forbidden_key(raw)
+        or _SECRET_VALUE_RE.search(raw)
+    ):
+        return "h:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return raw
+
+
+def publish_notify_stamps(
+    stamps: dict[str, float],
+    *,
+    now: float | None = None,
+    sync_dir: str | Path | None = None,
+) -> bool:
+    """批量发布本机已成功投递的告警通知去重邮戳（一次读锁合并写盘，避免多机重复推送）。"""
+    if not isinstance(stamps, dict) or not stamps:
+        return False
+    valid: dict[str, float] = {}
+    for k, v in stamps.items():
+        nk = _normalize_notify_key(k)
+        nv = _valid_num(v)
+        if nk and nv is not None and nv > 0:
+            prev = valid.get(nk, 0.0)
+            if nv > prev:
+                valid[nk] = round(nv, 3)
+    if not valid:
+        return False
+
+    def _mutate(doc: dict[str, Any], now_ts: float) -> None:
+        raw_ns = doc.get("notify_stamps")
+        if not isinstance(raw_ns, dict):
+            raw_ns = {}
+        cleaned: dict[str, float] = {}
+        for k, v in raw_ns.items():
+            if not isinstance(k, str):
+                continue
+            ts = _valid_num(v)
+            if _is_fresh_ts(ts, now_ts, PEER_NOTIFY_MAX_AGE_S):
+                cleaned[k] = round(float(ts), 3)
+        for nk, nv in valid.items():
+            if not _is_fresh_ts(nv, now_ts, PEER_NOTIFY_MAX_AGE_S):
+                continue
+            if nv > cleaned.get(nk, 0.0):
+                cleaned[nk] = nv
+        if len(cleaned) > PEER_NOTIFY_MAX_ENTRIES:
+            newest_items = sorted(cleaned.items(), key=lambda kv: kv[1], reverse=True)[:PEER_NOTIFY_MAX_ENTRIES]
+            cleaned = dict(newest_items)
+        doc["notify_stamps"] = cleaned
+
+    return _update_own_doc(_mutate, now=now, sync_dir=sync_dir)
+
+
+def publish_notify_stamp(
+    key: str,
+    *,
+    stamp: float,
+    now: float | None = None,
+    sync_dir: str | Path | None = None,
+) -> bool:
+    """记录本机刚成功投递的一条告警通知去重邮戳（如 `billing_p0:default:runway:p0` / `tg_multi:<model>`）。"""
+    if not key or stamp <= 0:
+        return False
+    return publish_notify_stamps({key: stamp}, now=now, sync_dir=sync_dir)
+
+
+def peer_notify_stamp(
+    key: str,
+    *,
+    now: float | None = None,
+    max_age_s: float = PEER_NOTIFY_MAX_AGE_S,
+    include_self: bool = False,
+    sync_dir: str | Path | None = None,
+    frame: PeerFrame | None = None,
+) -> float:
+    """查询集群内最近一次同告警通知键的投递时间戳（无则返回 `0.0`）。"""
+    nk = _normalize_notify_key(key)
+    if not nk:
+        return 0.0
+    now_ts = (frame.now if frame is not None else time.time()) if now is None else float(now)
+    eff_sync_dir = sync_dir if sync_dir is not None else (frame.sync_dir if frame is not None else None)
+    if include_self:
+        docs = iter_peer_docs(exclude_self=False, now=now_ts, sync_dir=eff_sync_dir)
+    elif frame is not None:
+        docs = frame.docs
+    else:
+        docs = iter_peer_docs(exclude_self=True, now=now_ts, sync_dir=eff_sync_dir)
+    newest = 0.0
+    for doc in docs:
+        ns = doc.get("notify_stamps")
+        if not isinstance(ns, dict):
+            continue
+        ts = _valid_num(ns.get(nk))
+        if _is_fresh_ts(ts, now_ts, max_age_s) and float(ts) > newest:
+            newest = float(ts)
+    return newest
+
+
 # ── 4. 市场快照跨机复用（snapshots/channels.<host>.json） ────────────────────
 
 
@@ -1871,6 +1978,7 @@ __all__ = [
     "ALGO_VERSION",
     "PEER_ACTIVE_WINDOW_S",
     "PEER_APPLY_COOLDOWN_S",
+    "PEER_NOTIFY_MAX_AGE_S",
     "PEER_SNAPSHOT_FRESH_S",
     "PeerFrame",
     "SCHEMA_VERSION",
@@ -1888,6 +1996,7 @@ __all__ = [
     "peer_channel_health",
     "peer_hot_models",
     "peer_measured_hits",
+    "peer_notify_stamp",
     "peer_pool_prices",
     "peer_recent_apply",
     "peer_recent_perf",
@@ -1897,6 +2006,8 @@ __all__ = [
     "peer_unavailable_channels",
     "publish_channels_snapshot",
     "publish_evidence",
+    "publish_notify_stamp",
+    "publish_notify_stamps",
     "publish_pool_meta",
     "publish_remediation_stamp",
     "publish_remediation_stamps",
