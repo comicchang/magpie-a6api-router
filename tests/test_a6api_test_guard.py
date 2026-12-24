@@ -281,6 +281,17 @@ def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_p
     )
     assert sw.account is not None and sw.account.id == "comicchang"
 
+    # 切回 default 时裸槽还原为 default，且移除冗余备份槽 a6api#default（避免 UI 出现双卡片）
+    sw_back = accounts.switch_active_account(
+        "default", state_file=state_file, plugin_auth_path=auth,
+        include_plugin_auth=True, now=105,
+    )
+    assert sw_back.account is not None and sw_back.account.id == "default"
+    doc_back = json.loads(auth.read_text())
+    assert doc_back["a6api"]["key"] == "sk-default"
+    assert "a6api#default" not in doc_back
+    assert doc_back["a6api#comicchang"]["disabled"] is True
+
 
 
 

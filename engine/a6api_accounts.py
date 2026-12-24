@@ -749,16 +749,24 @@ def rotate_bare_auth_slot(
                 preserved = True
     # 网关 loader 账号池按槽位 disabled 摘流：切换后只保留目标账号启用，
     # 其余 a6api#* 槽位 disabled（状态机晋升时轮换会重新启用新目标）。
+    # 切回 default 时裸槽已还原为 default，同步移除冗余备份槽 `a6api#default` 防止 UI 出现重复卡片。
     changed = preserved
+    drop_default_backup: list[str] = []
     for k, v in doc.items():
         if isinstance(k, str) and k.startswith("a6api#") and isinstance(v, dict):
-            if normalize_account_id(k[len("a6api#"):]) == target_id:
+            slot_norm = normalize_account_id(k[len("a6api#"):])
+            if target_id == DEFAULT_ACCOUNT_ID and slot_norm == DEFAULT_ACCOUNT_ID:
+                drop_default_backup.append(k)
+                changed = True
+            elif slot_norm == target_id:
                 if "disabled" in v:
                     del v["disabled"]
                     changed = True
             elif v.get("disabled") is not True:
                 v["disabled"] = True
                 changed = True
+    for k in drop_default_backup:
+        doc.pop(k, None)
     new_bare.pop("disabled", None)
     if not changed and doc.get("a6api") == new_bare:
         # 裸槽已指向目标（无需改写）= 凭据面已同步，按成功返回：
