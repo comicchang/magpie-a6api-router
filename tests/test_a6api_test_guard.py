@@ -329,14 +329,15 @@ def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_p
     ) is False
     assert json.loads(auth.read_text())["a6api"]["key"] == "sk-comic-newer"
 
-    # 同 UID 但裸槽带独有 refresh token（具名槽无 refresh）时，切回 default 亦必须 fail-closed 保护
+    # 同 UID 但裸槽带独有 refresh token（具名槽无 refresh）时，切回 default 亦必须 fail-closed 保护且文件字节不变
     json.dump({"a6api": {"type": "oauth", "accountId": "comicchang", "key": "sk-comic", "refresh": "rf-unique", "consoleUid": "200"},
                "a6api#comicchang": {"type": "api", "accountId": "comicchang", "key": "sk-comic", "consoleUid": "200"}},
               open(auth, "w"))
+    raw_before_rf = auth.read_bytes()
     assert accounts.rotate_bare_auth_slot(
         default_acct, plugin_auth_path=auth, include_plugin_auth=True,
     ) is False
-    assert json.loads(auth.read_text())["a6api"]["refresh"] == "rf-unique"
+    assert auth.read_bytes() == raw_before_rf
 
     # a6api#default 存在但 UID 与目标 default 冲突时，切回 default 必须 fail-closed 拒绝跨账号污染裸槽
     json.dump({"a6api": {"type": "api", "accountId": "comicchang", "key": "sk-comic", "consoleUid": "200"},

@@ -188,30 +188,50 @@ def _slots_for_account(
 
 
 def mark_disabled(account_id: str, disabled: bool, *, path: str | Path | None = None) -> None:
-    """在 plugin-auth.json 槽位写/清除 `disabled` 标记（原子写，仅本脚本持有）。
+    """在 plugin-auth.json 槽位写/清除 `disabled` 标记（持共享文件锁 + 0600 原子写）。
 
     引擎 env 模式由冷却状态保证摘流；此标记服务于 plugin-auth 加载模式与
     magpie 账号存储的显式禁用（尽力而为，失败仅告警不阻止状态机推进）。
     """
+    import tempfile
+
     p = Path(path) if path else Path(_ACCOUNTS.default_plugin_auth_path(os.environ))
-    try:
-        doc = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    _keys = _slots_for_account(doc, account_id, plugin_auth_path=p)
-    if not _keys:
-        return
-    for key in _keys:
-        slot = doc[key]
-        if disabled:
-            slot["disabled"] = True
-        else:
-            slot.pop("disabled", None)
-    tmp = p.with_name(p.name + ".guard.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    tmp.replace(p)
+    with _ACCOUNTS._acquire_plugin_auth_lock(p):
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        _keys = _slots_for_account(doc, account_id, plugin_auth_path=p)
+        if not _keys:
+            return
+        for key in _keys:
+            slot = doc[key]
+            if disabled:
+                slot["disabled"] = True
+            else:
+                slot.pop("disabled", None)
+        payload = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.guard.", suffix=".tmp", dir=str(p.parent))
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, p)
+        except BaseException:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 def perform_cut(account_id: str, reason: str, *, retry_s: float = DEFAULT_RETRY_S,
