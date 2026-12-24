@@ -47,6 +47,8 @@ JOB_NAME = "a6api-test-guard"
 KILL_SWITCH_PATH = resolve_cache_path("test-guard.disabled")
 _DEFAULT_KILL_SWITCH_PATH = KILL_SWITCH_PATH
 DEFAULT_RETRY_S = 300  # 用户裁定「固定几分钟重试，恢复后自动恢复」
+EXHAUSTED_RETRY_BACKOFF_S = 6 * 3600  # 余额持续耗尽备用账号的长退避休眠间隔（避免每分钟空转刷 fail_count）
+EXHAUSTED_BACKOFF_MIN_FAILS = 4
 DEFAULT_BASE = "https://cf.a6api.net"
 LOW_BALANCE_USD = 0.01  # 与 engine/a6api_accounts.LOW_BALANCE_USD 一致
 # 现象识别：批量欠费/预扣失败/控制台凭据失效（有界阈值，避免单次瞬时抖动误断）
@@ -58,13 +60,14 @@ MARK_PREFIX = "test_guard."
 # ---- 纯逻辑（可注入 probe 单测） ------------------------------------------------
 
 def detect_cut_candidates(state: dict, *, min_fail: int = MIN_FAIL_COUNT,
-                          configured_ids: frozenset[str] | None = None) -> list[tuple[str, str]]:
+                          configured_ids: frozenset[str] | None = None,
+                          disabled_ids: frozenset[str] | None = None) -> list[tuple[str, str]]:
     """返回需要断流升级的 (account_id, 原始原因)。
 
     现象口径：状态表里该账号已出现批量欠费/预扣失败/凭据失效记录
     （fail_count ≥ 2 且 reason 属于 CUT_REASONS）。已有 test_guard 标记的不重复升级。
-    显式给出 `configured_ids` 时跳过已不在账号注册表里的幽灵条目（无凭据、不可探测，
-    不参与断流/重试，避免对已删除账号产生空告警）。
+    显式给出 `configured_ids` 时跳过已不在账号注册表里的幽灵条目；
+    显式给出 `disabled_ids` 时跳过 ENV 显式禁用账号。
     """
     out: list[tuple[str, str]] = []
     accounts_map = state.get("accounts") or {}
@@ -75,6 +78,10 @@ def detect_cut_candidates(state: dict, *, min_fail: int = MIN_FAIL_COUNT,
             continue
         if configured_ids is not None and aid not in configured_ids:
             continue
+        if disabled_ids is not None and aid in disabled_ids:
+            continue
+        if str(entry.get("status") or "") == "disabled":
+            continue
         reason = str(entry.get("reason") or "")
         if reason.startswith(MARK_PREFIX):
             continue
@@ -84,10 +91,11 @@ def detect_cut_candidates(state: dict, *, min_fail: int = MIN_FAIL_COUNT,
 
 
 def detect_retry_due(state: dict, now: float,
-                     configured_ids: frozenset[str] | None = None) -> list[str]:
+                     configured_ids: frozenset[str] | None = None,
+                     disabled_ids: frozenset[str] | None = None) -> list[str]:
     """已断流账号中到期重试的 (account_id)（cooldown_until ≤ now）。
 
-    同样跳过不在注册表里的幽灵账号（无凭据不可探测，只会在重试路径空转）。
+    跳过不在注册表里的幽灵账号与显式禁用账号，避免无意义空转重试。
     """
     out: list[str] = []
     accounts_map = state.get("accounts") or {}
@@ -98,6 +106,10 @@ def detect_retry_due(state: dict, now: float,
             continue
         if configured_ids is not None and aid not in configured_ids:
             continue
+        if disabled_ids is not None and aid in disabled_ids:
+            continue
+        if str(entry.get("status") or "") == "disabled":
+            continue
         reason = str(entry.get("reason") or "")
         if not reason.startswith(MARK_PREFIX):
             continue
@@ -107,6 +119,26 @@ def detect_retry_due(state: dict, now: float,
         if due:
             out.append(str(aid))
     return out
+
+
+def _exhausted_backoff_s(retry_s: float) -> float:
+    raw = str(os.environ.get("A6API_TEST_GUARD_EXHAUSTED_RETRY_S") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return max(float(retry_s), val)
+        except ValueError:
+            pass
+    return max(float(retry_s), float(EXHAUSTED_RETRY_BACKOFF_S))
+
+
+def _is_depleted_balance(val: object) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and float(val) <= LOW_BALANCE_USD
+    )
 
 
 def _slots_for_account(
@@ -255,16 +287,22 @@ def run_test_guard(state_file: str | Path | None = None, *, retry_s: float = DEF
     now_ts = time.time() if now is None else float(now)
     state = _ACCOUNTS.load_account_state(state_file)
     try:
-        configured_ids = frozenset(
-            a.id for a in _ACCOUNTS.load_accounts(os.environ, include_plugin_auth=True)
+        loaded_accounts = _ACCOUNTS.load_accounts(os.environ, include_plugin_auth=True)
+        configured_ids = frozenset(a.id for a in loaded_accounts)
+        disabled_ids = frozenset(
+            a.id for a in loaded_accounts
+            if _ACCOUNTS._env_account_disabled(os.environ, a.id)
         )
     except Exception:
         configured_ids = frozenset()
+        disabled_ids = frozenset()
     probe_fn = probe if probe is not None else probe_balance
     alerts: list[dict] = []
     summary: list[dict] = []
 
-    for aid, reason in detect_cut_candidates(state, configured_ids=configured_ids):
+    for aid, reason in detect_cut_candidates(
+        state, configured_ids=configured_ids, disabled_ids=disabled_ids
+    ):
         cut = perform_cut(aid, reason, retry_s=retry_s, state_file=state_file,
                           plugin_auth=plugin_auth, now=now_ts)
         summary.append(cut)
@@ -275,7 +313,9 @@ def run_test_guard(state_file: str | Path | None = None, *, retry_s: float = DEF
                    f"{cut.get('active') or '无备选'}",
         })
 
-    for aid in detect_retry_due(state, now_ts, configured_ids=configured_ids):
+    for aid in detect_retry_due(
+        state, now_ts, configured_ids=configured_ids, disabled_ids=disabled_ids
+    ):
         # probe_fn 契约：(aid, base=...) -> (healthy, balance, err)
         healthy, balance, err = probe_fn(aid, base=base)
         if healthy:
@@ -288,21 +328,47 @@ def run_test_guard(state_file: str | Path | None = None, *, retry_s: float = DEF
                 "msg": f"账号 {aid} 探针恢复（余额 ${balance:.4f}），已自动放出",
             })
         else:
+            prev_entry = (state.get("accounts") or {}).get(aid) or {}
+            prev_fails = int(prev_entry.get("fail_count") or 0)
+            probe_depleted = _is_depleted_balance(balance)
+            persistently_depleted = (
+                _is_depleted_balance(prev_entry.get("last_balance_usd"))
+                and prev_fails >= EXHAUSTED_BACKOFF_MIN_FAILS
+            )
+            hibernating = probe_depleted or persistently_depleted
+            next_cooldown_s = _exhausted_backoff_s(retry_s) if hibernating else float(retry_s)
+            next_status = "exhausted" if hibernating else "cooldown"
+            if isinstance(balance, (int, float)) and not isinstance(balance, bool):
+                try:
+                    _ACCOUNTS.update_account_balance(
+                        aid, float(balance), state_file=state_file, now=now_ts
+                    )
+                except Exception:
+                    pass
             extend = _ACCOUNTS.record_account_failure(
-                aid, reason=f"{MARK_PREFIX}retry", status="cooldown",
-                cooldown_s=float(retry_s), state_file=state_file,
+                aid, reason=f"{MARK_PREFIX}retry", status=next_status,
+                cooldown_s=next_cooldown_s, state_file=state_file,
                 plugin_auth_path=plugin_auth, now=now_ts,
             )
             summary.append({"account": aid, "retry": True, "error": err,
+                            "cooldown_s": int(next_cooldown_s),
+                            "hibernating": hibernating,
                             "active": extend.account.id if extend.account else None})
             try:
                 mark_disabled(aid, True, path=plugin_auth)
             except Exception:
                 pass
+            if hibernating:
+                msg = (
+                    f"账号 {aid} 余额已耗尽（{err}），进入长退避休眠，"
+                    f"{int(next_cooldown_s)}s 后重试"
+                )
+            else:
+                msg = f"账号 {aid} 探针未恢复（{err}），保持断流，{int(next_cooldown_s)}s 后重试"
             alerts.append({
                 "kind": "test-guard-retry",
                 "key": aid,
-                "msg": f"账号 {aid} 探针未恢复（{err}），保持断流，{int(retry_s)}s 后重试",
+                "msg": msg,
             })
 
     return {"alerts": alerts, "summary": summary}

@@ -187,7 +187,21 @@ from ._billing_guard_circuits import (
 
 
 def settled_coverage(counts: dict | None) -> float | None:
-    """账单覆盖率 = charge 行数 / 路由请求数；无路由请求 → None（未知，不判）。"""
+    """账单覆盖率 = min(1.0, charge 行数 / 本机路由请求数)；无路由请求 → None。
+
+    共享账号场景下 charge 行数来自账号全量（多机汇总），可能大于本机 route_requests；
+    覆盖率封顶 1.0 避免误报数千百分比（原始比值另由 `settled_coverage_raw` 外显）。
+    """
+    row = counts or {}
+    route = int(row.get("route_requests") or 0)
+    charge = int(row.get("charge_rows") or 0)
+    if route <= 0:
+        return None
+    return min(1.0, charge / route)
+
+
+def settled_coverage_raw(counts: dict | None) -> float | None:
+    """未封顶的 charge 行数 / 本机路由请求数（仅作跨机共享账号诊断观测）。"""
     row = counts or {}
     route = int(row.get("route_requests") or 0)
     charge = int(row.get("charge_rows") or 0)
@@ -316,8 +330,15 @@ def build_stations(*, events: list[dict], station_costs: dict, balance_snapshot:
         balance = fresh_balance(balance_snapshot, station_id, now)
         if balance is None and console_alias:
             balance = fresh_balance(balance_snapshot, console_alias, now)
-        coverage_ratio = settled_coverage({
-            "route_requests": row["observed_requests"], "charge_rows": row["charge_rows"]})
+        coverage_counts = {
+            "route_requests": row["observed_requests"], "charge_rows": row["charge_rows"]}
+        coverage_ratio = settled_coverage(coverage_counts)
+        coverage_raw = settled_coverage_raw(coverage_counts)
+        coverage_scope = (
+            "account_vs_local"
+            if (coverage_raw is not None and coverage_raw > 1.0)
+            else "local"
+        )
         runway_h = None
         # 账单覆盖不足 → runway 未知（不拿账单小样本放大成几千小时；卡片显「—」）
         if (balance is not None and settled and settled > 0
@@ -371,6 +392,9 @@ def build_stations(*, events: list[dict], station_costs: dict, balance_snapshot:
             "settled_rows": int(row["charge_rows"]),
             "settled_coverage": (round(coverage_ratio, 4)
                                  if coverage_ratio is not None else None),
+            "settled_coverage_raw": (round(coverage_raw, 4)
+                                     if coverage_raw is not None else None),
+            "settled_coverage_scope": coverage_scope,
             "cache_state": cache_state,
             "cache_ratio": cache_ratio,
             "provider_ids": [str(p) for p in raw_providers if isinstance(p, str) and p],
@@ -1594,7 +1618,13 @@ def _run_cycle(*, base: str = DEFAULT_BASE, apply_changes: bool = False,
     ctx["overlay_publish_failures"] = overlay_publish_failures
     a6_counts = station_event_counts(station_events).get(A6API_STATION) or {}
     settled_cov = settled_coverage(a6_counts)
+    settled_cov_raw = settled_coverage_raw(a6_counts)
     context["settled_coverage"] = settled_cov
+    if settled_cov_raw is not None and settled_cov_raw > 1.0:
+        context["settled_coverage_raw"] = round(settled_cov_raw, 4)
+        context["settled_coverage_scope"] = "account_vs_local"
+    else:
+        context["settled_coverage_scope"] = "local"
     if settled_cov is not None and settled_cov < SETTLED_COVERAGE_MIN:
         # 账单覆盖不足：runway 用小样本账单会放大成几千小时 → 未知（卡片显「—」）
         context["runway_h"] = None

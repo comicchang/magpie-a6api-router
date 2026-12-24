@@ -1060,6 +1060,70 @@ def _is_row_cooling(row: Mapping[str, Any]) -> bool:
     return False
 
 
+def _cooling_rate_bps(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v < 0.0 or v > 10000.0:
+        return None
+    if v == 0.0:
+        return 0
+    if v <= 1.0 and (isinstance(value, float) or (isinstance(value, str) and "." in value)):
+        return int(round(v * 10000.0))
+    return int(round(v))
+
+
+def is_transient_cooling(
+    row: Mapping[str, Any],
+    *,
+    prolonged_s: float = 600.0,
+    min_sr24_bps: int = 9000,
+    min_recent_sr_bps: int = 8500,
+    min_recent_samples: int = 20,
+) -> bool:
+    """判断冷却态是否属于「健康高 SR 渠道的短时瞬态冷却」，避免误踢引发贵池震荡。"""
+    if not _is_row_cooling(row):
+        return False
+    saw_cooling_dict = False
+    max_rem = 0.0
+    for key in ("circuit_status", "cooldown_status"):
+        st = row.get(key)
+        if not isinstance(st, Mapping):
+            continue
+        state = str(st.get("state") or "").strip().lower()
+        if state in ("open", "half_open"):
+            return False
+        if state == "cooling":
+            saw_cooling_dict = True
+            rem = st.get("remaining_seconds")
+            if isinstance(rem, bool) or not isinstance(rem, (int, float)):
+                return False
+            rem_f = float(rem)
+            if rem_f <= 0 or rem_f >= float(prolonged_s):
+                return False
+            if rem_f > max_rem:
+                max_rem = rem_f
+    if not saw_cooling_dict or max_rem <= 0:
+        return False
+    sr24 = _cooling_rate_bps(row.get("success_rate_24h"))
+    if sr24 is not None and sr24 < int(min_sr24_bps):
+        return False
+    sr_rec = _cooling_rate_bps(row.get("recent_success_rate"))
+    samples = row.get("sample_count")
+    has_enough_samples = (
+        samples is None
+        or (not isinstance(samples, bool) and isinstance(samples, (int, float)) and float(samples) >= min_recent_samples)
+    )
+    if sr_rec is not None and has_enough_samples and sr_rec < int(min_recent_sr_bps):
+        return False
+    if is_tail_outage(row):
+        return False
+    return True
+
+
 def _calls_24h_value(row: Mapping[str, Any]) -> float | None:
     raw = row.get("calls_24h")
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
@@ -1197,7 +1261,10 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
         if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
             reasons.append("channel_disabled")
         if _is_row_cooling(row):
-            reasons.append("circuit_blocked")
+            if is_transient_cooling(row):
+                unknown.append("transient_cooling")
+            else:
+                reasons.append("circuit_blocked")
         if row.get("listing_availability", 1) not in (1, True):
             reasons.append("listing_unavailable")
         if channel_id in excluded:

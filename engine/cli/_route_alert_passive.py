@@ -12,6 +12,7 @@ from ._route_alert_ops import (
     CACHE_DROP_MAX_HIT,
     CACHE_DROP_MIN_PROMPT,
     CACHE_DROP_MIN_SAMPLES,
+    DEEPSEEK_PEAK_MAX_RATIO,
     PASSIVE_SCAN_WINDOW_S,
     PRICE_SPIKE_EFFECTIVE_FLOOR_USD_MP,
     PRICE_SPIKE_EFFECTIVE_MIN_ROWS,
@@ -19,6 +20,7 @@ from ._route_alert_ops import (
     PRICE_SPIKE_LISTED_BLACKLIST_RATIO,
     PRICE_SPIKE_LISTED_MIN_ROWS,
     PRICE_SPIKE_LISTED_RATIO,
+    PRICE_SPIKE_P25_EXEMPT_FACTOR,
     PRICE_SPIKE_WINDOW_S,
     QUOTA_PER_USD_CHARGE,
     SLOW_CHARGE_MIN_SAMPLES,
@@ -35,6 +37,8 @@ from ._route_alert_ops import (
     _status_of,
     _text,
     _valid_channel_id,
+    is_deepseek_official_peak_hour,
+    is_deepseek_peak_model,
 )
 
 
@@ -128,6 +132,37 @@ def _snapshot_model_baselines(
     return listed_input, anchor_p25, cached_models
 
 
+def _snapshot_model_p25_input(channels_rows: list[dict[str, Any]]) -> dict[str, float]:
+    """提取每个模型市场健康候选的挂牌输入价 p25（micros/1M），供 price_spike 相对保护。"""
+    healthy_inputs: dict[str, list[float]] = defaultdict(list)
+    all_inputs: dict[str, list[float]] = defaultdict(list)
+    for row in channels_rows:
+        model = _text(row.get("model_name"))
+        if not model:
+            continue
+        inp = _num(row.get("input_price_micros"))
+        if inp is None or inp <= 0:
+            continue
+        all_inputs[model].append(inp)
+        if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
+            continue
+        sr24 = _num(row.get("success_rate_24h"))
+        if sr24 is not None and sr24 > 1.0 and sr24 < 9000:
+            continue
+        if sr24 is not None and sr24 <= 1.0 and sr24 < 0.90:
+            continue
+        healthy_inputs[model].append(inp)
+    p25_by_model: dict[str, float] = {}
+    for model in set(all_inputs) | set(healthy_inputs):
+        vals = healthy_inputs.get(model) or all_inputs.get(model) or []
+        if not vals:
+            continue
+        vals = sorted(vals)
+        idx = min(len(vals) - 1, max(0, int(len(vals) * 0.25)))
+        p25_by_model[model] = vals[idx]
+    return p25_by_model
+
+
 def scan_passive_anomalies(
     *,
     root: Path,
@@ -146,6 +181,7 @@ def scan_passive_anomalies(
     load_snap = _facade_attr("_load_channels_snapshot", _load_channels_snapshot)
     channels_rows = load_snap(channels_path)
     listed_input, anchor_p25, cached_models = _snapshot_model_baselines(channels_rows)
+    market_p25_input = _snapshot_model_p25_input(channels_rows)
 
     # 1. cache_breaker 告警账本（cache-alerts.jsonl）
     for row in route_alerts.read_jsonl(route_alerts.cache_alerts_path(root)):
@@ -287,9 +323,9 @@ def scan_passive_anomalies(
         a6 = stations.get("a6api") if isinstance(stations, dict) else None
         rows = a6.get("rows") if isinstance(a6, dict) else None
         if isinstance(rows, list):
-            billed_by_ch: dict[tuple[str, int], list[float]] = defaultdict(list)
+            billed_by_ch: dict[tuple[str, int], list[tuple[float, float]]] = defaultdict(list)
             billed_latest_ts: dict[tuple[str, int], float] = {}
-            eff_by_model: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])  # [quota, prompt, count]
+            eff_by_model: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])  # [quota, prompt, count, peak_count]
             cs_frt_by_model: dict[str, list[float]] = defaultdict(list)
             cs_tps_by_model: dict[str, list[float]] = defaultdict(list)
             for row in rows:
@@ -314,7 +350,7 @@ def scan_passive_anomalies(
                 )
                 billed_inp = _num(other.get("marketplace_price_input_micros"))
                 if cid is not None and billed_inp is not None and billed_inp > 0:
-                    billed_by_ch[(model, cid)].append(billed_inp)
+                    billed_by_ch[(model, cid)].append((ts, billed_inp))
                     if ts > billed_latest_ts.get((model, cid), 0.0):
                         billed_latest_ts[(model, cid)] = ts
                 quota = _num(row.get("quota"))
@@ -324,6 +360,8 @@ def scan_passive_anomalies(
                     agg[0] += quota
                     agg[1] += ptok
                     agg[2] += 1.0
+                    if is_deepseek_peak_model(model) and is_deepseek_official_peak_hour(ts):
+                        agg[3] += 1.0
                 # 权威上游首字与吞吐（不受 relay SSE 暂存缓冲影响）
                 frt_val = _num(other.get("frt")) or _num(other.get("upstream_header_ms"))
                 if frt_val is not None and frt_val > 0:
@@ -350,30 +388,52 @@ def scan_passive_anomalies(
                         "samples": max(len(frts), len(tpss)),
                     })
 
-            for (model, cid), prices in sorted(billed_by_ch.items()):
-                if len(prices) < PRICE_SPIKE_LISTED_MIN_ROWS:
+            for (model, cid), price_rows in sorted(billed_by_ch.items()):
+                if len(price_rows) < PRICE_SPIKE_LISTED_MIN_ROWS:
                     continue
                 snap_price = listed_input.get((model, cid))
                 if not snap_price or snap_price <= 0:
                     continue
+                prices = [p for _ts, p in price_rows]
                 med_billed = statistics.median(prices)
                 ratio = med_billed / snap_price
-                if ratio >= PRICE_SPIKE_LISTED_RATIO:
-                    anomalies.append({
-                        "kind": "price_spike",
-                        "source": "charge_snapshot_listed",
-                        "model": model,
-                        "channel_id": cid,
-                        "ratio": round(ratio, 2),
-                        "billed_micros": round(med_billed, 1),
-                        "snapshot_micros": round(snap_price, 1),
-                        "samples": len(prices),
-                        "latest_ts": round(billed_latest_ts.get((model, cid), 0.0), 3),
-                        "blacklist": ratio >= PRICE_SPIKE_LISTED_BLACKLIST_RATIO,
-                    })
+                if ratio < PRICE_SPIKE_LISTED_RATIO:
+                    continue
+                # DeepSeek 官方 2× 峰谷切换免误杀：峰时窗内且倍数 ≤2.15× 不判 price_spike 也不拉黑。
+                in_ds_peak = (
+                    is_deepseek_peak_model(model)
+                    and all(is_deepseek_official_peak_hour(r_ts) for r_ts, _p in price_rows)
+                )
+                if in_ds_peak and ratio <= DEEPSEEK_PEAK_MAX_RATIO:
+                    continue
+                p25_inp = market_p25_input.get(model)
+                # 相对市场保护：小幅上调（≤2.15×）且绝对价仍低于/接近市场健康 p25，不判暴涨/不误杀。
+                near_or_below_p25 = (
+                    p25_inp is not None
+                    and p25_inp > 0
+                    and med_billed <= p25_inp * PRICE_SPIKE_P25_EXEMPT_FACTOR
+                )
+                if ratio <= DEEPSEEK_PEAK_MAX_RATIO and near_or_below_p25:
+                    continue
+                should_blacklist = (
+                    ratio > PRICE_SPIKE_LISTED_BLACKLIST_RATIO
+                    and not near_or_below_p25
+                )
+                anomalies.append({
+                    "kind": "price_spike",
+                    "source": "charge_snapshot_listed",
+                    "model": model,
+                    "channel_id": cid,
+                    "ratio": round(ratio, 2),
+                    "billed_micros": round(med_billed, 1),
+                    "snapshot_micros": round(snap_price, 1),
+                    "samples": len(prices),
+                    "latest_ts": round(billed_latest_ts.get((model, cid), 0.0), 3),
+                    "blacklist": should_blacklist,
+                })
 
             for model, agg in sorted(eff_by_model.items()):
-                q_sum, p_sum, cnt = agg
+                q_sum, p_sum, cnt, peak_cnt = agg
                 if cnt < PRICE_SPIKE_EFFECTIVE_MIN_ROWS or p_sum <= 0:
                     continue
                 anchor = anchor_p25.get(model)
@@ -381,7 +441,13 @@ def scan_passive_anomalies(
                     continue
                 real_usd_per_mp = (q_sum / QUOTA_PER_USD_CHARGE) / (p_sum / 1_000_000.0)
                 ratio = real_usd_per_mp / anchor
-                if ratio >= PRICE_SPIKE_EFFECTIVE_RATIO and real_usd_per_mp >= PRICE_SPIKE_EFFECTIVE_FLOOR_USD_MP:
+                in_ds_peak = is_deepseek_peak_model(model) and peak_cnt > 0
+                eff_threshold = (
+                    PRICE_SPIKE_EFFECTIVE_RATIO * 2.0
+                    if in_ds_peak
+                    else PRICE_SPIKE_EFFECTIVE_RATIO
+                )
+                if ratio >= eff_threshold and real_usd_per_mp >= PRICE_SPIKE_EFFECTIVE_FLOOR_USD_MP:
                     anomalies.append({
                         "kind": "price_spike",
                         "source": "charge_snapshot_effective",

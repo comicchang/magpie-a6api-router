@@ -15,7 +15,7 @@
   cache    有 ≥10 次流量的模型里，平台 24h 缓存命中率 < --min-cache-bps（万分比）的
            渠道；同模型多渠道折叠为一条 key=cache:model（msg 列最严重 ≤3 个渠道）。
   drift    模型实际计费输入价 ≥ --price-drift-ratio × 该模型健康渠道
-           （recent_success_rate ≥ 90%）最低输入价（msg 附「建议更新 models.yml 价锚」）。
+           （recent_success_rate ≥ 90%）最低输入价（msg 附「建议刷新 pool-prices.json 网关池价快照」）。
   collapse 渠道级坍缩（E2b，告警-only，key=collapse:model，同模型多渠道折叠为一条）：①∨②∨③
            ① 1h 窗 req≥ --collapse-min-reqs ∧ 本地缓存命中 < --collapse-hit-bps
              ∧ 单位成本 > --collapse-cost-ratio × peer-floor（排除本渠道的当日
@@ -831,8 +831,8 @@ def evaluate(
                     "msg": (f"{model} 实际计费输入价 ${billed / 1e6:.4f}/1M ≥ "
                             f"{thresholds['price_drift_ratio']:.1f}× 健康渠道最低价 ${best / 1e6:.4f}/1M"
                             f"（#{best_channel}）"
-                            "——建议更新 models.yml 价锚（profiles/omp/models.yml 的该模型 cost，"
-                            "否则预算/守卫继续按旧价估）"),
+                            "——建议刷新 pool-prices.json（网关池价快照真源，"
+                            "否则预算/守卫继续按旧池价估）"),
                     "weight": float(billed) / float(best),
                 })
     # 峰时溢价路由：用请求当时的挂牌价判「流量是否被灌进当前小时更贵的渠道」

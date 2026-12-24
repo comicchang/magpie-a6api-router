@@ -91,12 +91,29 @@ CACHE_DROP_MIN_PROMPT = 20_000  # 大 prompt 才评缓存命中（过滤短请�
 CACHE_DROP_MAX_HIT = 0.30  # 实测缓存命中率 <30% 判掉缓存
 CACHE_DROP_MIN_SAMPLES = 4
 PRICE_SPIKE_LISTED_RATIO = 1.45  # 实结渠道挂牌价 ≥ 快照价 1.45× 判涨价
-PRICE_SPIKE_LISTED_BLACKLIST_RATIO = 2.00  # 实结挂牌价翻倍（≥2×）直接临时拉黑渠道
+DEEPSEEK_PEAK_MAX_RATIO = 2.15  # DeepSeek 官方 2× 峰谷切换容忍上限（含舍入余量）
+PRICE_SPIKE_LISTED_BLACKLIST_RATIO = 2.20  # 实结挂牌价异常暴涨（>2.2×）且显著高于市场 p25 才临时拉黑
+PRICE_SPIKE_P25_EXEMPT_FACTOR = 1.15  # 新价格仍接近/低于市场健康 p25（≤1.15×）时不误判为暴涨
 PRICE_SPIKE_LISTED_MIN_ROWS = 2
 PRICE_SPIKE_EFFECTIVE_RATIO = 2.20  # 模型实结 $/Mp ≥ 锚(p25) 2.2× 且达绝对底线判涨价/高耗
 PRICE_SPIKE_EFFECTIVE_FLOOR_USD_MP = 0.004
 PRICE_SPIKE_EFFECTIVE_MIN_ROWS = 4
 QUOTA_PER_USD_CHARGE = 500_000.0
+# DeepSeek 官方峰时（UTC 01:00–04:00, 06:00–10:00；对应 09:00–12:00, 14:00–18:00 CST）
+DEEPSEEK_OFFICIAL_PEAK_HOURS_UTC = frozenset({1, 2, 3, 6, 7, 8, 9})
+
+
+def is_deepseek_peak_model(model: str) -> bool:
+    """已知存在官方 2× 峰谷定价的 DeepSeek 模型族。"""
+    return "deepseek" in (model or "").strip().lower()
+
+
+def is_deepseek_official_peak_hour(ts: float) -> bool:
+    """判断给定 Unix 时间戳是否落在 DeepSeek 官方峰时窗口（UTC）。"""
+    import datetime as _dt
+
+    hour = _dt.datetime.fromtimestamp(float(ts), tz=_dt.timezone.utc).hour
+    return hour in DEEPSEEK_OFFICIAL_PEAK_HOURS_UTC
 
 
 def _facade_attr(name: str, default: Any) -> Any:
@@ -670,6 +687,19 @@ def _sync_optimize_model(
 
     if env_get("MAGPIE_A6_ROUTE_APPLY", "DOTAI_A6_ROUTE_APPLY") == "0":
         return {"ok": False, "model": model, "reason": "apply_disabled"}
+
+    from .. import a6api_pool_writer
+
+    writer = a6api_pool_writer.pool_writer_decision()
+    if not writer["allowed"]:
+        return {
+            "ok": True,
+            "model": model,
+            "reason": f"standby_writer:{writer['reason']}",
+            "skipped": True,
+            "primary_host": writer["primary_host"],
+            "primary_age_s": writer["primary_age_s"],
+        }
 
     read_state = _facade_attr("_read_remediation_state", _read_remediation_state)
     write_state = _facade_attr("_write_remediation_state", _write_remediation_state)

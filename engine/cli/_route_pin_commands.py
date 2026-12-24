@@ -543,7 +543,19 @@ def _fail(command: str, message: str, code: int = 2) -> int:
 
 
 def cmd_apply(rp: Any, args: argparse.Namespace) -> int:
-    """apply 入口：本机互斥 + `--read-only`；真正的收敛在 `_cmd_apply_locked`。"""
+    """apply 入口：单写主节点裁决 + 本机互斥 + `--read-only`；收敛在 `_cmd_apply_locked`。"""
+    if not getattr(args, "read_only", False):
+        from .. import a6api_pool_writer
+
+        writer = a6api_pool_writer.pool_writer_decision()
+        if not writer["allowed"]:
+            print(
+                f"[apply] standby_skip: primary={writer['primary_host']} "
+                f"age={writer['primary_age_s']}s<=ttl={int(writer['lease_ttl_s'])}s "
+                f"({writer['reason']}; 本机跳过订阅池写回)",
+                file=sys.stderr,
+            )
+            return 0
     lock = rp._ApplyLock(rp._apply_state_dir())
     try:
         lock.__enter__()

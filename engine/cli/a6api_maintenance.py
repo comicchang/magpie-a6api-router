@@ -2314,6 +2314,28 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
 
         members_stage = next((s for s in STAGES if s["name"] == APPLY_STATE_KEY), None)
         if decision["run"] and members_stage is not None:
+            from .. import a6api_pool_writer
+
+            writer = a6api_pool_writer.pool_writer_decision()
+            if not writer["allowed"]:
+                stages[APPLY_STATE_KEY] = {
+                    "status": "ok",
+                    "ms": 0,
+                    "exit_code": 0,
+                    "skipped": True,
+                    "skip_reason": f"standby_writer:{writer['reason']}",
+                    "summary": {
+                        "skip_reason": f"standby_writer:{writer['reason']}",
+                        "writer_role": writer["role"],
+                        "primary_host": writer["primary_host"],
+                        "primary_age_s": writer["primary_age_s"],
+                        "lease_ttl_s": writer["lease_ttl_s"],
+                    },
+                    "error": None,
+                }
+                decision["run"] = False
+                decision["reason"] = f"standby_writer:{writer['reason']}"
+        if decision["run"] and members_stage is not None:
             args = list(members_stage["args"])
             if decision.get("reason") == "fast_repair" or scope_daily_full:
                 # 已由 route-health 实证降级（<2）/空池的快速修复不得被 demand-window 判成 idle_floor_ok 吞掉。

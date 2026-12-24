@@ -469,8 +469,9 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
                 reasons.extend(x for x in extra if x not in reasons)
                 if not extra:
                     reasons.append("decision_ineligible")
+            # ultra_hit_cheap_quartile 在 channel_ranker 中仅是软风险提示信号，不是硬排除条件；
+            # 不可据此将健康低价高命中渠道（如 high-volume 官方直连）误标为 ineligible。
             if cid in bait_ids:
-                eligible = False
                 if "ultra_hit_cheap_quartile" not in reasons:
                     reasons.append("ultra_hit_cheap_quartile")
             if cid in overcharge_ids:

@@ -140,12 +140,11 @@ def _cooling_state(row: dict) -> tuple[bool, int]:
 
 
 def _row_pool_healthy(row: dict, deny: set[int] | frozenset[int] = frozenset()) -> bool:
-    """渠道行是否可进池：未停用 + 未冷却 + 24h 与近窗成功率达标 + 未恢复坏失败码 + 未拉黑。
+    """渠道行是否可进池：未停用 + 未长冷却 + 24h 与近窗成功率达标 + 无持续坏失败 + 未拉黑。
 
-    2026-11-24 根因修复：当行内同时给出 `last_failure_at` 与 `last_success_at` 且
-    最近成功已晚于最近失败时，历史 `last_failure_code` 视为已恢复，不再永久封杀高成功率渠道。
-    2026-12-09 根因修复：补近窗 `recent_success_rate < 85%`（样本 ≥20）与 `cooldown_status` 检查，
-    防止当天崩盘渠道凭昨日 24h 均值混入目标池。
+    短时瞬态冷却（`< 600s` 且 `sr24 ≥ 90%`、`recent_sr ≥ 85%`、非尾端断流）与高成功率渠道的
+    偶发单次 `last_failure_code` 不再将整组高量低价渠道逐出订阅池（平台本身会自动绕开冷却中渠道），
+    避免池成员剧烈震荡回退到 5×–10× 贵池。
     """
     try:
         cid = int(row.get("channel_id") or 0)
@@ -156,16 +155,18 @@ def _row_pool_healthy(row: dict, deny: set[int] | frozenset[int] = frozenset()) 
     if row.get("user_channel_disabled") or row.get("supplier_channel_disabled"):
         return False
     is_cooling, _rem = _cooling_state(row)
-    if is_cooling:
+    transient_cool = is_cooling and _cr.is_transient_cooling(row)
+    if is_cooling and not transient_cool:
         return False
     sr = _rate_bps(row.get("success_rate_24h"))
     if sr is not None and sr < POOL_MIN_SUCCESS_RATE_BPS:
         return False
     sr_rec = _rate_bps(row.get("recent_success_rate"))
     samples = _num(row.get("sample_count"))
+    enough_samples = samples is None or samples >= POOL_RECENT_SR_MIN_SAMPLES
     if (
         sr_rec is not None
-        and (samples is None or samples >= POOL_RECENT_SR_MIN_SAMPLES)
+        and enough_samples
         and sr_rec < POOL_MIN_RECENT_SUCCESS_RATE_BPS
     ):
         return False
@@ -180,7 +181,13 @@ def _row_pool_healthy(row: dict, deny: set[int] | frozenset[int] = frozenset()) 
             or fail_at <= 0 or ok_at <= 0
             or fail_at >= ok_at
         ):
-            return False
+            isolated_blip = (
+                sr is not None and sr >= 9500
+                and sr_rec is not None and enough_samples and sr_rec >= 9000
+                and (not is_cooling or transient_cool)
+            )
+            if not isolated_blip:
+                return False
     return True
 
 

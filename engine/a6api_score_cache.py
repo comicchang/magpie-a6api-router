@@ -24,7 +24,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 4  # v4: 补 calls_24h/supplier_id/circuit_status/cooldown_status/success_buckets + 非线性惩罚与保险丝层
+SCHEMA_VERSION = 5  # v5: 短时瞬态冷却与高成功率偶发失败码不再误逐高量低价渠道
 PLATFORM_ID = "a6api"
 DEFAULT_TTL_S = 1800
 from ._compat import env_get, resolve_state_path
