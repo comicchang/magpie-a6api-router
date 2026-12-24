@@ -24,7 +24,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 5  # v5: 短时瞬态冷却与高成功率偶发失败码不再误逐高量低价渠道
+SCHEMA_VERSION = 6  # v6: 实时峰谷价（peak_follow/peak_active/peak_effective_* + 当前峰谷态）纳入缓存指纹
 PLATFORM_ID = "a6api"
 DEFAULT_TTL_S = 1800
 from ._compat import env_get, resolve_state_path
@@ -138,6 +138,13 @@ def snapshot_fingerprint(
     measured_hit: Any = None,
 ) -> str:
     """对快照内容 + peak_ctx + measured_hit 计算确定性 SHA-256 指纹。"""
+    from . import peak_pricing
+
+    fp_now = None
+    if isinstance(peak_ctx, Mapping):
+        raw_now = peak_ctx.get("now")
+        if isinstance(raw_now, (int, float)) and not isinstance(raw_now, bool):
+            fp_now = float(raw_now)
     row_tuples: list[tuple[Any, ...]] = []
     models: set[str] = set()
     max_observed: float | None = None
@@ -177,6 +184,19 @@ def snapshot_fingerprint(
             _norm_num(row.get("cache_read_price_micros")),
             _norm_num(row.get("cache_write_price_micros")),
             _norm_num(row.get("cache_write_1h_price_micros")),
+            bool(row.get("peak_follow")) if row.get("peak_follow") is not None else None,
+            bool(row.get("peak_active")) if row.get("peak_active") is not None else None,
+            _norm_num(row.get("peak_multiplier_bps")),
+            _norm_num(row.get("peak_effective_input_price_micros")),
+            _norm_num(row.get("peak_effective_output_price_micros")),
+            _norm_num(row.get("peak_effective_cache_read_price_micros")),
+            _norm_num(row.get("peak_effective_cache_write_price_micros")),
+            _norm_num(row.get("peak_next_switch_at")),
+            (
+                peak_pricing.is_peak_active_at(row, at_ts=fp_now)
+                if row.get("peak_follow")
+                else False
+            ),
             _norm_num(row.get("realtime_ratio_usd")),
             _norm_num(row.get("ratio")),
             _norm_num(row.get("cache_hit_rate_24h")),

@@ -149,99 +149,222 @@ def test_cmd_apply_skips_cleanly_on_standby(tmp_path: Path, monkeypatch: pytest.
     assert "standby_skip" in capsys.readouterr().err
 
 
-# ---- 2. price_spike official 2x peak exemption & p25 guard -----------------
+# ---- 2. Realtime peak/off-peak pricing & zero-exemption price_spike --------
 
-def test_price_spike_exempts_deepseek_official_peak_2x_but_catches_real_spikes(tmp_path: Path) -> None:
-    # 2026-12-24 02:30 UTC (10:30 CST) -> inside DeepSeek official peak window
-    peak_now = datetime.datetime(2026, 12, 24, 2, 30, tzinfo=datetime.timezone.utc).timestamp()
+def test_price_spike_uses_realtime_peak_pricing_without_exemption(tmp_path: Path) -> None:
+    """严格按原生峰谷价计算期望价（零直接豁免）：
+    1. peak_follow=True 峰时按 2× 峰价计费 → ratio=1.00，不误报；
+    2. peak_follow=True 峰时在峰价基础上再涨 1.5× → 报 price_spike（blacklist=False）；
+    3. peak_follow=True 峰时在峰价基础上再涨 2.0× → 报 price_spike + blacklist=True；
+    4. peak_follow=True 谷时仍收峰价 → 报 price_spike + blacklist=True；
+    5. 平价渠道（peak_follow=None）峰时翻倍 → 报 price_spike + blacklist=True。
+    """
+    from engine import peak_pricing
+
+    peak_ts = datetime.datetime(2026, 12, 24, 2, 30, tzinfo=datetime.timezone.utc).timestamp()   # 10:30 CST (peak)
+    peak_next_switch = datetime.datetime(2026, 12, 24, 4, 0, tzinfo=datetime.timezone.utc).timestamp()  # 12:00 CST
+    offpeak_ts = datetime.datetime(2026, 12, 24, 5, 0, tzinfo=datetime.timezone.utc).timestamp()  # 13:00 CST (off-peak)
+
+    def _pk_row(cid: int, *, base_in: int = 3750, peak_follow=True) -> dict:
+        if peak_follow:
+            return {
+                "model_name": "deepseek-v4.1-flash-1214",
+                "channel_id": cid,
+                "input_price_micros": base_in,
+                "output_price_micros": base_in * 4,
+                "cache_read_price_micros": base_in // 50,
+                "cache_write_price_micros": 0,
+                "cache_hit_rate": 85,
+                "success_rate_24h": 9900,
+                "observed_at": peak_ts - 600,
+                "peak_follow": True,
+                "peak_active": True,
+                "peak_multiplier_bps": 20000,
+                "peak_effective_input_price_micros": base_in * 2,
+                "peak_effective_output_price_micros": base_in * 8,
+                "peak_effective_cache_read_price_micros": (base_in // 50) * 2,
+                "peak_next_switch_at": peak_next_switch,
+            }
+        return {
+            "model_name": "deepseek-v4.1-flash-1214",
+            "channel_id": cid,
+            "input_price_micros": base_in,
+            "output_price_micros": base_in * 4,
+            "cache_read_price_micros": base_in // 50,
+            "cache_write_price_micros": 0,
+            "cache_hit_rate": 85,
+            "success_rate_24h": 9900,
+            "observed_at": peak_ts - 600,
+            "peak_follow": None,
+            "peak_active": None,
+            "peak_multiplier_bps": None,
+            "peak_effective_input_price_micros": None,
+            "peak_next_switch_at": None,
+        }
+
     channels_path = tmp_path / "a6api.channels.json"
     channels_path.write_text(
         json.dumps([
-            {
-                "model_name": "deepseek-v4.1-flash-1214",
-                "channel_id": 7894,
-                "input_price_micros": 3750,
-                "cache_read_price_micros": 375,
-                "cache_hit_rate": 85,
-                "success_rate_24h": 9900,
-                "observed_at": peak_now - 3600,
-            },
-            {
-                "model_name": "deepseek-v4.1-flash-1214",
-                "channel_id": 7906,
-                "input_price_micros": 18000,
-                "cache_read_price_micros": 1800,
-                "cache_hit_rate": 90,
-                "success_rate_24h": 9990,
-                "observed_at": peak_now - 3600,
-            },
-            {
-                "model_name": "deepseek-v4.1-flash-1214",
-                "channel_id": 9001,
-                "input_price_micros": 3750,
-                "cache_read_price_micros": 375,
-                "cache_hit_rate": 85,
-                "success_rate_24h": 9900,
-                "observed_at": peak_now - 3600,
-            },
-            {
-                "model_name": "custom-model",
-                "channel_id": 1001,
-                "input_price_micros": 10000,
-                "cache_read_price_micros": 1000,
-                "cache_hit_rate": 85,
-                "success_rate_24h": 9900,
-                "observed_at": peak_now - 3600,
-            },
-            {
-                "model_name": "custom-model",
-                "channel_id": 1002,
-                "input_price_micros": 30000,
-                "cache_read_price_micros": 3000,
-                "cache_hit_rate": 85,
-                "success_rate_24h": 9900,
-                "observed_at": peak_now - 3600,
-            },
+            _pk_row(7894, base_in=3750, peak_follow=True),   # case 1: peak 2x fair
+            _pk_row(7895, base_in=3750, peak_follow=True),   # case 2: peak 1.5x over peak (11250)
+            _pk_row(7896, base_in=3750, peak_follow=True),   # case 3: peak 2.0x over peak (15000)
+            _pk_row(7897, base_in=3750, peak_follow=True),   # case 4: off-peak charged peak (7500)
+            _pk_row(7972, base_in=10000, peak_follow=None),  # case 5: flat channel doubled in peak (20000)
         ]),
         encoding="utf-8",
     )
-    cs_path = tmp_path / "charge_snapshot.json"
-    cs_path.write_text(
+
+    def _charge_row(cid: int, ts: float, billed: int) -> dict:
+        return {
+            "type": 2,
+            "created_at": ts,
+            "model_name": "deepseek-v4.1-flash-1214",
+            "channel": cid,
+            "prompt_tokens": 20000,
+            "quota": 100,
+            "other": {"marketplace_price_input_micros": billed},
+        }
+
+    # Cases 1, 2, 3, 5 during peak window
+    cs_peak = tmp_path / "charge_peak.json"
+    cs_peak.write_text(
         json.dumps({
             "stations": {
                 "a6api": {
                     "rows": [
-                        # Official 2.0x peak switch -> must NOT trigger price_spike or blacklist
-                        {"type": 2, "created_at": peak_now - 120, "model_name": "deepseek-v4.1-flash-1214", "channel": 7894, "prompt_tokens": 20000, "quota": 100, "other": {"marketplace_price_input_micros": 7500}},
-                        {"type": 2, "created_at": peak_now - 60, "model_name": "deepseek-v4.1-flash-1214", "channel": 7894, "prompt_tokens": 20000, "quota": 100, "other": {"marketplace_price_input_micros": 7500}},
-                        # Extreme 2.8x spike on #9001 -> MUST trigger price_spike + blacklist (preserving latest_ts)
-                        {"type": 2, "created_at": peak_now - 120, "model_name": "deepseek-v4.1-flash-1214", "channel": 9001, "prompt_tokens": 20000, "quota": 100, "other": {"marketplace_price_input_micros": 10500}},
-                        {"type": 2, "created_at": peak_now - 60, "model_name": "deepseek-v4.1-flash-1214", "channel": 9001, "prompt_tokens": 20000, "quota": 100, "other": {"marketplace_price_input_micros": 10500}},
-                        # Non-deepseek 2.6x jump above market p25 -> MUST trigger price_spike + blacklist
-                        {"type": 2, "created_at": peak_now - 120, "model_name": "custom-model", "channel": 1001, "prompt_tokens": 20000, "quota": 100, "other": {"marketplace_price_input_micros": 26000}},
-                        {"type": 2, "created_at": peak_now - 60, "model_name": "custom-model", "channel": 1001, "prompt_tokens": 20000, "quota": 100, "other": {"marketplace_price_input_micros": 26000}},
+                        _charge_row(7894, peak_ts - 120, 7500),
+                        _charge_row(7894, peak_ts - 60, 7500),
+                        _charge_row(7895, peak_ts - 120, 11250),
+                        _charge_row(7895, peak_ts - 60, 11250),
+                        _charge_row(7896, peak_ts - 120, 15000),
+                        _charge_row(7896, peak_ts - 60, 15000),
+                        _charge_row(7972, peak_ts - 120, 20000),
+                        _charge_row(7972, peak_ts - 60, 20000),
                     ]
                 }
             }
         }),
         encoding="utf-8",
     )
-    anomalies = ra.scan_passive_anomalies(
+    peak_anomalies = ra.scan_passive_anomalies(
         root=tmp_path,
-        now=peak_now,
+        now=peak_ts,
         usage_jsonl=tmp_path / "missing-usage.jsonl",
-        charge_snapshot=cs_path,
+        charge_snapshot=cs_peak,
         channels_path=channels_path,
     )
-    listed = {
-        (a["model"], a["channel_id"]): a
-        for a in anomalies
+    listed_peak = {
+        a["channel_id"]: a
+        for a in peak_anomalies
         if a.get("kind") == "price_spike" and a.get("source") == "charge_snapshot_listed"
     }
-    assert ("deepseek-v4.1-flash-1214", 7894) not in listed
-    assert listed[("deepseek-v4.1-flash-1214", 9001)]["blacklist"] is True
-    assert listed[("deepseek-v4.1-flash-1214", 9001)]["latest_ts"] == pytest.approx(peak_now - 60)
-    assert listed[("custom-model", 1001)]["blacklist"] is True
+    assert 7894 not in listed_peak
+    assert listed_peak[7895]["blacklist"] is False
+    assert listed_peak[7895]["ratio"] == pytest.approx(1.5, abs=0.01)
+    assert listed_peak[7896]["blacklist"] is True
+    assert listed_peak[7896]["ratio"] == pytest.approx(2.0, abs=0.01)
+    assert listed_peak[7896]["latest_ts"] == pytest.approx(peak_ts - 60)
+    assert listed_peak[7972]["blacklist"] is True
+    assert listed_peak[7972]["ratio"] == pytest.approx(2.0, abs=0.01)
+
+    # Case 4: off-peak billed at peak price (7500 vs expected 3750) -> price_spike + blacklist=True
+    cs_off = tmp_path / "charge_offpeak.json"
+    cs_off.write_text(
+        json.dumps({
+            "stations": {
+                "a6api": {
+                    "rows": [
+                        _charge_row(7897, offpeak_ts - 120, 7500),
+                        _charge_row(7897, offpeak_ts - 60, 7500),
+                    ]
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    off_anomalies = ra.scan_passive_anomalies(
+        root=tmp_path,
+        now=offpeak_ts,
+        usage_jsonl=tmp_path / "missing-usage.jsonl",
+        charge_snapshot=cs_off,
+        channels_path=channels_path,
+    )
+    listed_off = {
+        a["channel_id"]: a
+        for a in off_anomalies
+        if a.get("kind") == "price_spike" and a.get("source") == "charge_snapshot_listed"
+    }
+    assert listed_off[7897]["blacklist"] is True
+    assert listed_off[7897]["ratio"] == pytest.approx(2.0, abs=0.01)
+
+    # Verify flat channel never gets 2x multiplied in helper
+    flat_row = _pk_row(7972, base_in=10000, peak_follow=None)
+    assert peak_pricing.realtime_price_micros(flat_row, "input", at_ts=peak_ts) == 10000.0
+    assert peak_pricing.realtime_multiplier(flat_row, at_ts=peak_ts) == 1.0
+
+
+def test_channel_ranker_flips_order_by_realtime_peak_price() -> None:
+    """case 6: peak_follow（base 6000 / peak 12000）在谷时优于平价（10000），在峰时劣于平价（10000）。"""
+    peak_ts = datetime.datetime(2026, 12, 24, 2, 30, tzinfo=datetime.timezone.utc).timestamp()
+    next_sw = datetime.datetime(2026, 12, 24, 4, 0, tzinfo=datetime.timezone.utc).timestamp()
+    offpeak_ts = datetime.datetime(2026, 12, 24, 5, 0, tzinfo=datetime.timezone.utc).timestamp()
+
+    common = {
+        "model_name": "deepseek-v4.1-flash-1214",
+        "pricing_currency": "USD",
+        "pricing_unit": "per_1m_tokens",
+        "charge_type": "per_token",
+        "cache_hit_state": "rate",
+        "cache_hit_rate_24h": 8500,
+        "sample_count": 100,
+        "calls_24h": 50000,
+        "success_rate_24h": 9950,
+        "recent_success_rate": 9950,
+        "p50_ttft_ms": 3000,
+        "listing_availability": 1,
+        "observed_at": peak_ts - 600,
+    }
+    peak_follow_ch = {
+        **common,
+        "channel_id": 7894,
+        "supplier_id": 7894,
+        "input_price_micros": 6000,
+        "output_price_micros": 24000,
+        "cache_read_price_micros": 120,
+        "cache_write_price_micros": 0,
+        "realtime_ratio_usd": 0.08,
+        "peak_follow": True,
+        "peak_active": True,
+        "peak_multiplier_bps": 20000,
+        "peak_effective_input_price_micros": 12000,
+        "peak_effective_output_price_micros": 48000,
+        "peak_effective_cache_read_price_micros": 240,
+        "peak_next_switch_at": next_sw,
+    }
+    flat_ch = {
+        **common,
+        "channel_id": 7972,
+        "supplier_id": 7972,
+        "input_price_micros": 10000,
+        "output_price_micros": 40000,
+        "cache_read_price_micros": 200,
+        "cache_write_price_micros": 0,
+        "realtime_ratio_usd": 0.06667,
+        "peak_follow": None,
+        "peak_active": None,
+        "peak_multiplier_bps": None,
+        "peak_effective_input_price_micros": None,
+        "peak_next_switch_at": None,
+    }
+
+    ranked_offpeak = [c.channel_id for c in cr.rank_candidates([peak_follow_ch, flat_ch], baseline=None, now=offpeak_ts)]
+    ranked_peak = [c.channel_id for c in cr.rank_candidates([peak_follow_ch, flat_ch], baseline=None, now=peak_ts)]
+    assert ranked_offpeak == [7894, 7972]
+    assert ranked_peak == [7972, 7894]
+    assert score_cache.SCHEMA_VERSION >= 6
+    fp_peak = score_cache.snapshot_fingerprint([peak_follow_ch, flat_ch], peak_ctx={"now": peak_ts})
+    fp_offpeak = score_cache.snapshot_fingerprint([peak_follow_ch, flat_ch], peak_ctx={"now": offpeak_ts})
+    assert fp_peak != fp_offpeak
 
 
 # ---- 3. Transient cooling & ultra_hit_cheap_quartile eligibility -----------

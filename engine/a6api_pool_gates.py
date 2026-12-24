@@ -146,11 +146,11 @@ def derive_pool_gates(
         if not _row_pool_healthy(row, deny_channels):
             healthy_skipped += 1
             continue
-        ratio = _candidate_ratio({"ratio": _row_ratio_evidence(row)})
+        ratio = _candidate_ratio({"ratio": _row_ratio_evidence(row, at_ts=(peak_ctx.get("now") if isinstance(peak_ctx, Mapping) else None))})
         if ratio is None or ratio <= 0:
             continue
         try:
-            px, _flags = prices(row)
+            px, _flags = prices(row, at_ts=(peak_ctx.get("now") if isinstance(peak_ctx, Mapping) else None))
             hit = _measured_hit(measured_hit, model, row.get("channel_id"), cache_rate(row, []))
             cost = effective_cost(px, hit, workload)
         except (TypeError, ValueError):
@@ -159,7 +159,7 @@ def derive_pool_gates(
             ttft = number(row.get("p50_ttft_ms") or 0, "p50_ttft_ms")
         except (TypeError, ValueError):
             ttft = 0.0
-        peak = _peak_worst_factor(profile, model, row.get("channel_id"))
+        peak = 1.0 if row.get("peak_follow") else _peak_worst_factor(profile, model, row.get("channel_id"))
         hit_known = (
             _measured_hit(measured_hit, model, row.get("channel_id"), None) is not None
             or row.get("cache_hit_rate_24h") is not None
@@ -181,11 +181,11 @@ def derive_pool_gates(
                 continue
             if deny_channels and int(row.get("channel_id") or 0) in deny_channels:
                 continue
-            ratio = _candidate_ratio({"ratio": _row_ratio_evidence(row)})
+            ratio = _candidate_ratio({"ratio": _row_ratio_evidence(row, at_ts=(peak_ctx.get("now") if isinstance(peak_ctx, Mapping) else None))})
             if ratio is None or ratio <= 0:
                 continue
             try:
-                px, _flags = prices(row)
+                px, _flags = prices(row, at_ts=(peak_ctx.get("now") if isinstance(peak_ctx, Mapping) else None))
                 hit = _measured_hit(measured_hit, model, row.get("channel_id"), cache_rate(row, []))
                 cost = effective_cost(px, hit, workload)
             except (TypeError, ValueError):
@@ -194,7 +194,7 @@ def derive_pool_gates(
                 ttft = number(row.get("p50_ttft_ms") or 0, "p50_ttft_ms")
             except (TypeError, ValueError):
                 ttft = 0.0
-            peak = _peak_worst_factor(profile, model, row.get("channel_id"))
+            peak = 1.0 if row.get("peak_follow") else _peak_worst_factor(profile, model, row.get("channel_id"))
             entries.append({
                 "channel_id": row.get("channel_id"),
                 "ratio": ratio,
@@ -546,18 +546,14 @@ CACHE_SHRINK_MIN_SAMPLES = 30
 CACHE_SHRINK_PRIOR_N = 12.0
 
 
-def _raw_listing_ratio(row: dict | None) -> float:
-    """提取平台 `price_asc` 实际排序用的挂牌单价/倍率（越小越先被平台派发）。"""
+def _raw_listing_ratio(row: dict | None, *, at_ts: float | None = None) -> float:
+    """提取平台 `price_asc` 实际排序用的实时挂牌单价/倍率（遵循 `peak_follow` 实时峰谷价）。"""
     if not isinstance(row, dict):
         return math.inf
-    for key in ("realtime_ratio_usd", "ratio"):
-        val = _num(row.get(key))
-        if val is not None and val > 0:
-            return val
-    micros = _num(row.get("input_price_micros"))
-    if micros is not None and micros > 0:
-        return micros / 1_000_000.0
-    return math.inf
+    from . import peak_pricing
+
+    val = peak_pricing.realtime_listing_ratio(row, at_ts=at_ts)
+    return float(val) if (val is not None and math.isfinite(val) and val > 0) else math.inf
 
 
 def _shrink_thin_cache_hits(rows: list[dict], *, measured_cids: set[int] = frozenset()) -> list[dict]:

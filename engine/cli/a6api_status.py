@@ -275,14 +275,22 @@ def market_face(base: str, sess: str | None, token: str | None, uid: str | None,
         ttft = x.get("p50_ttft_ms")
         if isinstance(ttft, (int, float)) and not isinstance(ttft, bool) and float(ttft) <= 0:
             ttft = None
+        from .. import peak_pricing as _pp
+
+        def _rt_price(field: str, fallback_key: str) -> float | None:
+            rt = _pp.realtime_price_micros(x, field)
+            if rt is not None:
+                return float(rt) / 1e6
+            return _price(fallback_key)
+
         return {
             "model": x.get("model_name"),
             "channel": x.get("channel_id"),
             "supplier": (x.get("supplier_nickname") or x.get("supplier_name") or "")[:24],
             "desc": (x.get("description") or "")[:40],
-            "in": _price("input_price_micros"),
-            "out": _price("output_price_micros"),
-            "cacheRead": _price("cache_read_price_micros"),
+            "in": _rt_price("input", "input_price_micros"),
+            "out": _rt_price("output", "output_price_micros"),
+            "cacheRead": _rt_price("cache_read", "cache_read_price_micros"),
             "hit24": None if no_samples else _pct("cache_hit_rate_24h"),
             "succ": None if no_samples else _pct("recent_success_rate"),
             "ttft": None if no_samples else ttft,

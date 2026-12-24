@@ -816,11 +816,15 @@ def evaluate(
         if low:
             alerts.append(_cache_alert(model, low, limit))
         billed = entry.get("billed_input_micros")
-        healthy = [
-            (int(r.get("input_price_micros") or 0), int(r.get("channel_id") or 0))
-            for r in market_rows
-            if (r.get("recent_success_rate") or 0) >= HEALTHY_SUCCESS_BPS and r.get("input_price_micros")
-        ]
+        from .. import peak_pricing as _pp
+
+        healthy: list[tuple[int, int]] = []
+        for r in market_rows:
+            if (r.get("recent_success_rate") or 0) < HEALTHY_SUCCESS_BPS:
+                continue
+            rt_inp = _pp.realtime_price_micros(r, "input")
+            if rt_inp is not None and rt_inp > 0:
+                healthy.append((int(round(rt_inp)), int(r.get("channel_id") or 0)))
         healthy = [(price, ch) for price, ch in healthy if price >= HEALTHY_PRICE_FLOOR_MICROS]
         if billed and healthy:
             best, best_channel = drift_floor(healthy)

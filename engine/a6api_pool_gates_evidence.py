@@ -335,9 +335,16 @@ def _candidate_ratio(candidate: Any) -> float | None:
     return value
 
 
-def _row_ratio_evidence(row: dict) -> Any:
+def _row_ratio_evidence(row: dict, *, at_ts: float | None = None) -> Any:
     if not isinstance(row, dict):
         return None
+    from . import peak_pricing
+
+    if row.get("peak_follow"):
+        if row.get("realtime_ratio_unavailable") and _candidate_ratio({"ratio": row.get("ratio")}) is None:
+            return None
+        rt = peak_pricing.realtime_listing_ratio(row, at_ts=at_ts)
+        return rt if _candidate_ratio({"ratio": rt}) is not None else None
     raw = row.get("ratio")
     if _candidate_ratio({"ratio": raw}) is not None:
         return raw

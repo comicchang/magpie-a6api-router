@@ -501,25 +501,44 @@ def load_channels(path: str | Path) -> list[dict]:
     return [r for r in rows if isinstance(r.get("channel_id"), (str, int))]
 
 
-def prices(row: dict) -> tuple[dict[str, float], list[str]]:
+def prices(row: dict, *, at_ts: float | None = None) -> tuple[dict[str, float], list[str]]:
     if row.get("pricing_currency") != "USD" or row.get("pricing_unit") != "per_1m_tokens":
         raise ValueError("requires USD/per_1m_tokens; per-request tariffs are not comparable")
     if row.get("charge_type", "per_token") != "per_token":
         raise ValueError("requires per_token charge_type")
+    from . import peak_pricing
+
     flags = []
     result = {}
-    for label, key in (("input", "input_price_micros"), ("output", "output_price_micros")):
-        result[label] = number(row.get(key), key) / 1_000_000
-        if result[label] == 0:
+    has_peak_follow = bool(row.get("peak_follow"))
+    for label, field_name, key in (
+        ("input", "input", "input_price_micros"),
+        ("output", "output", "output_price_micros"),
+    ):
+        val = (
+            peak_pricing.realtime_price_micros(row, field_name, at_ts=at_ts)
+            if has_peak_follow
+            else number(row.get(key), key)
+        )
+        if val is None or val <= 0:
             raise ValueError(f"{key}: zero price requires independent verification")
-    for label, key in (("read", "cache_read_price_micros"), ("write", "cache_write_price_micros")):
+        result[label] = float(val) / 1_000_000
+    for label, field_name, key in (
+        ("read", "cache_read", "cache_read_price_micros"),
+        ("write", "cache_write", "cache_write_price_micros"),
+    ):
         raw = row.get(key)
         # A zero cache tariff in this export is ambiguous, never assume free caching.
         if raw is None or number(raw, key) == 0:
             result[label] = result["input"]
             flags.append(f"cache_{label}_zero_or_missing_use_input_price")
         else:
-            result[label] = float(raw) / 1_000_000
+            val = (
+                peak_pricing.realtime_price_micros(row, field_name, at_ts=at_ts)
+                if has_peak_follow
+                else float(raw)
+            )
+            result[label] = float(val if val is not None else raw) / 1_000_000
     return result, flags
 
 
@@ -582,6 +601,10 @@ def scoring_peak_factor(
       快照不重复乘 ×2，峰转谷时即时还原低谷价。
     - 渠道尚无画像数据时，对 deepseek 系按官方时段跨界换算 `peak_multiplier(now) / peak_multiplier(obs)`。
     """
+    # 快照已原生声明 `peak_follow` 元数据时（True 跟随峰谷已由 prices(at_ts=...) 精确计算；
+    # False/None 为平价渠道），绝不再做启发式乘倍，防止双重乘 2× 或误伤平价渠道。
+    if "peak_follow" in row:
+        return 1.0
     if now_ts is None or isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)):
         return 1.0
     now_f = float(now_ts)
@@ -1283,7 +1306,7 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
         p = h = None
         pm = 1.0
         try:
-            p, _price_flags = prices(row)
+            p, _price_flags = prices(row, at_ts=score_now_f)
             if p is not None and score_now_f is not None:
                 pm = scoring_peak_factor(row, model, score_now_f, peak_profile=peak_profile)
                 if pm != 1.0:
