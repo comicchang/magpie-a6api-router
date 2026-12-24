@@ -436,7 +436,31 @@ def _merge_same_id_account(
     *,
     fallback_token_name: str = DEFAULT_TOKEN_NAME,
 ) -> A6ApiAccount:
-    """同 id 账号合并：以 plugin-auth 显式字段为主，缺失字段仅从同 id env 回填（绝不跨账号）。"""
+    """同 id 账号合并：以 plugin-auth 显式字段为主，仅在身份无冲突时从同 id env 回填缺失字段（绝不跨账号）。"""
+    uid_conflict = (
+        bool(plugin_acct.console_uid)
+        and bool(env_acct.console_uid)
+        and plugin_acct.console_uid != env_acct.console_uid
+    )
+    tok_conflict = (
+        bool(plugin_acct.model_token)
+        and bool(env_acct.model_token)
+        and plugin_acct.model_token != env_acct.model_token
+        and not (
+            bool(plugin_acct.console_uid)
+            and plugin_acct.console_uid == env_acct.console_uid
+        )
+    )
+    if uid_conflict or tok_conflict:
+        return A6ApiAccount(
+            id=plugin_acct.id,
+            label=plugin_acct.label,
+            model_token=plugin_acct.model_token,
+            console_api_key=plugin_acct.console_api_key,
+            console_uid=plugin_acct.console_uid,
+            token_name=plugin_acct.token_name,
+            enabled=plugin_acct.enabled and env_acct.enabled,
+        )
     return A6ApiAccount(
         id=env_acct.id,
         label=plugin_acct.label if plugin_acct.label != plugin_acct.id else env_acct.label,
@@ -650,6 +674,35 @@ def save_account_state(
     return path
 
 
+def _acquire_plugin_auth_lock(path: Path):
+    """跨进程独占文件锁（`<plugin-auth>.lock`），与 aigateway setup/hydrate 共用同一锁路径。"""
+    import contextlib
+
+    @contextlib.contextmanager
+    def _cm():
+        lock_path = path.parent / f"{path.name}.lock"
+        if not path.parent.exists():
+            yield
+            return
+        try:
+            import fcntl
+        except ImportError:
+            yield
+            return
+        with lock_path.open("a+", encoding="utf-8") as fh:
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    return _cm()
+
+
 def rotate_bare_auth_slot(
     account: A6ApiAccount,
     *,
@@ -657,7 +710,7 @@ def rotate_bare_auth_slot(
     plugin_auth_path: str | Path | None = None,
     include_plugin_auth: bool | None = None,
 ) -> bool:
-    """切换后把 Magpie 裸槽 `a6api` 同步到目标账号（网关流量面）。
+    """切换后把 Magpie 裸槽 `a6api` 同步到目标账号（网关流量面，持跨进程文件锁序列化）。
 
     状态文件只切本插件注册表；Magpie 网关按 plugin-auth 裸槽凭据发请求，不轮换
     裸槽时 failover 只切运维面、存量流量仍走旧账号。隔离与 load_accounts 同规则：
@@ -679,6 +732,11 @@ def rotate_bare_auth_slot(
         if plugin_auth_path is not None
         else default_plugin_auth_path(source)
     )
+    with _acquire_plugin_auth_lock(path):
+        return _rotate_bare_auth_slot_locked(account, path)
+
+
+def _rotate_bare_auth_slot_locked(account: A6ApiAccount, path: Path) -> bool:
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -700,9 +758,120 @@ def rotate_bare_auth_slot(
             ),
             None,
         )
-        if not isinstance(src, dict):
-            return False
-        new_bare = copy.deepcopy(src)
+        if isinstance(src, dict):
+            src_tok = (
+                _clean_plugin_auth_value(src.get("key"))
+                or _clean_plugin_auth_value(src.get("access"))
+                or _clean_plugin_auth_value(src.get("modelKey"))
+                or _clean_plugin_auth_value(src.get("modelToken"))
+            )
+            if not src_tok:
+                return False
+            src_uid = _parse_plugin_console_auth(src)[1]
+            if account.console_uid and src_uid and src_uid != account.console_uid:
+                return False
+            if (
+                not (account.console_uid and src_uid)
+                and account.model_token
+                and src_tok != account.model_token
+            ):
+                return False
+            new_bare = copy.deepcopy(src)
+        else:
+            # 无 a6api#default 备份槽时，必须正向验证裸槽确实属于目标 default（且不撞任何其他具名子槽），
+            # 防止其他账号的具名槽缺 uid 或未登记手工槽被误判为已是 default 或被无备份覆盖。
+            bare_uid = _parse_plugin_console_auth(bare)[1]
+            other_named_uids = {
+                _parse_plugin_console_auth(v)[1]
+                for k, v in doc.items()
+                if isinstance(k, str)
+                and k.startswith("a6api#")
+                and isinstance(v, dict)
+                and normalize_account_id(k[len("a6api#"):]) != DEFAULT_ACCOUNT_ID
+            } - {""}
+            bare_key = (
+                _clean_plugin_auth_value(bare.get("key"))
+                or _clean_plugin_auth_value(bare.get("access"))
+                or _clean_plugin_auth_value(bare.get("modelKey"))
+                or _clean_plugin_auth_value(bare.get("modelToken"))
+            )
+            other_named_keys = {
+                (
+                    _clean_plugin_auth_value(v.get("key"))
+                    or _clean_plugin_auth_value(v.get("access"))
+                    or _clean_plugin_auth_value(v.get("modelKey"))
+                    or _clean_plugin_auth_value(v.get("modelToken"))
+                )
+                for k, v in doc.items()
+                if isinstance(k, str)
+                and k.startswith("a6api#")
+                and isinstance(v, dict)
+                and normalize_account_id(k[len("a6api#"):]) != DEFAULT_ACCOUNT_ID
+            } - {""}
+            clashes_other = (bool(bare_uid) and bare_uid in other_named_uids) or (
+                bool(bare_key) and bare_key in other_named_keys
+            )
+            matches_target = False
+            if account.console_uid and bare_uid:
+                matches_target = bare_uid == account.console_uid
+            elif account.model_token and bare_key:
+                matches_target = bare_key == account.model_token
+            if not clashes_other and matches_target and bool(bare_key):
+                new_bare = copy.deepcopy(bare)
+            elif account.model_token:
+                # 仅当裸槽为空，或裸槽的全部真实凭据字段（含 model token / access / refresh / consoleKey / uid）
+                # 均完整保存在某个具名 a6api#* 槽时才允许重建覆盖，防止覆盖裸槽独有的新 key 或 refresh token。
+                bare_ck = _parse_plugin_console_auth(bare)[0]
+                bare_refresh = _clean_plugin_auth_value(bare.get("refresh"))
+                bare_access = _clean_plugin_auth_value(bare.get("access"))
+                backed_up_in_named = False
+                for k, v in doc.items():
+                    if not (isinstance(k, str) and k.startswith("a6api#") and isinstance(v, dict)):
+                        continue
+                    slot_key = (
+                        _clean_plugin_auth_value(v.get("key"))
+                        or _clean_plugin_auth_value(v.get("access"))
+                        or _clean_plugin_auth_value(v.get("modelKey"))
+                        or _clean_plugin_auth_value(v.get("modelToken"))
+                    )
+                    slot_ck, slot_uid = _parse_plugin_console_auth(v)
+                    slot_refresh = _clean_plugin_auth_value(v.get("refresh"))
+                    slot_access = _clean_plugin_auth_value(v.get("access"))
+                    key_ok = (not bare_key) or (slot_key == bare_key)
+                    uid_ok = (not bare_uid) or (slot_uid == bare_uid)
+                    ck_ok = (not bare_ck) or (slot_ck == bare_ck)
+                    refresh_ok = (not bare_refresh) or (slot_refresh == bare_refresh)
+                    access_ok = (not bare_access) or (slot_access == bare_access)
+                    if (
+                        key_ok
+                        and uid_ok
+                        and ck_ok
+                        and refresh_ok
+                        and access_ok
+                        and (bare_key or bare_uid or bare_ck or bare_refresh or bare_access)
+                    ):
+                        backed_up_in_named = True
+                        break
+                bare_has_unbacked_creds = (
+                    bool(bare_uid or bare_key or bare_ck or bare_refresh or bare_access)
+                    and not backed_up_in_named
+                )
+                if bare_has_unbacked_creds:
+                    return False
+                new_bare = {
+                    k: v
+                    for k, v in {
+                        "type": "api",
+                        "accountId": account.label,
+                        "key": account.model_token,
+                        "access": account.model_token,
+                        "consoleKey": account.console_api_key,
+                        "consoleUid": account.console_uid,
+                    }.items()
+                    if v
+                }
+            else:
+                return False
     else:
         src = next(
             (
@@ -1116,6 +1285,7 @@ def switch_active_account(
     iso_now = _iso_utc(now_ts)
     with _STATE_LOCK:
         state = load_account_state(path)
+        prev_state = copy.deepcopy(state)
         prev = state.get("active_account")
         state["active_account"] = aid
         acct_entry = dict((state.get("accounts") or {}).get(aid) or {})
@@ -1138,20 +1308,19 @@ def switch_active_account(
             }
         state["updated_at"] = iso_now
         save_account_state(state, path)
-        rotated = rotate_bare_auth_slot(
-            effective_by_id[aid], env=env, plugin_auth_path=plugin_auth_path,
-            include_plugin_auth=include_plugin_auth,
-        )
+        try:
+            rotated = rotate_bare_auth_slot(
+                effective_by_id[aid], env=env, plugin_auth_path=plugin_auth_path,
+                include_plugin_auth=include_plugin_auth,
+            )
+        except Exception:
+            if include_plugin_auth is not False:
+                save_account_state(prev_state, path)
+            raise
         if include_plugin_auth is not False and not rotated:
-            # 凭据面未同步（plugin-auth 缺失/坏档/无源槽）：回滚状态面并 fail-loud，
-            # 防止状态显示已切换而网关流量仍走旧账号（Round3 红队 P1-3）。
-            if prev:
-                state["active_account"] = prev
-                del state["last_failover"]
-            else:
-                state.pop("active_account", None)
-            state["updated_at"] = iso_now
-            save_account_state(state, path)
+            # 凭据面未同步（plugin-auth 缺失/坏档/无源槽）：完整回滚状态面并 fail-loud，
+            # 防止状态显示已切换而网关流量仍走旧账号。
+            save_account_state(prev_state, path)
             raise RuntimeError(
                 "A6API 账号切换已回滚：plugin-auth 裸槽轮换失败（凭据文件缺失/不可读或无目标槽源）"
             )
@@ -1204,6 +1373,8 @@ def record_account_failure(
 
     with _STATE_LOCK:
         state = load_account_state(path)
+        prev_active = state.get("active_account")
+        prev_failover = copy.deepcopy(state.get("last_failover"))
         prev_entry = dict((state.get("accounts") or {}).get(aid) or {})
         fail_count = int(prev_entry.get("fail_count") or 0) + 1
         entry = {
@@ -1243,16 +1414,30 @@ def record_account_failure(
         state["updated_at"] = iso_now
         save_account_state(state, path)
         if next_res.account is not None and next_res.account.id != aid:
-            rotated = rotate_bare_auth_slot(
-                next_res.account, env=env, plugin_auth_path=plugin_auth_path,
-                include_plugin_auth=include_plugin_auth,
-            )
-            if include_plugin_auth is not False and not rotated:
-                # 凭据面未同步：回滚 failover 状态面并 fail-loud（Round3 红队 P1-3）。
-                state["active_account"] = aid
-                del state["last_failover"]
+            def _rollback_failover() -> None:
+                if prev_active is not None:
+                    state["active_account"] = prev_active
+                else:
+                    state["active_account"] = aid
+                if prev_failover is not None:
+                    state["last_failover"] = prev_failover
+                else:
+                    state.pop("last_failover", None)
                 state["updated_at"] = iso_now
                 save_account_state(state, path)
+
+            try:
+                rotated = rotate_bare_auth_slot(
+                    next_res.account, env=env, plugin_auth_path=plugin_auth_path,
+                    include_plugin_auth=include_plugin_auth,
+                )
+            except Exception:
+                if include_plugin_auth is not False:
+                    _rollback_failover()
+                raise
+            if include_plugin_auth is not False and not rotated:
+                # 凭据面未同步：回滚 failover 状态面并 fail-loud。
+                _rollback_failover()
                 raise RuntimeError(
                     "A6API 自动 failover 已回滚：plugin-auth 裸槽轮换失败（凭据文件缺失/不可读或无目标槽源）"
                 )

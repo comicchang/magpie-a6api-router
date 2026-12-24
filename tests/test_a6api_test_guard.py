@@ -292,6 +292,83 @@ def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_p
     assert "a6api#default" not in doc_back
     assert doc_back["a6api#comicchang"]["disabled"] is True
 
+    # 再次幂等切回 default（已无 a6api#default 备份槽）必须成功不抛异常
+    sw_back2 = accounts.switch_active_account(
+        "default", state_file=state_file, plugin_auth_path=auth,
+        include_plugin_auth=True, now=110,
+    )
+    assert sw_back2.account is not None and sw_back2.account.id == "default"
+    doc_back2 = json.loads(auth.read_text())
+    assert doc_back2["a6api"]["key"] == "sk-default"
+    assert "a6api#default" not in doc_back2
+
+    # 裸槽存有未在任何具名槽备份的独立手工凭据时，切回 default 必须 fail-closed 拒绝覆盖
+    json.dump({"a6api": {"type": "api", "accountId": "manual-x", "key": "sk-manual-unbacked", "consoleUid": "999"},
+               "a6api#comicchang": {"type": "api", "accountId": "comicchang", "key": "sk-comic", "consoleUid": "200"}},
+              open(auth, "w"))
+    default_acct = accounts.A6ApiAccount(
+        id="default",
+        label="default",
+        model_token="sk-default",
+        console_api_key="ck-default",
+        console_uid="100",
+        token_name="tok",
+        enabled=True,
+    )
+    assert accounts.rotate_bare_auth_slot(
+        default_acct, plugin_auth_path=auth, include_plugin_auth=True,
+    ) is False
+    assert json.loads(auth.read_text())["a6api"]["key"] == "sk-manual-unbacked"
+
+    # 同 UID 但裸槽更新了新 key（具名槽仍是旧 key）时，切回 default 亦必须 fail-closed 保护新 key
+    json.dump({"a6api": {"type": "api", "accountId": "comicchang", "key": "sk-comic-newer", "consoleUid": "200"},
+               "a6api#comicchang": {"type": "api", "accountId": "comicchang", "key": "sk-comic-old", "consoleUid": "200"}},
+              open(auth, "w"))
+    assert accounts.rotate_bare_auth_slot(
+        default_acct, plugin_auth_path=auth, include_plugin_auth=True,
+    ) is False
+    assert json.loads(auth.read_text())["a6api"]["key"] == "sk-comic-newer"
+
+    # 同 UID 但裸槽带独有 refresh token（具名槽无 refresh）时，切回 default 亦必须 fail-closed 保护
+    json.dump({"a6api": {"type": "oauth", "accountId": "comicchang", "key": "sk-comic", "refresh": "rf-unique", "consoleUid": "200"},
+               "a6api#comicchang": {"type": "api", "accountId": "comicchang", "key": "sk-comic", "consoleUid": "200"}},
+              open(auth, "w"))
+    assert accounts.rotate_bare_auth_slot(
+        default_acct, plugin_auth_path=auth, include_plugin_auth=True,
+    ) is False
+    assert json.loads(auth.read_text())["a6api"]["refresh"] == "rf-unique"
+
+    # a6api#default 存在但 UID 与目标 default 冲突时，切回 default 必须 fail-closed 拒绝跨账号污染裸槽
+    json.dump({"a6api": {"type": "api", "accountId": "comicchang", "key": "sk-comic", "consoleUid": "200"},
+               "a6api#default": {"type": "api", "accountId": "other", "key": "sk-other", "consoleUid": "999"}},
+              open(auth, "w"))
+    assert accounts.rotate_bare_auth_slot(
+        default_acct, plugin_auth_path=auth, include_plugin_auth=True,
+    ) is False
+    assert json.loads(auth.read_text())["a6api"]["key"] == "sk-comic"
+
+    # _merge_same_id_account 遇到不同 uid/token 时不得跨账号回填 env 字段
+    plugin_x = accounts.A6ApiAccount(
+        id="default", label="manual", model_token="sk-manual-unbacked",
+        console_api_key="", console_uid="999", token_name="tok", enabled=True,
+    )
+    merged_conflict = accounts._merge_same_id_account(plugin_x, default_acct)
+    assert merged_conflict.console_api_key == ""
+    assert merged_conflict.console_uid == "999"
+
+    # rotate_bare_auth_slot 抛 OSError 时，switch_active_account 必须完整回滚状态面
+    def _boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(accounts, "rotate_bare_auth_slot", _boom)
+    before = accounts.load_account_state(state_file)
+    with pytest.raises(OSError, match="disk full"):
+        accounts.switch_active_account(
+            "comicchang", state_file=state_file, plugin_auth_path=auth,
+            include_plugin_auth=True, now=120,
+        )
+    assert accounts.load_account_state(state_file) == before
+
 
 
 
