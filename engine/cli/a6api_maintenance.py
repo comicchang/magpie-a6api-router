@@ -2193,9 +2193,9 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
     account_gate_reason = ctx["account_gate_reason"]
     account_gate_error = ctx["account_gate_error"]
     active_models_list: list[str] = list(ctx["active_models"])
+    inactive_models_list: list[str] = list(ctx.get("skipped_inactive_models") or [])
     active_models_error: str | None = ctx.get("active_models_error")
     active_only_mode = ctx["active_models_mode"] == "active_only"
-    no_active_models = (not active_models_error) and active_only_mode and not active_models_list
     if active_models_error:
         alerts.append({
             "stage": JOB_NAME,
@@ -2211,6 +2211,30 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
                             apply_enabled)
     read_due = [stage for stage in due if not stage.get("member_write")]
     write_due = [stage for stage in due if stage.get("member_write")]
+
+    # 冷池跨机协同定期优化：在例行写轮到期且 peer_sync 可用时，按全集群最久未优化顺位
+    # 顺带纳入至多 MAX_COLD_OPT_PER_RUN（默认 3）个到期冷模型（默认 6h 一次，错峰且保 Lazy 死区）。
+    cold_due_list: list[str] = []
+    if (
+        active_only_mode
+        and not active_models_error
+        and not daily_full_due
+        and inactive_models_list
+        and (write_due or only == APPLY_STATE_KEY)
+    ):
+        try:
+            from .. import peer_sync as _peer_sync
+            if _peer_sync.peer_sync_dir() is not None:
+                cold_due_list = _peer_sync.cold_models_due(
+                    inactive_models_list,
+                    active_models=active_models_list,
+                    account_id=ctx.get("active_id"),
+                    now=now_ts,
+                )
+        except Exception:  # noqa: BLE001
+            cold_due_list = []
+    opt_models_list: list[str] = list(dict.fromkeys([*active_models_list, *cold_due_list]))
+    no_active_models = (not active_models_error) and active_only_mode and not opt_models_list
 
     preskipped: dict[str, dict] = {}
     to_run_read: list[dict] = []
@@ -2228,8 +2252,8 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
             if no_active_models:
                 preskipped[name] = _skipped_no_active_models_entry(name)
                 continue
-            if active_only_mode and active_models_list:
-                scoped_stage = _with_models_arg(stage, active_models_list)
+            if active_only_mode and opt_models_list:
+                scoped_stage = _with_models_arg(stage, opt_models_list)
                 if name == "a6api-channels" and "--topup-stale" not in (scoped_stage.get("args") or []):
                     scoped_stage = {**scoped_stage, "args": [*scoped_stage["args"], "--topup-stale"]}
                 to_run_read.append(scoped_stage)
@@ -2292,8 +2316,8 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
                 plan_entry=_evidence_entry("route-plan"),
                 health_entry=_evidence_entry("route-health"),
             )
-            if decision["run"] and active_only_mode and active_models_list and not daily_full_due:
-                active_set = set(active_models_list)
+            if decision["run"] and active_only_mode and opt_models_list and not daily_full_due:
+                active_set = set(opt_models_list)
                 if decision["models"]:
                     narrowed = [m for m in decision["models"] if m in active_set]
                     if narrowed:
@@ -2304,7 +2328,7 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
                         if write_due or only == APPLY_STATE_KEY:
                             stages[APPLY_STATE_KEY] = _skipped_no_active_models_entry(APPLY_STATE_KEY)
                 else:
-                    decision["models"] = list(active_models_list)
+                    decision["models"] = list(opt_models_list)
             scope_daily_full = bool(decision["run"] and daily_full_due)
             # 每日全量轮（2026-12-15 用户裁定）：成员写范围沿用 members_decision 的
             # 门控授权面——gate 未收窄时 models 为空 = route_pin 默认全量 our_models

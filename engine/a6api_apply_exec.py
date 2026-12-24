@@ -967,6 +967,13 @@ def _run_apply_with_auth(
         replace_gain=replace_gain,
     )
     decisions: dict[str, str] = {}
+    cold_opt_interval = _peer_sync.cold_opt_interval_s()
+    cold_sync_available = (
+        (peer_frame is not None and peer_frame.sync_dir is not None)
+        or (_peer_sync.peer_sync_dir() is not None)
+    )
+    now_gate = peer_frame.now if peer_frame is not None else time.time()
+    cold_checked_models: set[str] = set()
     for model in models:
         entry = plan[model]
         entry["quick_fix"] = quick_fix
@@ -1055,7 +1062,6 @@ def _run_apply_with_auth(
             and _demand is not None
             and not quick_fix
             and model not in _demand
-            and len(sched_now) >= 1
             and not any(
                 a.get("op") == "update_config"
                 or (
@@ -1065,16 +1071,34 @@ def _run_apply_with_auth(
                 for a in (entry.get("actions") or [])
             )
         ):
-            # 需求门控（冷模型仅保非空）：无流量模型只要池子非空（≥1）且无配置漂移/劫持/硬失效，
-            # 零写入跳过优化；仅检测到有流量的模型才由旁路插件定时做 Lazy 软规则优化。
-            entry["actions"] = [
-                a for a in (entry.get("actions") or [])
-                if a.get("op") not in ("add_member", "remove_member")
-            ]
-            entry["reconciled"] = not any(
-                a.get("op") in rp.ACTIONABLE_OPS for a in entry["actions"]
+            # 冷池双护栏：
+            # 1) 可调度成员跌破池底（< MEMBER_MIN=2）时立即放行补位热备；
+            # 2) 启用 peer_sync 时按跨机共享时间戳定期（默认 6h）放行一次 Lazy 软规则优化，
+            #    未到期则零写入跳过，避免冷池频繁抖动与切主重复写。
+            last_opt = (
+                _peer_sync.cluster_last_opt_at(
+                    model, account_id=effective_acct, now=now_gate, frame=peer_frame,
+                )
+                if cold_sync_available
+                else 0.0
             )
-            decisions[model] = "idle_floor_ok"
+            cold_due = (
+                cold_sync_available
+                and cold_opt_interval > 0
+                and (last_opt <= 0.0 or (now_gate - last_opt) >= cold_opt_interval)
+            )
+            if len(sched_now) >= int(pool_preview.MEMBER_MIN) and not cold_due:
+                entry["actions"] = [
+                    a for a in (entry.get("actions") or [])
+                    if a.get("op") not in ("add_member", "remove_member")
+                ]
+                entry["reconciled"] = not any(
+                    a.get("op") in rp.ACTIONABLE_OPS for a in entry["actions"]
+                )
+                decisions[model] = "idle_floor_ok"
+            else:
+                cold_checked_models.add(model)
+                decisions[model] = "cold_periodic_opt" if entry.get("actions") else "cold_converged"
         elif entry["actions"]:
             # 跨机写协调：routine 模式下若同/高版本 peer 5 分钟内刚写过该模型，且无紧急配置/硬坏/劫持剔除，跳过重复写
             peer_recent = None
@@ -1251,6 +1275,8 @@ def _run_apply_with_auth(
         try:
             import statistics as _stats
 
+            from . import peak_pricing as _peak_pricing
+
             now_pub = time.time()
             row_ratio_by_key: dict[tuple[str, int], float] = {}
             for r in live_rows:
@@ -1258,11 +1284,12 @@ def _run_apply_with_auth(
                     continue
                 rm = r.get("model_name")
                 rc = r.get("channel_id")
-                rr = _pool_ops._num(r.get("realtime_ratio_usd")) or _pool_ops._num(r.get("ratio"))
+                rr = _peak_pricing.realtime_listing_ratio(r, at_ts=now_pub)
                 if isinstance(rm, str) and isinstance(rc, int) and not isinstance(rc, bool) and rr is not None and rr > 0:
                     row_ratio_by_key[(rm, rc)] = float(rr)
 
             pool_updates: dict[str, dict] = {}
+            failed_or_held = {m for m, _ in failures} | {m for m, _ in held}
             eff_demand_window = float(demand_window if demand_window > 0 else rp.DEMAND_WINDOW_DEFAULT)
             hot_horizon = now_pub + eff_demand_window
             own_root = _peer_sync.peer_sync_dir()
@@ -1284,6 +1311,12 @@ def _run_apply_with_auth(
                         patch["median_ratio"] = float(_stats.median(ratios))
                 if model in written_models:
                     patch["last_applied_at"] = now_pub
+                if (
+                    model in cold_checked_models
+                    and model not in failed_or_held
+                    and not decisions.get(model, "").startswith("peer_recent_apply:")
+                ):
+                    patch["last_cold_opt_at"] = now_pub
                 if decisions.get(model):
                     patch["decision"] = decisions[model]
                 if patch:

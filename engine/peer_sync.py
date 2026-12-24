@@ -46,6 +46,8 @@ PEER_RECENT_PERF_MAX_AGE_S = 2 * 3600.0
 PEER_MEASURED_HITS_MAX_AGE_S = 6 * 3600.0
 PEER_SNAPSHOT_MAX_AGE_S = 24 * 3600.0
 PEER_POOL_META_MAX_AGE_S = 24 * 3600.0
+COLD_OPT_INTERVAL_S = 6 * 3600.0  # 冷池跨机协同定期优化间隔（默认 6 小时，MAGPIE_A6_COLD_OPT_INTERVAL_S 可覆写）
+MAX_COLD_OPT_PER_RUN = 3  # 单次例行维护最多顺带优化的冷模型数（错峰防突发 429，MAGPIE_A6_COLD_OPT_MAX_PER_RUN 可覆写）
 PEER_REMEDIATION_MAX_AGE_S = 3600.0
 PEER_NOTIFY_MAX_AGE_S = 7 * 86400.0
 PEER_NOTIFY_MAX_ENTRIES = 256
@@ -250,6 +252,32 @@ def peer_sync_dir(sync_dir: str | Path | None = None) -> Path | None:
     return None
 
 
+def cold_opt_interval_s() -> float:
+    """读取冷池跨机定期优化间隔（秒；≤0 表示关闭定期冷池优化）。"""
+    raw = os.environ.get("MAGPIE_A6_COLD_OPT_INTERVAL_S") or os.environ.get("DOTAI_A6_COLD_OPT_INTERVAL_S")
+    if raw is not None and str(raw).strip():
+        try:
+            val = float(str(raw).strip())
+            if math.isfinite(val):
+                return max(0.0, val)
+        except ValueError:
+            pass
+    return float(COLD_OPT_INTERVAL_S)
+
+
+def cold_opt_max_per_run() -> int:
+    """读取单次例行维护最多纳入的冷模型数（默认 3）。"""
+    raw = os.environ.get("MAGPIE_A6_COLD_OPT_MAX_PER_RUN") or os.environ.get("DOTAI_A6_COLD_OPT_MAX_PER_RUN")
+    if raw is not None and str(raw).strip():
+        try:
+            val = int(str(raw).strip())
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return int(MAX_COLD_OPT_PER_RUN)
+
+
 def algo_manifest() -> dict[str, Any]:
     """构建本机确定性算法声明（版本号 + 核心策略常量摘要 + 能力列表），供多机互相理解。"""
     global _ALGO_MANIFEST_CACHE
@@ -281,6 +309,7 @@ def algo_manifest() -> dict[str, Any]:
             "multi_circuit_min_errors": _ra.MULTI_CHANNEL_CIRCUIT_MIN_ERRORS,
             "multi_min_remaining_width": _ra.MULTI_CHANNEL_MIN_REMAINING_WIDTH,
             "temp_blacklist_ttl_tiers_s": list(_ra.TEMP_BLACKLIST_TTL_TIERS_S),
+            "cold_opt_interval_s": int(COLD_OPT_INTERVAL_S),
         })
     except Exception:  # noqa: BLE001
         pass
@@ -294,6 +323,7 @@ def algo_manifest() -> dict[str, Any]:
         "peer_dropbox_sync_v2",
         "account_scoped_meta_v1",
         "peer_alert_dedup_v1",
+        "cold_pool_periodic_opt_v1",
     ]
     _ALGO_MANIFEST_CACHE = {
         "algo_version": ALGO_VERSION,
@@ -1342,6 +1372,7 @@ def publish_pool_meta(
             for s_info in (raw_scopes.values() if isinstance(raw_scopes, dict) else ()):
                 if isinstance(s_info, dict):
                     stamps.append(_valid_num(s_info.get("last_applied_at")) or 0.0)
+                    stamps.append(_valid_num(s_info.get("last_cold_opt_at")) or 0.0)
                     stamps.append(_valid_num(s_info.get("retry_after_until")) or 0.0)
                     stamps.append(_valid_num(s_info.get("observed_at")) or 0.0)
             newest = max(stamps)
@@ -1363,7 +1394,7 @@ def publish_pool_meta(
                 if def_sc:
                     scopes["default"] = def_sc
             sc = dict(scopes.get(scope) or {}) if isinstance(scopes.get(scope), dict) else {}
-            for key in ("last_applied_at", "retry_after_until"):
+            for key in ("last_applied_at", "last_cold_opt_at", "retry_after_until"):
                 if key in patch:
                     val = _valid_num(patch[key])
                     if val is not None and val > 0:
@@ -1390,7 +1421,9 @@ def publish_pool_meta(
                 dec_clean = re.sub(r"\(\d+s\)$", "", str(patch["decision"]).strip())
                 sc["decision"] = dec_clean[:64]
             if sc:
-                if "observed_at" not in sc and ("members" in sc or "median_ratio" in sc or "last_applied_at" in sc):
+                if "observed_at" not in sc and (
+                    "members" in sc or "median_ratio" in sc or "last_applied_at" in sc or "last_cold_opt_at" in sc
+                ):
                     sc["observed_at"] = round(now_ts, 3)
                 scopes[scope] = sc
             else:
@@ -1503,6 +1536,74 @@ def peer_recent_apply(
                 "decision": str(sc.get("decision") or ""),
             }
     return freshest
+
+
+def cluster_last_opt_at(
+    model: str,
+    *,
+    account_id: str | None = None,
+    now: float | None = None,
+    sync_dir: str | Path | None = None,
+    frame: PeerFrame | None = None,
+) -> float:
+    """返回全集群（本机分片 + 全部 peer 分片）对该模型最近一次优化/冷池巡检时间戳。
+
+    取 `max(last_applied_at, last_cold_opt_at)`，拒信超出时钟容忍的未来时间戳，
+    供冷池定期优化去重（切主或重跑绝不重复折腾已新鲜的冷池）。
+    """
+    if not model:
+        return 0.0
+    now_ts = (frame.now if frame is not None else time.time()) if now is None else float(now)
+    scope = account_scope(account_id)
+    docs: list[dict[str, Any]] = list(_docs_for(frame, sync_dir))
+    root = (frame.sync_dir if frame is not None else None) or peer_sync_dir(sync_dir)
+    if root is not None:
+        own = _load_own_doc(root)
+        if isinstance(own, dict) and own:
+            docs.append(own)
+    best = 0.0
+    for doc in docs:
+        meta = _as_dict(doc.get("pool_meta")).get(model)
+        if not isinstance(meta, dict):
+            continue
+        sc = _scope_meta(meta, scope)
+        for key in ("last_applied_at", "last_cold_opt_at"):
+            val = _valid_num(sc.get(key))
+            if val is not None and 0.0 < val <= now_ts + PEER_FUTURE_SKEW_MAX_S and val > best:
+                best = float(val)
+    return best
+
+
+def cold_models_due(
+    models: Iterable[str],
+    *,
+    active_models: Iterable[str] = (),
+    account_id: str | None = None,
+    interval_s: float | None = None,
+    limit: int | None = None,
+    now: float | None = None,
+    sync_dir: str | Path | None = None,
+    frame: PeerFrame | None = None,
+) -> list[str]:
+    """按跨机同步时间戳筛选到期需做定期优化的冷模型（按最久未优化优先，单轮有界错峰）。"""
+    eff_interval = cold_opt_interval_s() if interval_s is None else float(interval_s)
+    eff_limit = cold_opt_max_per_run() if limit is None else int(limit)
+    if eff_interval <= 0 or eff_limit <= 0:
+        return []
+    now_ts = (frame.now if frame is not None else time.time()) if now is None else float(now)
+    active_set = {str(m) for m in active_models if m}
+    due: list[tuple[float, str]] = []
+    seen: set[str] = set()
+    for raw_m in models:
+        m = str(raw_m or "").strip()
+        if not m or m in seen or m in active_set:
+            continue
+        seen.add(m)
+        last_ts = cluster_last_opt_at(m, account_id=account_id, now=now_ts, sync_dir=sync_dir, frame=frame)
+        if last_ts <= 0.0 or (now_ts - last_ts) >= eff_interval:
+            due.append((last_ts, m))
+    due.sort(key=lambda item: (item[0], item[1]))
+    return [m for _, m in due[:eff_limit]]
 
 
 def peer_hot_models(

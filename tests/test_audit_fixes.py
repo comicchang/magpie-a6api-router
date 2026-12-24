@@ -641,3 +641,102 @@ def test_settled_coverage_clamps_cross_host_ratio_and_exposes_raw() -> None:
     counts = {"route_requests": 100, "charge_rows": 2993}
     assert bg.settled_coverage(counts) == 1.0
     assert bg.settled_coverage_raw(counts) == pytest.approx(29.93)
+
+
+# ---- 6. Peer-synced periodic cold-pool optimization (anti-churn) -----------
+
+def test_cold_models_due_uses_cluster_sync_and_staggers_oldest_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """跨机同步冷池定期优化：
+    1. 本机或他机分片在间隔内写过 `last_applied_at` 或 `last_cold_opt_at` 的冷模型跳过（切主不抖动）；
+    2. 到期冷模型按最久未优化优先排序，并受单轮错峰上限 `limit` 约束；
+    3. 活跃模型绝不占冷池名额；未来异常时钟被拒信。
+    """
+    from engine import peer_sync
+
+    now = 1_798_100_000.0
+    interval = peer_sync.COLD_OPT_INTERVAL_S
+    monkeypatch.setenv("MAGPIE_PEER_SYNC_DIR", str(tmp_path))
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-standby")
+
+    # Peer primary recently optimized m_peer_fresh (last_cold_opt_at) and m_peer_applied (last_applied_at),
+    # and optimized m_stale_old 8h ago.
+    peers_dir = tmp_path / "peers"
+    peers_dir.mkdir(parents=True, exist_ok=True)
+    (peers_dir / "node-primary.json").write_text(
+        json.dumps({
+            "schema_version": peer_sync.SCHEMA_VERSION,
+            "host": "node-primary",
+            "updated_at": now - 60,
+            "algo_version": peer_sync.ALGO_VERSION,
+            "pool_meta": {
+                "m_peer_fresh": {"scopes": {"default": {"last_cold_opt_at": now - 600}}},
+                "m_peer_applied": {"scopes": {"default": {"last_applied_at": now - 1200}}},
+                "m_stale_old": {"scopes": {"default": {"last_cold_opt_at": now - interval - 7200}}},
+                "m_future_bogus": {"scopes": {"default": {"last_cold_opt_at": now + 99999}}},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    # Local shard also published m_local_fresh recently.
+    peer_sync.publish_pool_meta(
+        {"m_local_fresh": {"last_cold_opt_at": now - 300}},
+        account_id="default",
+        now=now,
+        sync_dir=tmp_path,
+    )
+
+    all_models = [
+        "m_active",
+        "m_peer_fresh",
+        "m_peer_applied",
+        "m_local_fresh",
+        "m_stale_old",
+        "m_never_seen",
+        "m_future_bogus",
+    ]
+    due_cap2 = peer_sync.cold_models_due(
+        all_models,
+        active_models=["m_active"],
+        account_id="default",
+        interval_s=interval,
+        limit=2,
+        now=now,
+        sync_dir=tmp_path,
+    )
+    # Never-seen & future-bogus (treated as 0.0) come before m_stale_old; capped at 2
+    assert due_cap2 == ["m_future_bogus", "m_never_seen"]
+
+    due_all = peer_sync.cold_models_due(
+        all_models,
+        active_models=["m_active"],
+        account_id="default",
+        interval_s=interval,
+        limit=10,
+        now=now,
+        sync_dir=tmp_path,
+    )
+    assert due_all == ["m_future_bogus", "m_never_seen", "m_stale_old"]
+    assert "m_active" not in due_all
+    assert "m_peer_fresh" not in due_all
+    assert "m_peer_applied" not in due_all
+    assert "m_local_fresh" not in due_all
+
+    # After stamping m_stale_old as cold-checked, it disappears immediately cluster-wide
+    peer_sync.publish_pool_meta(
+        {"m_stale_old": {"last_cold_opt_at": now}},
+        account_id="default",
+        now=now,
+        sync_dir=tmp_path,
+    )
+    assert "m_stale_old" not in peer_sync.cold_models_due(
+        all_models,
+        active_models=["m_active"],
+        account_id="default",
+        interval_s=interval,
+        limit=10,
+        now=now + 60,
+        sync_dir=tmp_path,
+    )
