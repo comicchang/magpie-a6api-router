@@ -307,10 +307,10 @@ def test_tiered_blacklist_ttl_escalates_on_repeat_offense_and_resets_after_quiet
     assert rem["channel_tiers"] == {"7896": 1}
 
 
-def test_drain_price_spike_does_not_slide_or_reban_same_stale_rows_after_5m_expiry(
+def test_drain_price_change_triggers_reopt_without_blacklisting_and_dedups_stale_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """drain() 30m 涨价回看窗不滑动续期、5m 解禁后不对同一批旧账单重判升级，仅新账单才升 2 档 10m。"""
+    """drain() 标价变动仅驱动一次刷新重排、永不拉黑渠道，且按账单时间戳去重不重复空转。"""
     model = "deepseek-v4.1-flash-1214"
     t0 = 1_797_930_000.0
     unavail = tmp_path / "unavail.json"
@@ -339,30 +339,33 @@ def test_drain_price_spike_does_not_slide_or_reban_same_stale_rows_after_5m_expi
             encoding="utf-8",
         )
 
+    calls: list[list[str]] = []
     monkeypatch.delenv("MAGPIE_A6_ROUTE_APPLY", raising=False)
     monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default"])
-    monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (True, "ok"))
+    monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (calls.append(list(args)), (True, "ok"))[1])
 
     _write_cs(t0 - 30)
-    ra.drain(state_dir=tmp_path, now=t0, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
-    doc1 = json.loads(unavail.read_text(encoding="utf-8"))
-    exp1 = doc1["models"][model]["7986"]
-    assert exp1 == pytest.approx(t0 + 300.0, abs=0.01)
-    assert doc1["strikes"][model]["7986"]["count"] == 1
+    out1 = ra.drain(state_dir=tmp_path, now=t0, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
+    assert any(item.get("ok") and item.get("model") == model for item in out1["sync_optimizations"])
+    assert any(c[0] == "refresh-channels" for c in calls)
+    assert any(c[0] == "apply" for c in calls)
+    assert ch_health.load_unavailable_channels(model, path=unavail, now=t0) == set()
+    assert not unavail.exists()
 
-    # 60s 后再跑 drain：仍在封禁期内，不滑动延寿
-    ra.drain(state_dir=tmp_path, now=t0 + 60, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
-    assert json.loads(unavail.read_text(encoding="utf-8"))["models"][model]["7986"] == exp1
-
-    # 360s 后（5 分钟解禁到期）：同一批旧账单（t0-30）不得触发重拉黑或升级
-    ra.drain(state_dir=tmp_path, now=t0 + 360, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
+    # 60s 后与 360s 后（即使超过 5m 冷却）：同一批旧账单（t0-30）不得重复触发刷新重排，也不拉黑
+    calls.clear()
+    out2 = ra.drain(state_dir=tmp_path, now=t0 + 60, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
+    out3 = ra.drain(state_dir=tmp_path, now=t0 + 360, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
+    assert calls == []
+    assert out2["sync_optimizations"] == []
+    assert out3["sync_optimizations"] == []
     assert ch_health.load_unavailable_channels(model, path=unavail, now=t0 + 360) == set()
 
-    # 420s 时出现真正的新涨价账单（t0+400）：正常再次拉黑并升至 2 档 10 分钟（600s）
+    # 420s 时出现更新时间戳的调价账单（t0+400）：再次触发一次刷新重排，仍不拉黑
     _write_cs(t0 + 400)
-    ra.drain(state_dir=tmp_path, now=t0 + 420, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
-    doc2 = json.loads(unavail.read_text(encoding="utf-8"))
-    assert doc2["models"][model]["7986"] == pytest.approx(t0 + 420 + 600.0, abs=0.01)
-    assert doc2["strikes"][model]["7986"]["count"] == 2
+    out4 = ra.drain(state_dir=tmp_path, now=t0 + 420, charge_snapshot=cs_path, channels_path=channels, unavailable_path=unavail)
+    assert any(item.get("ok") and item.get("model") == model for item in out4["sync_optimizations"])
+    assert any(c[0] == "refresh-channels" for c in calls)
+    assert ch_health.load_unavailable_channels(model, path=unavail, now=t0 + 420) == set()
 
 

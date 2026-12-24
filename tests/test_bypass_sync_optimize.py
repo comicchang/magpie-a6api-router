@@ -188,8 +188,8 @@ def test_realtime_slow_and_cache_drop_alerts_attribute_and_evict(tmp_path: Path,
     ]
 
 
-def test_passive_scan_detects_slow_cache_drop_and_price_spike(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """drain() 被动旁路扫描覆盖：usage.jsonl 速度慢/掉缓存 + charge_snapshot 涨价 + cache-alerts。"""
+def test_passive_scan_detects_slow_cache_drop_and_price_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """drain() 被动旁路扫描覆盖：usage.jsonl 速度慢/掉缓存 + charge_snapshot 标价变动（触发重优化且不拉黑）。"""
     now = 1_780_030_000.0
     channels_path = tmp_path / "a6api.channels.json"
     _write_channels_snapshot(
@@ -215,7 +215,7 @@ def test_passive_scan_detects_slow_cache_drop_and_price_spike(tmp_path: Path, mo
     )
 
     # 1. usage.jsonl：glm-5.4 真实流式速度极慢（ttft 24s / 40s 总耗时，非暂存缓冲）+ 掉缓存（hit 10%）；
-    #    deepseek-v4.1-flash-1214 模拟 relay a6apiStageSse 暂存工具调用轮（ttft≈ms=85s, prompt=300k）绝不误报慢速！
+    #    gpt-6.2-sol 模拟 relay a6apiStageSse 暂存工具调用轮（ttft≈ms=85s, prompt=300k）绝不误报慢速！
     usage_path = tmp_path / "usage.jsonl"
     usage_rows = [
         {"t": now - 120, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 24000, "ms": 40000, "in": 45000, "cache_read": 5000, "out": 100},
@@ -230,7 +230,7 @@ def test_passive_scan_detects_slow_cache_drop_and_price_spike(tmp_path: Path, mo
     ]
     usage_path.write_text("\n".join(json.dumps(r) for r in usage_rows) + "\n", encoding="utf-8")
 
-    # 2. charge_snapshot.json：#5887 实结挂牌价从 1000 暴涨至 2500（2.5× → 涨价 + 自动临时拉黑）
+    # 2. charge_snapshot.json：#5887 实结挂牌价从 1000 变至 2500（触发重刷新优化，绝不拉黑）
     cs_path = tmp_path / "charge_snapshot.json"
     cs_doc = {
         "schema_version": 1,
@@ -279,10 +279,10 @@ def test_passive_scan_detects_slow_cache_drop_and_price_spike(tmp_path: Path, mo
     opt_models = {item["model"] for item in out["sync_optimizations"] if item.get("ok")}
     assert opt_models == {"glm-5.4", "deepseek-v4.1-flash-1214"}
     assert "gpt-6.2-sol" not in opt_models
-    # #5887 涨价 2.5× 被临时拉黑
-    assert 5887 in ch_health.load_unavailable_channels("deepseek-v4.1-flash-1214", path=unavail, now=now)
+    # 标价变动绝不拉黑渠道（由 channel_ranker 按最新价重排）
+    assert ch_health.load_unavailable_channels("deepseek-v4.1-flash-1214", path=unavail, now=now) == set()
 
-    # 下一拍（60s 后）命中冷却，不再重复触发也不重复刷日志
+    # 下一拍（60s 后）命中去重水印/冷却，不再重复触发也不重复刷日志
     calls.clear()
     out2 = ra.drain(
         state_dir=tmp_path,

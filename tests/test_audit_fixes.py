@@ -1,4 +1,4 @@
-"""Behavior regression tests for multi-node single-writer, peak price_spike exemption,
+"""Behavior regression tests for multi-node single-writer, realtime peak price_change re-opt,
 transient cooling eligibility, exhausted account hibernation, spend-watch copy, and
 settled_coverage bounds.
 """
@@ -149,15 +149,14 @@ def test_cmd_apply_skips_cleanly_on_standby(tmp_path: Path, monkeypatch: pytest.
     assert "standby_skip" in capsys.readouterr().err
 
 
-# ---- 2. Realtime peak/off-peak pricing & zero-exemption price_spike --------
+# ---- 2. Realtime peak/off-peak pricing & non-blacklisting price_change -----
 
-def test_price_spike_uses_realtime_peak_pricing_without_exemption(tmp_path: Path) -> None:
-    """严格按原生峰谷价计算期望价（零直接豁免）：
-    1. peak_follow=True 峰时按 2× 峰价计费 → ratio=1.00，不误报；
-    2. peak_follow=True 峰时在峰价基础上再涨 1.5× → 报 price_spike（blacklist=False）；
-    3. peak_follow=True 峰时在峰价基础上再涨 2.0× → 报 price_spike + blacklist=True；
-    4. peak_follow=True 谷时仍收峰价 → 报 price_spike + blacklist=True；
-    5. 平价渠道（peak_follow=None）峰时翻倍 → 报 price_spike + blacklist=True。
+def test_price_change_uses_realtime_peak_pricing_without_blacklisting(tmp_path: Path) -> None:
+    """标价变动检测按原生峰谷实时价计算，永不拉黑，只发 price_change 驱动重刷新优化：
+    1. peak_follow=True 峰时按 2× 峰价计费（或容差内） → 不触发 price_change；
+    2. peak_follow=True 峰时涨价（11250）或降价（5000） → 触发 price_change 且不含 blacklist；
+    3. peak_follow=True 谷时仍收峰价（7500 vs 3750） → 触发 price_change 且不含 blacklist；
+    4. 平价渠道（peak_follow=None）峰时调价 → 触发 price_change 且不含 blacklist。
     """
     from engine import peak_pricing
 
@@ -205,11 +204,11 @@ def test_price_spike_uses_realtime_peak_pricing_without_exemption(tmp_path: Path
     channels_path = tmp_path / "a6api.channels.json"
     channels_path.write_text(
         json.dumps([
-            _pk_row(7894, base_in=3750, peak_follow=True),   # case 1: peak 2x fair
-            _pk_row(7895, base_in=3750, peak_follow=True),   # case 2: peak 1.5x over peak (11250)
-            _pk_row(7896, base_in=3750, peak_follow=True),   # case 3: peak 2.0x over peak (15000)
-            _pk_row(7897, base_in=3750, peak_follow=True),   # case 4: off-peak charged peak (7500)
-            _pk_row(7972, base_in=10000, peak_follow=None),  # case 5: flat channel doubled in peak (20000)
+            _pk_row(7894, base_in=3750, peak_follow=True),   # case 1: peak 2x fair (7500)
+            _pk_row(7895, base_in=3750, peak_follow=True),   # case 2a: peak hike (11250)
+            _pk_row(7896, base_in=3750, peak_follow=True),   # case 2b: peak drop (5000)
+            _pk_row(7897, base_in=3750, peak_follow=True),   # case 3: off-peak charged peak (7500)
+            _pk_row(7972, base_in=10000, peak_follow=None),  # case 4: flat channel changed in peak (20000)
         ]),
         encoding="utf-8",
     )
@@ -225,7 +224,7 @@ def test_price_spike_uses_realtime_peak_pricing_without_exemption(tmp_path: Path
             "other": {"marketplace_price_input_micros": billed},
         }
 
-    # Cases 1, 2, 3, 5 during peak window
+    # Cases 1, 2a, 2b, 4 during peak window
     cs_peak = tmp_path / "charge_peak.json"
     cs_peak.write_text(
         json.dumps({
@@ -233,11 +232,11 @@ def test_price_spike_uses_realtime_peak_pricing_without_exemption(tmp_path: Path
                 "a6api": {
                     "rows": [
                         _charge_row(7894, peak_ts - 120, 7500),
-                        _charge_row(7894, peak_ts - 60, 7500),
+                        _charge_row(7894, peak_ts - 60, 7600),   # within rounding tolerance -> no trigger
                         _charge_row(7895, peak_ts - 120, 11250),
                         _charge_row(7895, peak_ts - 60, 11250),
-                        _charge_row(7896, peak_ts - 120, 15000),
-                        _charge_row(7896, peak_ts - 60, 15000),
+                        _charge_row(7896, peak_ts - 120, 5000),
+                        _charge_row(7896, peak_ts - 60, 5000),
                         _charge_row(7972, peak_ts - 120, 20000),
                         _charge_row(7972, peak_ts - 60, 20000),
                     ]
@@ -256,18 +255,16 @@ def test_price_spike_uses_realtime_peak_pricing_without_exemption(tmp_path: Path
     listed_peak = {
         a["channel_id"]: a
         for a in peak_anomalies
-        if a.get("kind") == "price_spike" and a.get("source") == "charge_snapshot_listed"
+        if a.get("kind") == "price_change" and a.get("source") == "charge_snapshot_listed"
     }
     assert 7894 not in listed_peak
-    assert listed_peak[7895]["blacklist"] is False
-    assert listed_peak[7895]["ratio"] == pytest.approx(1.5, abs=0.01)
-    assert listed_peak[7896]["blacklist"] is True
-    assert listed_peak[7896]["ratio"] == pytest.approx(2.0, abs=0.01)
+    assert set(listed_peak) == {7895, 7896, 7972}
+    assert all("blacklist" not in item for item in listed_peak.values())
+    assert listed_peak[7895]["ratio"] > 1.0
+    assert listed_peak[7896]["ratio"] < 1.0
     assert listed_peak[7896]["latest_ts"] == pytest.approx(peak_ts - 60)
-    assert listed_peak[7972]["blacklist"] is True
-    assert listed_peak[7972]["ratio"] == pytest.approx(2.0, abs=0.01)
 
-    # Case 4: off-peak billed at peak price (7500 vs expected 3750) -> price_spike + blacklist=True
+    # Case 3: off-peak billed at peak price (7500 vs expected 3750) -> price_change, no blacklist
     cs_off = tmp_path / "charge_offpeak.json"
     cs_off.write_text(
         json.dumps({
@@ -292,10 +289,11 @@ def test_price_spike_uses_realtime_peak_pricing_without_exemption(tmp_path: Path
     listed_off = {
         a["channel_id"]: a
         for a in off_anomalies
-        if a.get("kind") == "price_spike" and a.get("source") == "charge_snapshot_listed"
+        if a.get("kind") == "price_change" and a.get("source") == "charge_snapshot_listed"
     }
-    assert listed_off[7897]["blacklist"] is True
-    assert listed_off[7897]["ratio"] == pytest.approx(2.0, abs=0.01)
+    assert 7897 in listed_off
+    assert "blacklist" not in listed_off[7897]
+    assert listed_off[7897]["ratio"] > 1.0
 
     # Verify flat channel never gets 2x multiplied in helper
     flat_row = _pk_row(7972, base_in=10000, peak_follow=None)

@@ -55,7 +55,6 @@ from ._route_alert_ops import (  # noqa: E402,F401
     CACHE_DROP_MAX_HIT,
     CACHE_DROP_MIN_PROMPT,
     CACHE_DROP_MIN_SAMPLES,
-    DEEPSEEK_OFFICIAL_PEAK_HOURS_UTC,
     DEFAULT_DRAIN_MAX_JOBS,
     DEFERRED_DRAIN_MIN_AGE_S,
     EVICT_COOLDOWN_S,
@@ -66,14 +65,9 @@ from ._route_alert_ops import (  # noqa: E402,F401
     MULTI_CHANNEL_NOTIFY_COOLDOWN_S,
     OFFLINE_SIGNATURES,
     PASSIVE_SCAN_WINDOW_S,
-    PRICE_SPIKE_EFFECTIVE_FLOOR_USD_MP,
-    PRICE_SPIKE_EFFECTIVE_MIN_ROWS,
-    PRICE_SPIKE_EFFECTIVE_RATIO,
-    PRICE_SPIKE_LISTED_BLACKLIST_RATIO,
-    PRICE_SPIKE_LISTED_MIN_ROWS,
-    PRICE_SPIKE_LISTED_RATIO,
-    PRICE_SPIKE_WINDOW_S,
-    QUOTA_PER_USD_CHARGE,
+    PRICE_CHANGE_MIN_ROWS,
+    PRICE_CHANGE_REL_TOL,
+    PRICE_CHANGE_WINDOW_S,
     REMEDIATION_STATE_NAME,
     REPO_ROOT,
     SLOW_CHARGE_MIN_SAMPLES,
@@ -89,8 +83,6 @@ from ._route_alert_ops import (  # noqa: E402,F401
     SYNC_OPT_COOLDOWN_S,
     SYNC_OPT_REFRESH_STALE_S,
     TEMP_BLACKLIST_STRIKE_WINDOW_S,
-    is_deepseek_official_peak_hour,
-    is_deepseek_peak_model,
     TEMP_BLACKLIST_TTL_S,
     TEMP_BLACKLIST_TTL_TIERS_S,
     USAGE_TAIL_MAX_BYTES,
@@ -262,44 +254,31 @@ def drain(*, state_dir: str | Path | None = None, max_jobs: int = DEFAULT_DRAIN_
                     by_model[m].append(item)
             rem_state = _read_remediation_state(root)
             state_dirty = False
-            unavail = Path(unavailable_path) if unavailable_path is not None else None
             attempted = 0
             for model, items in by_model.items():
-                # 极端涨价（≥2× 快照标价）先临时拉黑再刷新换池（生产态严格受剩余池宽护栏保护）
-                ch_path_obj = Path(channels_path) if channels_path is not None else None
+                # 标价变动绝不拉黑：仅按最新账单时间戳去重，驱动一次冷却保护下的刷新重排（channel_ranker 按实时价重选最优池）
+                actionable: list[dict[str, Any]] = []
+                price_change_watermarks: list[tuple[str, float]] = []
                 for item in items:
-                    if item.get("blacklist") and _valid_channel_id(item.get("channel_id")):
+                    if item.get("kind") == "price_change" and _valid_channel_id(item.get("channel_id")):
                         item_cid = int(item["channel_id"])
-                        ps_key = f"price_spike_bl:{model}:{item_cid}"
+                        pc_key = f"price_change_seen:{model}:{item_cid}"
                         cur_sample_ts = _num(item.get("latest_ts"))
-                        prev_sample_ts = float(rem_state.get(ps_key, 0.0) or 0.0)
-                        # 仅当出现晚于上次已处置账单的新样本时才再次封禁/升级，避免 30 分钟回看窗把同一批旧涨价反复重判
+                        prev_sample_ts = float(rem_state.get(pc_key, 0.0) or 0.0)
                         if cur_sample_ts is not None and cur_sample_ts > 0 and prev_sample_ts > 0 and cur_sample_ts <= prev_sample_ts:
                             continue
-                        can_bl, _bl_guard = _can_safely_blacklist_channel(
-                            model, item_cid, channels_path=ch_path_obj, unavailable_path=unavail, now=stamp,
-                        )
-                        if not can_bl:
-                            continue
-                        try:
-                            from .. import a6api_pool_ops_channel_health as _ch_health
-                            _ch_health.record_tiered_unavailable_channel(
-                                model,
-                                item_cid,
-                                tiers=TEMP_BLACKLIST_TTL_TIERS_S,
-                                strike_window_s=TEMP_BLACKLIST_STRIKE_WINDOW_S,
-                                path=unavail,
-                                now=stamp,
-                                reason=str(item.get("kind") or "price_spike"),
-                                errors=int(item.get("samples") or 1),
-                            )
-                            rem_state[ps_key] = float(cur_sample_ts) if (cur_sample_ts is not None and cur_sample_ts > 0) else float(stamp)
-                            state_dirty = True
-                        except Exception:  # noqa: BLE001
-                            pass
+                        actionable.append(item)
+                        price_change_watermarks.append((
+                            pc_key,
+                            float(cur_sample_ts) if (cur_sample_ts is not None and cur_sample_ts > 0) else float(stamp),
+                        ))
+                    else:
+                        actionable.append(item)
+                if not actionable:
+                    continue
                 if attempted >= MAX_SYNC_OPT_PER_DRAIN:
                     break
-                kinds = "+".join(dict.fromkeys(str(i.get("kind") or "anomaly") for i in items))
+                kinds = "+".join(dict.fromkeys(str(i.get("kind") or "anomaly") for i in actionable))
                 opt_res = _sync_optimize_model(
                     model,
                     reason=f"bypass_{kinds}",
@@ -310,7 +289,11 @@ def drain(*, state_dir: str | Path | None = None, max_jobs: int = DEFAULT_DRAIN_
                     channels_path=Path(channels_path) if channels_path is not None else None,
                 )
                 sync_optimizations.append(opt_res)
-                if opt_res.get("reason") not in ("cooldown", "apply_disabled"):
+                if opt_res.get("ok") and not opt_res.get("skipped") and price_change_watermarks:
+                    for pc_key, wm_ts in price_change_watermarks:
+                        rem_state[pc_key] = max(float(rem_state.get(pc_key, 0.0) or 0.0), wm_ts)
+                    state_dirty = True
+                if not opt_res.get("skipped") and opt_res.get("reason") not in ("cooldown", "apply_disabled"):
                     attempted += 1
                     state_dirty = True
                     _append_investigation_row(root, {
@@ -319,7 +302,7 @@ def drain(*, state_dir: str | Path | None = None, max_jobs: int = DEFAULT_DRAIN_
                         "station": "a6api",
                         "model": model,
                         "classification": f"bypass_{kinds}",
-                        "anomalies": items,
+                        "anomalies": actionable,
                         "remediation": {"action": "bypass_sync_optimized", "sync_optimize": opt_res},
                         "investigator": "bypass_anomaly_guard",
                     })

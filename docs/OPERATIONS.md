@@ -104,7 +104,7 @@ Delete the file to re-enable.
 
 ## 6. Multi-host peer sync & tiered circuit breaker
 
-- **Tiered temporary blacklist TTL** (`engine/a6api_pool_ops_channel_health.py`, feature `tiered_blacklist_ttl_v1`): progressive escalation `300s (5m) -> 600s (10m) -> 1800s (30m)` within a 2h strike reset window. Active unexpired bans do not slide/extend on repeated drain ticks; `price_spike` alerts are deduplicated per billing row timestamp.
+- **Tiered temporary blacklist TTL** (`engine/a6api_pool_ops_channel_health.py`, feature `tiered_blacklist_ttl_v1`): progressive escalation `300s (5m) -> 600s (10m) -> 1800s (30m)` within a 2h strike reset window. Active unexpired bans do not slide/extend on repeated drain ticks. Listed price changes (`price_change`) never blacklist channels; they trigger a cooled, billing-timestamp-deduplicated refresh + re-ranking (`channel_ranker`) using live peak/off-peak prices.
 - **Multi-channel circuit breaker + pool-width guard** (`engine/cli/a6api_route_alert.py`, features `multi_channel_circuit_v1`, `pool_width_guard_v2`): isolates failing channels while ensuring the pool keeps at least the configured minimum surviving width.
 - **Per-host Dropbox shard sync** (`engine/peer_sync.py`, feature `peer_dropbox_sync_v2`): each gateway node atomically publishes only its own shard `<sync_dir>/peers/<host>.json` and merges read-only peer shards (unavailable channels, strikes, remediation stamps, pool meta, recent perf, measured hits). Algorithm parity across nodes is surfaced via `algo_digest` and `algo_drift_peers` in `GET /api/status` (`data.peerSync`).
   - Override directory: `MAGPIE_PEER_SYNC_DIR=/path/to/sync` (default: `<real_home>/Dropbox/Config/a6api-sync`, resolving real user home even under `service-home`).

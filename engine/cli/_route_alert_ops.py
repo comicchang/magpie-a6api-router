@@ -56,10 +56,9 @@ BURST_ELIGIBLE_REASONS = {
     "a6api_error_burst",
     "a6api_slow_response",
     "a6api_cache_drop",
-    "a6api_price_spike",
     "channel_offline",
 }
-ANOMALY_REASONS = {"a6api_slow_response", "a6api_cache_drop", "a6api_price_spike"}
+ANOMALY_REASONS = {"a6api_slow_response", "a6api_cache_drop"}
 OFFLINE_SIGNATURES = (
     "smart_route_no_active_candidates",
     "no_active_candidates",
@@ -78,7 +77,7 @@ BURST_SKIP_CLASSIFICATIONS = {"circuit_open", "station_balance", "auth_or_balanc
 
 # 被动旁路扫描阈值（消费本地 usage.jsonl / cache-alerts.jsonl / charge_snapshot.json / verdicts.json）
 PASSIVE_SCAN_WINDOW_S = 600.0  # 10 分钟实时流量/缓存告警回看窗
-PRICE_SPIKE_WINDOW_S = 1800.0  # 30 分钟实结账单/裁决涨价回看窗
+PRICE_CHANGE_WINDOW_S = 1800.0  # 30 分钟实结账单/裁决标价变动回看窗
 USAGE_TAIL_MAX_BYTES = 4 << 20  # usage.jsonl 尾部有界读上限（4 MiB，<20ms）
 SLOW_TTFT_THRESHOLD_MS = 20_000.0  # 中位首字 ≥20s 判速度慢（与 a6api_recent_perf.SLOW_ABS_MS 对齐）
 SLOW_TPS_THRESHOLD = 12.0  # 中位有效吞吐 <12 tps 判速度慢（与 a6api_recent_perf.SLOW_ABS_TPS 对齐）
@@ -90,19 +89,8 @@ SLOW_CHARGE_MIN_SAMPLES = 5  # charge_snapshot.json 真实上游 frt/tps 慢速�
 CACHE_DROP_MIN_PROMPT = 20_000  # 大 prompt 才评缓存命中（过滤短请求噪声）
 CACHE_DROP_MAX_HIT = 0.30  # 实测缓存命中率 <30% 判掉缓存
 CACHE_DROP_MIN_SAMPLES = 4
-from ..peak_pricing import (
-    DEEPSEEK_OFFICIAL_PEAK_HOURS_UTC,
-    is_deepseek_official_peak_hour,
-    is_deepseek_peak_model,
-)
-
-PRICE_SPIKE_LISTED_RATIO = 1.45  # 实结渠道挂牌价 ≥ 实时期望价 1.45× 判涨价
-PRICE_SPIKE_LISTED_BLACKLIST_RATIO = 2.00  # 实结挂牌价 ≥ 实时期望价 2.0× 直接临时拉黑渠道
-PRICE_SPIKE_LISTED_MIN_ROWS = 2
-PRICE_SPIKE_EFFECTIVE_RATIO = 2.20  # 模型实结 $/Mp ≥ 实时峰谷加权锚(p25) 2.2× 且达绝对底线判涨价/高耗
-PRICE_SPIKE_EFFECTIVE_FLOOR_USD_MP = 0.004
-PRICE_SPIKE_EFFECTIVE_MIN_ROWS = 4
-QUOTA_PER_USD_CHARGE = 500_000.0
+PRICE_CHANGE_REL_TOL = 0.05  # 实结标价与实时峰谷期望价相对偏差超 5% 即触发无拉黑重优化
+PRICE_CHANGE_MIN_ROWS = 2
 
 
 def _facade_attr(name: str, default: Any) -> Any:
@@ -864,7 +852,6 @@ def _notify_telegram_burst(
     _reason_labels = {
         "a6api_cache_drop": ("缓存掉档", "次低缓存"),
         "a6api_slow_response": ("响应过慢", "次慢响应"),
-        "a6api_price_spike": ("计费涨价", "次涨价"),
     }
     label, unit = _reason_labels.get(alert_reason, ("高频报错", "次报错"))
     if kind == "single_channel":
