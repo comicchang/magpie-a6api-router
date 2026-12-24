@@ -593,17 +593,17 @@ def scoring_peak_factor(
     now_ts: float | None,
     *,
     peak_profile: Mapping[str, Any] | None = None,
+    native_peak_schema: bool = False,
 ) -> float:
     """将快照挂牌价（采集于 row.observed_at）换算到打分时刻 `now_ts` 的实时峰谷倍率。
 
-    - 优先按 `peak_profile` 逐渠道每小时实测倍率计算 `m(now) / m(observed_at)`：
-      峰时翻倍渠道（如 #6772）在峰时相对平价渠道（如 #7693/#1435）上浮，已于峰时采集的
-      快照不重复乘 ×2，峰转谷时即时还原低谷价。
-    - 渠道尚无画像数据时，对 deepseek 系按官方时段跨界换算 `peak_multiplier(now) / peak_multiplier(obs)`。
+    - 快照采用原生峰谷元数据（`native_peak_schema=True` 或行内含 `peak_follow`）时，
+      `peak_follow=True` 渠道已由 `prices(at_ts=...)` 精确换算，未带 `peak_follow` 的
+      平价渠道恒 1.0，绝不走启发式乘倍（防止双重乘 2× 或跨时段误伤平价渠道）。
+    - 旧无元数据快照优先按 `peak_profile` 逐渠道每小时实测倍率计算 `m(now) / m(observed_at)`，
+      无画像时对 deepseek 系按官方时段跨界换算 `peak_multiplier(now) / peak_multiplier(obs)`。
     """
-    # 快照已原生声明 `peak_follow` 元数据时（True 跟随峰谷已由 prices(at_ts=...) 精确计算；
-    # False/None 为平价渠道），绝不再做启发式乘倍，防止双重乘 2× 或误伤平价渠道。
-    if "peak_follow" in row:
+    if native_peak_schema or "peak_follow" in row:
         return 1.0
     if now_ts is None or isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)):
         return 1.0
@@ -1257,6 +1257,9 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
     score_now_f: float | None = float(now) if has_now else None
     now_f = float(now) if check_price_age else 0.0
     max_age_f = float(price_max_age_s) if check_price_age else 0.0
+    from . import peak_pricing as _peak_pricing
+
+    native_peak = _peak_pricing.has_native_peak_metadata(rows)
     cache_prior = _cache_prior(rows)
     ref_calls = _traffic_ref_calls(rows)
     out: list[RankedCandidate] = []
@@ -1308,7 +1311,9 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
         try:
             p, _price_flags = prices(row, at_ts=score_now_f)
             if p is not None and score_now_f is not None:
-                pm = scoring_peak_factor(row, model, score_now_f, peak_profile=peak_profile)
+                pm = scoring_peak_factor(
+                    row, model, score_now_f, peak_profile=peak_profile, native_peak_schema=native_peak
+                )
                 if pm != 1.0:
                     p = {k: (v * pm if isinstance(v, (int, float)) and not isinstance(v, bool)
                              else v) for k, v in p.items()}

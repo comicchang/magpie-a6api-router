@@ -24,7 +24,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 6  # v6: 实时峰谷价（peak_follow/peak_active/peak_effective_* + 当前峰谷态）纳入缓存指纹
+SCHEMA_VERSION = 7  # v7: 修复谷时快照跨入峰时 peak_effective_* 与平价渠道省略 peak_follow 键的换算口径
 PLATFORM_ID = "a6api"
 DEFAULT_TTL_S = 1800
 from ._compat import env_get, resolve_state_path

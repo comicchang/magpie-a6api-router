@@ -137,12 +137,14 @@ def derive_pool_gates(
         return None
     derive_ratio_cap = base_max_ratio if pin_ratio else None
     derive_floor_cap = int(base_floor_bps) if pin_floor else None
+    from . import peak_pricing
+
     entries: list[dict] = []
     healthy_skipped = 0
     deny_channels = set() if deny_fn is None else deny_fn(model)
-    for row in rows or ():
-        if not isinstance(row, dict) or row.get("model_name") != model:
-            continue
+    model_rows = [row for row in (rows or ()) if isinstance(row, dict) and row.get("model_name") == model]
+    native_peak = peak_pricing.has_native_peak_metadata(model_rows)
+    for row in model_rows:
         if not _row_pool_healthy(row, deny_channels):
             healthy_skipped += 1
             continue
@@ -159,7 +161,7 @@ def derive_pool_gates(
             ttft = number(row.get("p50_ttft_ms") or 0, "p50_ttft_ms")
         except (TypeError, ValueError):
             ttft = 0.0
-        peak = 1.0 if row.get("peak_follow") else _peak_worst_factor(profile, model, row.get("channel_id"))
+        peak = 1.0 if (native_peak or row.get("peak_follow")) else _peak_worst_factor(profile, model, row.get("channel_id"))
         hit_known = (
             _measured_hit(measured_hit, model, row.get("channel_id"), None) is not None
             or row.get("cache_hit_rate_24h") is not None
@@ -176,9 +178,7 @@ def derive_pool_gates(
         })
     if len(entries) < lo and healthy_skipped:
         entries = []
-        for row in rows or ():
-            if not isinstance(row, dict) or row.get("model_name") != model:
-                continue
+        for row in model_rows:
             if deny_channels and int(row.get("channel_id") or 0) in deny_channels:
                 continue
             ratio = _candidate_ratio({"ratio": _row_ratio_evidence(row, at_ts=(peak_ctx.get("now") if isinstance(peak_ctx, Mapping) else None))})
@@ -194,7 +194,7 @@ def derive_pool_gates(
                 ttft = number(row.get("p50_ttft_ms") or 0, "p50_ttft_ms")
             except (TypeError, ValueError):
                 ttft = 0.0
-            peak = 1.0 if row.get("peak_follow") else _peak_worst_factor(profile, model, row.get("channel_id"))
+            peak = 1.0 if (native_peak or row.get("peak_follow")) else _peak_worst_factor(profile, model, row.get("channel_id"))
             entries.append({
                 "channel_id": row.get("channel_id"),
                 "ratio": ratio,

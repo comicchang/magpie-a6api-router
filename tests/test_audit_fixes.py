@@ -359,10 +359,106 @@ def test_channel_ranker_flips_order_by_realtime_peak_price() -> None:
     ranked_peak = [c.channel_id for c in cr.rank_candidates([peak_follow_ch, flat_ch], baseline=None, now=peak_ts)]
     assert ranked_offpeak == [7894, 7972]
     assert ranked_peak == [7972, 7894]
-    assert score_cache.SCHEMA_VERSION >= 6
+    assert score_cache.SCHEMA_VERSION >= 7
     fp_peak = score_cache.snapshot_fingerprint([peak_follow_ch, flat_ch], peak_ctx={"now": peak_ts})
     fp_offpeak = score_cache.snapshot_fingerprint([peak_follow_ch, flat_ch], peak_ctx={"now": offpeak_ts})
     assert fp_peak != fp_offpeak
+
+
+def test_real_wire_offpeak_snapshot_crossing_into_peak_does_not_invert_flat_vs_peak_follow() -> None:
+    """真实平台 wire 形状回归（A6API 对平价渠道省略全部 peak_* 键，谷时快照的 peak_effective_* 等于基础价）：
+    1. 13:58 CST（谷时）采集快照：#7947 peak_follow=True（base=4500, peak_active 缺失, peak_effective=4500, next_switch=14:00），
+       #6780 平价渠道（base=7500, 无任何 peak_* 键）。
+    2. 14:05 CST（跨入峰时）打分：#7947 必须翻倍至 9000（绝不沿用谷时的 peak_effective=4500），
+       #6780 必须保持 7500（绝不被旧启发式翻倍至 15000），因此峰时 #6780 必须排在 #7947 前面！
+    3. 13:59 CST（仍在谷时）打分：#7947 保持 4500，#6780 保持 7500，因此谷时 #7947 排在 #6780 前面！
+    4. 14:06 CST（峰时）采集快照，18:05 CST（跨入谷时）打分：#6780 仍保持 7500（绝不减半至 3750），#7947 回落 4500 并反超！
+    """
+    from engine import peak_pricing
+
+    obs_offpeak = datetime.datetime(2026, 12, 24, 5, 58, tzinfo=datetime.timezone.utc).timestamp()   # 13:58 CST
+    switch_to_peak = datetime.datetime(2026, 12, 24, 6, 0, tzinfo=datetime.timezone.utc).timestamp()  # 14:00 CST
+    in_peak = datetime.datetime(2026, 12, 24, 6, 5, tzinfo=datetime.timezone.utc).timestamp()         # 14:05 CST
+    still_offpeak = datetime.datetime(2026, 12, 24, 5, 59, tzinfo=datetime.timezone.utc).timestamp()  # 13:59 CST
+    switch_to_off = datetime.datetime(2026, 12, 24, 10, 0, tzinfo=datetime.timezone.utc).timestamp()  # 18:00 CST
+    after_peak = datetime.datetime(2026, 12, 24, 10, 5, tzinfo=datetime.timezone.utc).timestamp()     # 18:05 CST
+
+    base_common = {
+        "model_name": "deepseek-v4.1-flash-1214",
+        "pricing_currency": "USD",
+        "pricing_unit": "per_1m_tokens",
+        "charge_type": "per_token",
+        "cache_hit_state": "rate",
+        "cache_hit_rate_24h": 8500,
+        "sample_count": 100,
+        "calls_24h": 50000,
+        "success_rate_24h": 9950,
+        "recent_success_rate": 9950,
+        "p50_ttft_ms": 3000,
+        "listing_availability": 1,
+        "observed_at": obs_offpeak,
+    }
+    # 真实谷时采集的 peak_follow 渠道：无 peak_active，peak_effective_* 存的是谷时生效价 4500
+    ch_pk_offsnap = {
+        **base_common,
+        "channel_id": 7947,
+        "supplier_id": 7947,
+        "input_price_micros": 4500,
+        "output_price_micros": 18000,
+        "cache_read_price_micros": 90,
+        "cache_write_price_micros": 0,
+        "realtime_ratio_usd": 0.03,
+        "peak_follow": True,
+        "peak_multiplier_bps": 20000,
+        "peak_effective_input_price_micros": 4500,
+        "peak_effective_output_price_micros": 18000,
+        "peak_effective_cache_read_price_micros": 90,
+        "peak_next_switch_at": switch_to_peak,
+    }
+    # 真实平价渠道：完全省略全部 peak_* 键
+    ch_flat_omitted = {
+        **base_common,
+        "channel_id": 6780,
+        "supplier_id": 6780,
+        "input_price_micros": 7500,
+        "output_price_micros": 30000,
+        "cache_read_price_micros": 150,
+        "cache_write_price_micros": 0,
+        "realtime_ratio_usd": 0.05,
+    }
+
+    assert peak_pricing.realtime_price_micros(ch_pk_offsnap, "input", at_ts=still_offpeak) == 4500.0
+    assert peak_pricing.realtime_price_micros(ch_pk_offsnap, "input", at_ts=in_peak) == 9000.0
+    assert peak_pricing.realtime_price_micros(ch_flat_omitted, "input", at_ts=in_peak) == 7500.0
+
+    r_off = cr.rank_candidates([ch_pk_offsnap, ch_flat_omitted], baseline=None, now=still_offpeak)
+    r_pk = cr.rank_candidates([ch_pk_offsnap, ch_flat_omitted], baseline=None, now=in_peak)
+    assert [c.channel_id for c in r_off] == [7947, 6780]
+    assert [c.channel_id for c in r_pk] == [6780, 7947]
+    # 平价渠道 #6780 峰谷有效成本完全不变（不被误乘 2×）
+    flat_off_cost = next(c.eff_cost for c in r_off if c.channel_id == 6780)
+    flat_pk_cost = next(c.eff_cost for c in r_pk if c.channel_id == 6780)
+    assert flat_pk_cost == pytest.approx(flat_off_cost, rel=1e-6)
+    # 峰谷渠道 #7947 跨入峰时有效成本精确翻倍
+    pk_off_cost = next(c.eff_cost for c in r_off if c.channel_id == 7947)
+    pk_pk_cost = next(c.eff_cost for c in r_pk if c.channel_id == 7947)
+    assert pk_pk_cost == pytest.approx(pk_off_cost * 2.0, rel=1e-6)
+
+    # 反向切换：峰时采集快照跨入 18:05 CST 谷时，平价不减半、峰谷渠道回落 4500 反超
+    ch_pk_peaksnap = {
+        **ch_pk_offsnap,
+        "observed_at": in_peak,
+        "peak_active": True,
+        "peak_effective_input_price_micros": 9000,
+        "peak_effective_output_price_micros": 36000,
+        "peak_effective_cache_read_price_micros": 180,
+        "peak_next_switch_at": switch_to_off,
+    }
+    ch_flat_peaksnap = {**ch_flat_omitted, "observed_at": in_peak}
+    r_after = cr.rank_candidates([ch_pk_peaksnap, ch_flat_peaksnap], baseline=None, now=after_peak)
+    assert [c.channel_id for c in r_after] == [7947, 6780]
+    flat_after_cost = next(c.eff_cost for c in r_after if c.channel_id == 6780)
+    assert flat_after_cost == pytest.approx(flat_off_cost, rel=1e-6)
 
 
 # ---- 3. Transient cooling & ultra_hit_cheap_quartile eligibility -----------

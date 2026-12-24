@@ -16,7 +16,7 @@ from __future__ import annotations
 import datetime
 import math
 import time
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 #: DeepSeek 官方峰时（UTC 01:00–04:00, 06:00–10:00；对应 09:00–12:00, 14:00–18:00 CST）。
 DEEPSEEK_OFFICIAL_PEAK_HOURS_UTC = frozenset({1, 2, 3, 6, 7, 8, 9})
@@ -106,6 +106,16 @@ def realtime_multiplier(row: Mapping[str, Any], *, at_ts: float | None = None) -
     return peak_multiplier_of(row)
 
 
+def has_native_peak_metadata(rows: Iterable[Mapping[str, Any]]) -> bool:
+    """判断同一批快照行是否携带 A6API 原生峰谷元数据。
+
+    A6API 平台仅在跟随峰谷调价的渠道上输出 `peak_follow: true`，平价渠道会省略全部
+    `peak_*` 键（而非输出 `null`）。只要同模型快照中任一行带 `peak_follow`，
+    其余缺失该键的行即确定为平价渠道，不得再走旧启发式乘倍。
+    """
+    return any(isinstance(row, Mapping) and "peak_follow" in row for row in rows)
+
+
 def realtime_price_micros(
     row: Mapping[str, Any],
     field: str = "input",
@@ -116,9 +126,10 @@ def realtime_price_micros(
 
     - `field` 支持 `"input"` / `"output"` / `"cache_read"` / `"cache_write"`；
     - 平价渠道（`peak_follow` 为假/`None`）直接返回基础价 `base_micros`；
-    - 峰时优先返回有效的 `peak_effective_{field}_price_micros`，否则
-      `base_micros * peak_multiplier_of(row)`；
-    - 谷时直接返回 `base_micros`。
+    - 谷时直接返回 `base_micros`；
+    - 峰时仅当快照本身采于峰时（`peak_active=True`）才直接采信 `peak_effective_{field}_price_micros`；
+      若快照采于谷时（`peak_active` 为假/缺失，此时 `peak_effective_*` 存的是谷时生效价），
+      跨入峰时必须按 `base_micros * peak_multiplier_of(row)` 换算，绝不把谷时价误当峰时价。
     """
     keys = _FIELD_KEYS.get(field)
     if keys is None:
@@ -129,9 +140,10 @@ def realtime_price_micros(
         return base
     if not is_peak_active_at(row, at_ts=at_ts):
         return base
-    eff = _finite_float(row.get(eff_key))
-    if eff is not None and eff > 0:
-        return eff
+    if row.get("peak_active"):
+        eff = _finite_float(row.get(eff_key))
+        if eff is not None and eff > 0:
+            return eff
     if base is None:
         return None
     if base == 0.0:
@@ -167,6 +179,7 @@ def realtime_listing_ratio(
 __all__ = [
     "DEEPSEEK_OFFICIAL_PEAK_HOURS_UTC",
     "DEFAULT_PEAK_MULTIPLIER",
+    "has_native_peak_metadata",
     "is_deepseek_official_peak_hour",
     "is_deepseek_peak_model",
     "is_peak_active_at",
