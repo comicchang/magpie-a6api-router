@@ -47,8 +47,9 @@ SYNC_OPT_REFRESH_STALE_S = 180.0  # 触发同步优化时，若该模型快照�
 SYNC_OPT_CHARGE_FRESH_S = 90.0  # 单模型近 2h 账单快照增量刷新最小间隔（避免重复拉 /api/log/self）
 SYNC_OPT_CHARGE_WINDOW_S = 2 * 3600.0  # 同步优化前拉取单模型近 2h 实结行供 recent_perf 实时识别劣化渠道
 MAX_SYNC_OPT_PER_DRAIN = 2  # 单次 60s drain 最多执行 2 个模型的同步优化（保超时预算）
-MULTI_CHANNEL_NOTIFY_COOLDOWN_S = 1800.0  # 同模型 Telegram 告警最小间隔（30 分钟）
-ALERT_MIN_BLACKLIST_TTL_S = 1800.0  # 仅当渠道拉黑满 30 分钟（≥1800s）才推送 Telegram，5m/10m 短风控静默处理
+MULTI_CHANNEL_NOTIFY_COOLDOWN_S = 7200.0  # 同模型桌面/调试 Telegram 告警最小间隔（2 小时）
+ALERT_MIN_BLACKLIST_TTL_S = 1800.0  # 开启调试推送时，仅 ≥30 分钟（≥1800s）拉黑才推送 Telegram
+ROUTE_ALERT_TG_VERBOSE_ENV = "MAGPIE_A6_ROUTE_ALERT_TG_VERBOSE"  # 设为 1 才将渠道自动风控调试日志推 Telegram
 REMEDIATION_STATE_NAME = "route-alert-remediation-state.json"
 BURST_ELIGIBLE_STATUS = {400, 404, 408, 429}
 BURST_ELIGIBLE_REASONS = {
@@ -152,6 +153,13 @@ def _valid_channel_id(value: object) -> int | None:
     except (TypeError, ValueError):
         return None
     return cid if cid > 0 else None
+
+
+def _route_alert_tg_verbose() -> bool:
+    """是否将渠道自动风控自愈动作实时推送到 Telegram（默认关闭，视作 debug 日志仅落盘）。"""
+    from .._compat import env_get
+
+    return env_get(ROUTE_ALERT_TG_VERBOSE_ENV, "DOTAI_A6_ROUTE_ALERT_TG_VERBOSE") == "1"
 
 
 def _remediation_state_path(state_dir: Path) -> Path:

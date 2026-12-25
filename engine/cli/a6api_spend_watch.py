@@ -208,7 +208,7 @@ PRICE_GUARD_STABLE_HOURS = 24  # 价格持续 ≥24h 未回落才建议 unpin+re
 SCHEMA_VERSION = 1  # 完成包 schema 版本（升级须同步 index.mjs validatePacket）
 JOB_NAME = "spend-watch"
 ALERTS_P0_KINDS = ("balance", "debt", "hourly", "daily")  # 资金即时风险=P0，其余=P1
-P0_RENOTIFY_S = 4 * 3600  # P0 未解重发钟（初值需重放校准）
+P0_RENOTIFY_S = 12 * 3600  # P0 未解重发钟（12h，与 billing-guard 统一防刷屏）
 P1_RENOTIFY_S = 7 * 86400  # P1 周摘要：同日同模型的结构性问题不逐日重发（2026-11-18 用户裁定）
 from .._compat import env_get, kill_switch_candidates, resolve_billing_state_dir, resolve_cache_path
 
@@ -1985,16 +1985,19 @@ def main(argv: list[str] | None = None) -> int:
                     peer_last = _peer_sync.peer_notify_stamp(
                         _spend_sync_key(key), now=now_epoch, max_age_s=cd, frame=peer_frame,
                     )
-                    if key == "balance":
-                        # 与 billing-guard 低余额 runway P0 共享 2h 去重，避免两套监控重叠推余额告警
+                    if key == "balance" or key.startswith("balance:"):
+                        # 与 billing-guard 低余额 runway P0 共享 12h 去重（含多账号 scope），避免两套监控重叠推余额告警
+                        acct_scope = "default"
+                        if key.startswith("balance:"):
+                            acct_scope = _peer_sync.account_scope(key[len("balance:"):])
                         bg_last = _peer_sync.peer_notify_stamp(
-                            "billing_p0:default:runway",
+                            f"billing_p0:{acct_scope}:runway",
                             now=now_epoch,
-                            max_age_s=7200.0,
+                            max_age_s=P0_RENOTIFY_S,
                             include_self=True,
                             frame=peer_frame,
                         )
-                        if bg_last > 0 and 0 <= now_epoch - bg_last < 7200.0:
+                        if bg_last > 0 and 0 <= now_epoch - bg_last < P0_RENOTIFY_S:
                             continue
                     if peer_last > 0 and 0 <= now_epoch - peer_last < cd:
                         continue

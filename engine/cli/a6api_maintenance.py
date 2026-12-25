@@ -166,12 +166,15 @@ ERROR_RETRY_BACKOFF_S: tuple[int, ...] = (120, 300, 600)
 #: A6API 连通性告警阈值（2026-11-26 用户裁定）：
 #: 始终遵循整机系统代理、不做代理切换；双域名（cf.a6api.net ↔ api.a6api.vip）回落仍失败且连续 3 次时告警通知用户。
 NET_FAIL_NOTIFY_THRESHOLD = 3
+NET_FAIL_NOTIFY_COOLDOWN_S = 6 * 3600  # 巡检连通性告警最小间隔（6 小时去抖，不因单次恢复重置冷却）
 NET_STATE_KEY = "_net"
 REMOTE_A6API_STAGES: frozenset[str] = frozenset({
     "a6api-channels", "spend-watch", "peak-profile", "route-plan",
     "route-health", "route-log-health", "route-latency", "route-bait", "route-prompt-inject", "route-members",
     "test-guard",
 })
+# 排除长耗时/非核心统计阶段（如 peak-profile 读超时不代表双域名断联）
+NET_FAIL_NON_CORE_STAGES: frozenset[str] = frozenset({"peak-profile", "test-guard"})
 NET_ERROR_MARKERS = (
     "网络错误", "SSL", "URLError", "handshake", "Connection reset", "EOF occurred",
     "timed out", "RemoteDisconnected", "ProxyError", "Tunnel connection failed",
@@ -1750,11 +1753,11 @@ def _notify_safe(text: str) -> str:
     return str(text).replace("\\", "").replace('"', "'").replace("\n", " ")
 
 
-def _notify_user(title: str, message: str) -> bool:
-    """用户告警通知（macOS 桌面 + Telegram；测试/MAGPIE_A6_NO_NOTIFY=1 下静默跳过；投递失败不崩溃巡检）。
+def _notify_user(title: str, message: str, *, telegram: bool = True) -> bool:
+    """用户告警通知（macOS 桌面 + 可选 Telegram；测试/MAGPIE_A6_NO_NOTIFY=1 下静默跳过；投递失败不崩溃巡检）。
 
-    macOS 优先 terminal-notifier（点击直达控制台），回退 osascript；所有平台同步尝试 Telegram 推送，
-    确保无桌面 Linux 网关的账单 P0 异常也能实时送达用户。
+    macOS 优先 terminal-notifier（点击直达控制台），回退 osascript；telegram=True 时同步推送 Telegram，
+    debug/自愈类本地巡检通知可传 telegram=False 仅记桌面与完成包。
     """
     if (
         env_get("MAGPIE_A6_NO_NOTIFY", "DOTAI_A6_NO_NOTIFY") == "1"
@@ -1792,12 +1795,13 @@ def _notify_user(title: str, message: str) -> bool:
         except (OSError, subprocess.SubprocessError):
             mac_ok = False
     tg_ok = False
-    try:
-        from .._host_bridge import notify_telegram as _tg_notify
-        host = socket.gethostname().split(".")[0]
-        tg_ok = bool(_tg_notify(f"[{host}] {title}", message, url=url))
-    except Exception:  # noqa: BLE001 — 通知失败不得中断巡检
-        tg_ok = False
+    if telegram:
+        try:
+            from .._host_bridge import notify_telegram as _tg_notify
+            host = socket.gethostname().split(".")[0]
+            tg_ok = bool(_tg_notify(f"[{host}] {title}", message, url=url))
+        except Exception:  # noqa: BLE001 — 通知失败不得中断巡检
+            tg_ok = False
     return mac_ok or tg_ok
 
 
@@ -1902,13 +1906,13 @@ def persist_spend_alerts_latest(alerts: list[dict], now_ts: float,
     return target
 
 BILLING_ALERT_NOTIFY_KEY = "_billing_alert_notify"
-BILLING_ALERT_NOTIFY_COOLDOWN_S = 7200
+BILLING_ALERT_NOTIFY_COOLDOWN_S = 12 * 3600  # 低余额/防护 P0 最小推送间隔（12 小时，防每 2h 反复轰炸）
 
 
 _MSG_ACCOUNT_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9._-]{1,48})\]\s+")
 
 
-def _billing_p0_sync_key(alert: Mapping[str, Any], key: str) -> str:
+def _alert_account_scope(alert: Mapping[str, Any]) -> str:
     acct = alert.get("account")
     if not acct:
         m = _MSG_ACCOUNT_PREFIX_RE.match(str(alert.get("msg") or ""))
@@ -1916,10 +1920,14 @@ def _billing_p0_sync_key(alert: Mapping[str, Any], key: str) -> str:
             acct = m.group(1)
     try:
         from .. import peer_sync as _peer_sync
-        scope = _peer_sync.account_scope(str(acct) if acct else None)
+        return _peer_sync.account_scope(str(acct) if acct else None)
     except Exception:  # noqa: BLE001
-        scope = "default"
-    # runway:p0 与 runway:critical 同属低余额 runway 告警族，统一冷却键避免跨节点十几分钟连发
+        return "default"
+
+
+def _billing_p0_sync_key(alert: Mapping[str, Any], key: str) -> str:
+    scope = _alert_account_scope(alert)
+    # runway:p0 与 runway:critical 同属低余额 runway 告警族，统一冷却键避免跨节点连发
     norm_key = "runway" if key.startswith("runway:") else key
     return f"billing_p0:{scope}:{norm_key}"
 
@@ -1933,18 +1941,25 @@ def billing_alert_notifications(
     sync_peer: bool = True,
     sync_keys_out: list[str] | None = None,
 ) -> list[tuple[str, str]]:
-    """billing-guard 的 P0 告警 → 系统通知（按 key 本机 + 跨机同步冷却，仅在 billing-guard 实跑确认消失后重置）。
+    """billing-guard 的 P0 告警 → 系统通知（本机 + 跨机 12h 冷却、与 spend-watch 双向去重、同轮合并单条）。
 
-    只处理 `stage == "billing-guard"` 的 `severity == "P0"` 条目：runway critical/P0、
-    insufficient_quota、station_balance 这类「马上要断供」的信号必须在余额烧穿前到达用户，
-    不能只躺在完成包 JSON 里。P1/P2 保持只入包不打扰。
+    只处理 `stage == "billing-guard"` 的 `severity == "P0"` 条目；若同轮命中多条（如多账号同时低余额），
+    合并为单条通知发出，并保留 `runway:unknown` 期间的既有冷却不被误清。P1/P2 保持只入包不打扰。
     """
     seen = state.get(BILLING_ALERT_NOTIFY_KEY)
     seen = dict(seen) if isinstance(seen, dict) else {}
+    alert_list = [a for a in alerts if isinstance(a, Mapping)]
+    # 余额快照瞬时缺失（runway:unknown）不得清空既有 runway 冷却，防止恢复读数后立即重发
+    unknown_runway_keys = {
+        f"billing_p0:{_alert_account_scope(a)}:runway"
+        for a in alert_list
+        if a.get("stage") == "billing-guard" and str(a.get("key") or "") == "runway:unknown"
+    }
     active: set[str] = set()
-    out: list[tuple[str, str]] = []
-    for alert in alerts:
-        if not isinstance(alert, Mapping) or alert.get("stage") != "billing-guard":
+    due_msgs: list[str] = []
+    due_sync_keys: list[str] = []
+    for alert in alert_list:
+        if alert.get("stage") != "billing-guard":
             continue
         if str(alert.get("severity") or "") != "P0":
             continue
@@ -1967,27 +1982,41 @@ def billing_alert_notifications(
         if sync_peer:
             try:
                 from .. import peer_sync as _peer_sync
-                peer_last = _peer_sync.peer_notify_stamp(
-                    sync_key, now=now_ts, max_age_s=BILLING_ALERT_NOTIFY_COOLDOWN_S, include_self=True,
-                )
+                peer_keys = [sync_key]
+                if sync_key.endswith(":runway"):
+                    scope = sync_key.split(":")[1]
+                    # 与 spend-watch 的 balance P0 双向共享 12h 冷却，彻底杜绝两套监控双发
+                    if scope == "default":
+                        peer_keys.extend(("spend:balance", "spend:balance:default"))
+                    else:
+                        peer_keys.append(f"spend:balance:{scope}")
+                for pk in peer_keys:
+                    ts_val = _peer_sync.peer_notify_stamp(
+                        pk, now=now_ts, max_age_s=BILLING_ALERT_NOTIFY_COOLDOWN_S, include_self=True,
+                    )
+                    if ts_val > peer_last:
+                        peer_last = ts_val
             except Exception:  # noqa: BLE001
                 peer_last = 0.0
         effective_last = max(local_last if local_last is not None else 0.0, peer_last)
         if effective_last > 0 and 0 <= now_ts - effective_last < BILLING_ALERT_NOTIFY_COOLDOWN_S:
             continue
         msg = str(alert.get("msg") or key)
-        out.append(("A6API 防护告警 P0", msg))
-        if sync_keys_out is not None:
-            sync_keys_out.append(sync_key)
+        due_msgs.append(msg)
+        due_sync_keys.append(sync_key)
         seen[sync_key] = now_ts
-    # 仅在 billing-guard 本轮真实正常跑完且条件消失时才清冷却：
-    # 防止 60s 仅跑 route-alerts 的空轮把 seen 清空导致每 15-40 分钟反复重发。
+    # 仅在 billing-guard 本轮真实正常跑完且条件明确恢复（非 runway:unknown）时才清冷却
     if billing_guard_ran_ok:
         for k in list(seen):
-            if k not in active:
+            if k not in active and k not in unknown_runway_keys:
                 seen.pop(k, None)
     state[BILLING_ALERT_NOTIFY_KEY] = seen
-    return out
+    if not due_msgs:
+        return []
+    if sync_keys_out is not None:
+        sync_keys_out.extend(due_sync_keys)
+    merged_msg = due_msgs[0] if len(due_msgs) == 1 else "\n".join(f"- {m}" for m in due_msgs)
+    return [("A6API 防护告警 P0", merged_msg)]
 
 
 def prompt_inject_notifications(
@@ -2070,7 +2099,11 @@ def update_net_fail_state(
     stages: Mapping[str, Mapping[str, Any]],
     now_ts: float,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[tuple[str, str]]]:
-    """统计双域名回落后仍连续网络失败的次数：满 3 次发通知与告警，不切换代理。"""
+    """统计双域名回落后核心远端阶段仍连续全失败的次数：满 3 次且超 6h 冷却发通知，不切换代理。
+
+    仅统计核心在线阶段（排除 peak-profile / test-guard 等长耗时边缘统计任务），且要求本轮全部
+    实际执行的核心远端阶段均报网络错误才累加，避免单阶段读超时误报整站断网。
+    """
     raw = state.get(NET_STATE_KEY)
     st: dict[str, Any] = dict(raw) if isinstance(raw, Mapping) else {}
     st.setdefault("fail_streak", 0)
@@ -2080,11 +2113,13 @@ def update_net_fail_state(
 
     remote_ran = {
         name: entry for name, entry in stages.items()
-        if name in REMOTE_A6API_STAGES and not entry.get("skipped")
+        if name in REMOTE_A6API_STAGES
+        and name not in NET_FAIL_NON_CORE_STAGES
+        and not entry.get("skipped")
     }
     if remote_ran:
         net_errors = [name for name, entry in remote_ran.items() if _is_net_error_entry(entry)]
-        if net_errors:
+        if len(net_errors) == len(remote_ran):
             streak = int(st.get("fail_streak") or 0) + 1
             first_err = str(remote_ran[net_errors[0]].get("error") or "")[:160]
             st["fail_streak"] = streak
@@ -2099,7 +2134,12 @@ def update_net_fail_state(
                     "stages": net_errors,
                     "error": first_err,
                 })
-                if not st.get("notified"):
+                try:
+                    last_notified_ts = float(st.get("notified_ts") or 0.0)
+                except (TypeError, ValueError):
+                    last_notified_ts = 0.0
+                in_cooldown = last_notified_ts > 0 and 0 <= now_ts - last_notified_ts < NET_FAIL_NOTIFY_COOLDOWN_S
+                if not st.get("notified") and not in_cooldown:
                     st["notified"] = True
                     st["notified_ts"] = int(now_ts)
                     notifications.append((
@@ -2458,8 +2498,9 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
     state[NET_STATE_KEY] = net_state
     state.pop("_proxy", None)
     alerts.extend(net_alerts)
+    net_tg = env_get("MAGPIE_A6_NET_FAIL_TG", "DOTAI_A6_NET_FAIL_TG") == "1"
     for title, msg in net_notifs:
-        _notify_user(title, msg)
+        _notify_user(title, msg, telegram=net_tg)
     bg_entry = stages.get("billing-guard")
     bg_ran_ok = (
         isinstance(bg_entry, Mapping)
@@ -2473,21 +2514,22 @@ def run(now_ts: float, force: bool = False, only: str | None = None,
     )
     delivered_stamps: dict[str, float] = {}
     billing_seen_live = state.get(BILLING_ALERT_NOTIFY_KEY)
-    for idx, (title, msg) in enumerate(billing_notifs):
-        skey = billing_sync_keys[idx] if idx < len(billing_sync_keys) else ""
-        if _notify_user(title, msg):
-            if skey:
+    for title, msg in billing_notifs:
+        if _notify_user(title, msg, telegram=True):
+            for skey in billing_sync_keys:
                 delivered_stamps[skey] = now_ts
-        elif skey and isinstance(billing_seen_live, dict):
+        elif isinstance(billing_seen_live, dict):
             # 投递失败不得消费本机冷却：回滚至旧值（无旧值则删除），确保下轮可重试
-            if skey in prev_billing_seen:
-                billing_seen_live[skey] = prev_billing_seen[skey]
-            else:
-                billing_seen_live.pop(skey, None)
+            for skey in billing_sync_keys:
+                if skey in prev_billing_seen:
+                    billing_seen_live[skey] = prev_billing_seen[skey]
+                else:
+                    billing_seen_live.pop(skey, None)
     pi_sync_keys: list[str] = []
     pi_notifs = prompt_inject_notifications(stages, now_ts=now_ts, sync_keys_out=pi_sync_keys)
+    pi_tg = env_get("MAGPIE_A6_ROUTE_ALERT_TG_VERBOSE", "DOTAI_A6_ROUTE_ALERT_TG_VERBOSE") == "1"
     for title, msg in pi_notifs:
-        if _notify_user(title, msg):
+        if _notify_user(title, msg, telegram=pi_tg):
             for skey in pi_sync_keys:
                 delivered_stamps[skey] = now_ts
     if delivered_stamps:

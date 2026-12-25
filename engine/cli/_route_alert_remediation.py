@@ -32,6 +32,7 @@ from ._route_alert_ops import (
     _local_soft_excluded_ids,
     _notify_multi_channel,
     _notify_telegram_burst,
+    _route_alert_tg_verbose,
     _read_remediation_state,
     _select_multi_channel_circuit_evictions,
     _status_of,
@@ -631,9 +632,11 @@ def _evaluate_burst_remediation(
 
         tg_key = f"tg_single:{model}:{bad_cid}"
         tg_notified = False
-        # 仅当本轮拉黑档位达到 ≥30 分钟（ALERT_MIN_BLACKLIST_TTL_S）时推送 Telegram，
-        # 5m/10m 短期临时风控与对端已拉黑场景静默自动移出换池，避免报警轰炸。
-        if not blacklisted or applied_ttl_s < ALERT_MIN_BLACKLIST_TTL_S:
+        # 单渠道自动拉黑换池属于系统自愈 debug 日志，默认仅落盘不推 Telegram；
+        # 仅显式开启 MAGPIE_A6_ROUTE_ALERT_TG_VERBOSE=1 且拉黑达 ≥30m 时才推送。
+        if not _facade_attr("_route_alert_tg_verbose", _route_alert_tg_verbose)():
+            tg_reason = "debug_log_only"
+        elif not blacklisted or applied_ttl_s < ALERT_MIN_BLACKLIST_TTL_S:
             tg_reason = "below_alert_ttl"
         else:
             last_tg = rem_state.get(tg_key, 0.0)
@@ -821,15 +824,16 @@ def _evaluate_burst_remediation(
             notify_reason = "delivery_failed"
 
     tg_key = f"tg_multi:{model}"
-    # 仅当本轮新进入/升级到 ≥30 分钟拉黑（ALERT_MIN_BLACKLIST_TTL_S）时才推送 Telegram；
-    # 5m/10m 短期风控、已在黑名单中的 refreshed_channels 及未达拉黑门槛的多渠道抖动一律静默处理，
-    # 彻底消除「已拉黑却被误报为已原样透传未拉黑」与频繁轰炸。
+    # 多渠道自动风控移出换池属于系统自愈 debug 日志，默认仅落盘不推 Telegram；
+    # 仅显式开启 MAGPIE_A6_ROUTE_ALERT_TG_VERBOSE=1 且有渠道新进 ≥30m 拉黑时才推送。
     alertable_30m = [
         cid for cid in blacklisted_channels
         if float(channel_ttl_s.get(cid, 0.0)) >= ALERT_MIN_BLACKLIST_TTL_S
     ]
     tg_notified = False
-    if not alertable_30m:
+    if not _facade_attr("_route_alert_tg_verbose", _route_alert_tg_verbose)():
+        tg_reason = "debug_log_only"
+    elif not alertable_30m:
         tg_reason = "below_alert_ttl"
     else:
         last_tg = rem_state.get(tg_key, 0.0)

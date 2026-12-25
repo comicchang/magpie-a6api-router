@@ -1395,7 +1395,8 @@ def test_billing_alert_notifications_preserves_cooldown_across_idle_ticks_and_pe
         state_b, [alert_p0_mini], now + 1860, billing_guard_ran_ok=True,
     ) == []
 
-    # 5. runway:critical 与 runway:p0 归入同一 runway 冷却族（不跨节点连发），但另一账号 [backup] 仍立即通知
+    # 5. runway:critical 与 runway:p0 归入同一 runway 冷却族（不跨节点连发），但另一账号 [backup] 仍立即通知；
+    #    同轮多个到期账号合并为 1 条消息；spend-watch 刚发过 balance P0 时反向 12h 抑制。
     alert_crit = {
         "stage": "billing-guard",
         "severity": "P0",
@@ -1414,8 +1415,48 @@ def test_billing_alert_notifications_preserves_cooldown_across_idle_ticks_and_pe
     assert len(notifs_esc) == 1
     assert "[backup]" in notifs_esc[0][1]
 
-    # 6. billing-guard 真实跑完且条件消失后重置本机冷却
+    # 5b. 余额瞬时缺失（runway:unknown）绝不清空已有 runway 冷却
     monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "OA-MIANYIN-MAC")
+    alert_unknown = {
+        "stage": "billing-guard",
+        "severity": "P2",
+        "key": "runway:unknown",
+        "account": "default",
+        "msg": "[default] runway 不可算",
+    }
+    assert maint.billing_alert_notifications(
+        state_a, [alert_unknown], now + 3000, billing_guard_ran_ok=True,
+    ) == []
+    assert "billing_p0:default:runway" in state_a[maint.BILLING_ALERT_NOTIFY_KEY]
+
+    # 5c. 超过 2h 但未满 12h 仍在冷却内；同轮多账号合并为单条通知
+    assert maint.billing_alert_notifications(
+        state_a, [alert_p0_mac], now + 8000, billing_guard_ran_ok=True,
+    ) == []
+    state_merge: dict = {}
+    merge_keys: list[str] = []
+    merged = maint.billing_alert_notifications(
+        state_merge,
+        [
+            {"stage": "billing-guard", "severity": "P0", "key": "runway:p0", "account": "acct1", "msg": "[acct1] low"},
+            {"stage": "billing-guard", "severity": "P0", "key": "runway:p0", "account": "acct2", "msg": "[acct2] low"},
+        ],
+        now + 50000,
+        billing_guard_ran_ok=True,
+        sync_peer=False,
+        sync_keys_out=merge_keys,
+    )
+    assert len(merged) == 1
+    assert "[acct1] low" in merged[0][1] and "[acct2] low" in merged[0][1]
+    assert len(merge_keys) == 2
+
+    # 5d. spend-watch 已发 spend:balance 时，billing-guard runway P0 反向 12h 静默
+    assert ps.publish_notify_stamps({"spend:balance": now + 60000}, now=now + 60000) is True
+    assert maint.billing_alert_notifications(
+        {}, [alert_p0_mac], now + 60120, billing_guard_ran_ok=True,
+    ) == []
+
+    # 6. billing-guard 真实跑完且条件明确恢复（无 runway:unknown）后重置本机冷却
     assert maint.billing_alert_notifications(state_a, [], now + 4000, billing_guard_ran_ok=True) == []
     assert state_a[maint.BILLING_ALERT_NOTIFY_KEY] == {}
 
@@ -1461,7 +1502,45 @@ def test_route_alert_and_prompt_inject_telegram_dedup_across_peers(
     monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (True, "ok"))
     monkeypatch.setattr(ra, "_sync_optimize_model", lambda *a, **kw: {"ok": False})
     monkeypatch.setattr(ra, "_notify_multi_channel", lambda *a, **kw: False)
-    # 2a. 未达 30m 拉黑门槛（未触发拉黑 / 5m / 10m 短风控）一律静默不推 Telegram
+    # 2a. 默认将渠道自动风控视为 debug 日志，不推 Telegram；显式开启 VERBOSE 时才走 >=30m 门槛与跨机去重
+    monkeypatch.delenv("MAGPIE_A6_ROUTE_ALERT_TG_VERBOSE", raising=False)
+    monkeypatch.delenv("DOTAI_A6_ROUTE_ALERT_TG_VERBOSE", raising=False)
+    unavail_quiet = tmp_path / "tg-unavail-quiet.json"
+    monkeypatch.setattr(ch_health, "UNAVAILABLE_CHANNELS_PATH", unavail_quiet)
+    ch_health.record_tiered_unavailable_channel(
+        model, 7947, tiers=ra.TEMP_BLACKLIST_TTL_TIERS_S,
+        strike_window_s=ra.TEMP_BLACKLIST_STRIKE_WINDOW_S, path=unavail_quiet, now=now - 2400,
+    )
+    ch_health.record_tiered_unavailable_channel(
+        model, 7947, tiers=ra.TEMP_BLACKLIST_TTL_TIERS_S,
+        strike_window_s=ra.TEMP_BLACKLIST_STRIKE_WINDOW_S, path=unavail_quiet, now=now - 1200,
+    )
+    rid_quiet = {
+        "rid-q1": {"channel_id": 7947, "model_name": model, "type": 5},
+        "rid-q2": {"channel_id": 7947, "model_name": model, "type": 5},
+        "rid-q3": {"channel_id": 7947, "model_name": model, "type": 5},
+        "rid-q4": {"channel_id": 6469, "model_name": model, "type": 5},
+    }
+    monkeypatch.setattr(ra, "_resolve_batch", lambda rids: ({r: rid_quiet[r] for r in rids if r in rid_quiet}, None))
+    alert_quiet = {
+        "alert_id": "a-tg-quiet-30m", "ts": "2026-12-23T10:41:00+0800",
+        "station": "a6api", "provider": "a6api", "model": model,
+        "status": 500, "reason": "upstream_status",
+        "request_id": "rid-q4", "burst_request_ids": list(rid_quiet.keys()),
+    }
+    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-a")
+    sent_calls: list[dict] = []
+    monkeypatch.setattr(ra, "_notify_telegram_burst", lambda **kw: (sent_calls.append(kw) or True))
+    res_quiet = ra.investigate(
+        alert_quiet, state_dir=tmp_path / "root-quiet", wait_s=0, balance=False, channels_path=snap, now=now,
+    )
+    assert res_quiet["remediation"]["telegram_notified"] is False
+    assert res_quiet["remediation"]["telegram_reason"] == "debug_log_only"
+    assert sent_calls == []
+
+    # 开启调试模式 VERBOSE=1 后验证 >=30m 门槛、投递失败回滚与跨机去重
+    monkeypatch.setenv("MAGPIE_A6_ROUTE_ALERT_TG_VERBOSE", "1")
+    monkeypatch.setattr(ch_health, "UNAVAILABLE_CHANNELS_PATH", tmp_path / "tg-unavail-sub.json")
     rid_sub = {
         "rid-1": {"channel_id": 7947, "model_name": model, "type": 5},
         "rid-2": {"channel_id": 7947, "model_name": model, "type": 5},
@@ -1475,9 +1554,6 @@ def test_route_alert_and_prompt_inject_telegram_dedup_across_peers(
         "status": 500, "reason": "upstream_status",
         "request_id": "rid-4", "burst_request_ids": list(rid_sub.keys()),
     }
-    monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "node-a")
-    sent_calls: list[dict] = []
-    monkeypatch.setattr(ra, "_notify_telegram_burst", lambda **kw: (sent_calls.append(kw) or True))
     res_sub = ra.investigate(
         alert_sub, state_dir=tmp_path / "root-sub", wait_s=0, balance=False, channels_path=snap, now=now,
     )
@@ -1598,6 +1674,63 @@ def test_host_bridge_notify_telegram_does_not_double_dedup_when_delegating_to_ho
     assert hb.notify_telegram("title", "body", url="https://cf.a6api.net/") is True
     assert http_calls == []
     assert host_calls == [("title", "body", "https://cf.a6api.net/")]
+
+
+def test_update_net_fail_state_ignores_non_core_stages_and_enforces_cooldown() -> None:
+    """边缘阶段 peak-profile 超时不触发整站断网告警；核心阶段全失败才累加且受 6h 冷却约束。"""
+    from engine.cli import a6api_maintenance as maint
+
+    now = 1_798_180_000.0
+    st: dict = {}
+
+    # 1. 仅 peak-profile 连续 3 次网络超时 → 绝不触发断网告警
+    peak_err = {"peak-profile": {"status": "error", "error": "TimeoutError: The read operation timed out"}}
+    for i in range(4):
+        net_st, alerts, notifs = maint.update_net_fail_state(st, peak_err, now + i * 60)
+        st[maint.NET_STATE_KEY] = net_st
+        assert alerts == []
+        assert notifs == []
+        assert net_st["fail_streak"] == 0
+
+    # 2. 同轮核心阶段部分成功、部分超时 → 不判双域名断联
+    partial = {
+        "spend-watch": {"status": "ok"},
+        "route-plan": {"status": "error", "error": "TimeoutError: timed out"},
+    }
+    net_st, alerts, notifs = maint.update_net_fail_state(st, partial, now + 300)
+    st[maint.NET_STATE_KEY] = net_st
+    assert net_st["fail_streak"] == 0 and notifs == []
+
+    # 3. 全部执行的核心阶段连续 3 次网络失败 → 触发 1 次通知
+    all_err = {
+        "spend-watch": {"status": "error", "error": "TimeoutError: timed out"},
+        "route-plan": {"status": "error", "error": "Connection reset by peer"},
+    }
+    got_notifs = []
+    for i in range(3):
+        net_st, alerts, notifs = maint.update_net_fail_state(st, all_err, now + 600 + i * 60)
+        st[maint.NET_STATE_KEY] = net_st
+        got_notifs.extend(notifs)
+    assert len(got_notifs) == 1
+
+    # 4. 短暂恢复 1 次后再连续 3 次全失败（仍在 6h 冷却内）→ 不重复通知
+    net_st, _, _ = maint.update_net_fail_state(st, {"spend-watch": {"status": "ok"}}, now + 1000)
+    st[maint.NET_STATE_KEY] = net_st
+    assert net_st["fail_streak"] == 0
+    for i in range(3):
+        net_st, alerts, notifs = maint.update_net_fail_state(st, all_err, now + 1200 + i * 60)
+        st[maint.NET_STATE_KEY] = net_st
+        assert notifs == []
+
+    # 5. 超过 6h 冷却后再连续失败 → 允许再次通知
+    net_st, _, _ = maint.update_net_fail_state(st, {"spend-watch": {"status": "ok"}}, now + 23000)
+    st[maint.NET_STATE_KEY] = net_st
+    got_after = []
+    for i in range(3):
+        net_st, _, notifs = maint.update_net_fail_state(st, all_err, now + 23100 + i * 60)
+        st[maint.NET_STATE_KEY] = net_st
+        got_after.extend(notifs)
+    assert len(got_after) == 1
 
 
 
