@@ -1258,12 +1258,24 @@ def member_target(
         "width": len(target_members),
         "degraded": (
             False
-            if (standby_price_cap or (len(target_members) == 1 and bool(overpriced_floor_ids)))
+            if (
+                standby_price_cap
+                or (
+                    len(target_members) == 1
+                    and (bool(overpriced_floor_ids) or len(eligible_ranked) >= 2)
+                )
+            )
             else bool(selection.degradations)
         ),
         "degradations": (
             []
-            if (standby_price_cap or (len(target_members) == 1 and bool(overpriced_floor_ids)))
+            if (
+                standby_price_cap
+                or (
+                    len(target_members) == 1
+                    and (bool(overpriced_floor_ids) or len(eligible_ranked) >= 2)
+                )
+            )
             else list(selection.degradations)
         ),
         "cliff_at": selection.truncated_at,

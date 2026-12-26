@@ -680,9 +680,15 @@ def plan_member_ops(current, target, *,
             continue
         if cid in sched:
             if budget <= 0:
-                holds.append({"channel_id": cid, "reason": "min_keep"})
-                continue
-            budget -= 1
+                # 严重超价/成本劣化成员（evict_bad）绝不因 min_keep=2 滞留池内烧账单：
+                # 只要删除后池内仍留存至少 1 条可调度成员，即允许直接驱逐。
+                removed_sched = sum(1 for r in removes if r in sched)
+                can_evict_to_one = is_evict_bad and (len(sched) - removed_sched - 1) >= 1
+                if not can_evict_to_one:
+                    holds.append({"channel_id": cid, "reason": "min_keep"})
+                    continue
+            else:
+                budget -= 1
         removes.append(cid)
         pairs[cid] = paired
         if paired is not None:

@@ -546,6 +546,20 @@ def test_price_first_slow_cheap_rescue_and_active_cooling_pair() -> None:
     assert set(res_ds["members"]) == {5276, 5565}
     assert 7843 not in res_ds["members"]
 
+    # 3. evict_bad (e.g. glm-5.4 #7122 at 2.6x) must NOT be shielded by min_keep=2 when 1 cheap member (#6139) is live
+    evict_res = ops.plan_member_ops(
+        current=[6139, 7122, 7986],
+        target=[6139, 7986],
+        schedulable={6139, 7122},
+        healthy_schedulable={6139, 7122},
+        evict_bad={7122},
+        scores={6139: 0.0029, 7986: 0.0031, 7122: 0.0048},
+        min_keep=2,
+        lazy_pool=True,
+    )
+    assert 7122 in evict_res["removes"]
+
+
 
 
 
