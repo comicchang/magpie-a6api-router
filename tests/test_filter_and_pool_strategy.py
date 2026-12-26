@@ -254,49 +254,61 @@ def test_overlay_live_member_stats_clears_stale_recent_p50_ms_to_avoid_fake_conf
     assert latency_gate.quality_conflict(overlaid[0]) is False
 
 
-def test_speed_and_tps_weights_demote_slow_buffered_and_exclude_sub_15_tps() -> None:
+def test_speed_and_tps_weights_price_first_and_exclude_sub_10_tps() -> None:
     from engine import a6api_recent_perf as rperf, latency_gate
 
-    # 1. Two-sided ttft_factor & tps_factor
+    # 1. Price-first bounded ttft_factor & tps_factor: fast gets small tie-break bonus,
+    #    slow stays bounded so a 2x+ expensive channel can NEVER outrank a healthy cheap channel.
     assert latency_gate.ttft_factor(2500, 5000) < 1.0
-    assert latency_gate.ttft_factor(15000, 5000) >= 2.5
+    assert 1.15 < latency_gate.ttft_factor(15000, 5000) <= latency_gate.TTFT_FACTOR_CAP
     assert latency_gate.tps_factor(160.0, 80.0, reliable=True) < 1.0
-    assert latency_gate.tps_factor(8.0, 80.0, reliable=True) >= 3.0
+    assert 1.10 < latency_gate.tps_factor(18.0, 35.4, reliable=True) < 1.25
+    assert latency_gate.tps_factor(6.0, 80.0, reliable=True) <= latency_gate.TPS_ABS_LOW_CAP
 
-    # 2. body_slow now catches <15 tps even when sigma is wide (normal z-gate used to be unreachable)
+    # 2. body_slow catches truly stalled <10 tps channels while keeping 18 tps usable
     base = {"median_ms": 5000.0, "sigma_ms": 1500.0, "tps_reliable": True, "tps_median": 80.0, "tps_sigma": 25.0}
-    assert latency_gate.verdict(5000, 9.0, base) == "body_slow"
+    assert latency_gate.verdict(5000, 8.0, base) == "body_slow"
+    assert latency_gate.verdict(5000, 18.0, base) is None
     assert latency_gate.verdict(5000, 60.0, base) is None
 
-    # 3. Fast streaming channel (#7600: $0.00675, 6.9s, 70 tps) beats slow buffered channel (#7894: $0.0045, 16s, no tps)
-    #    and sub-10 tps channel (#9999) is disqualified as pathological_tps
+    # 3. Cheap healthy slower channel (#6139: $0.039, 5s, 18 tps) MUST beat 2.5x expensive fast channel
+    #    (#7122: $0.100, 2.6s, 193 tps), and sub-10 tps stalled channel (#9999) is disqualified
     rows = []
     for i in range(10):
-        r = _make_row(900 + i, inp=6700, hit=8500, ttft=5000)
-        r["throughput_tps"] = 85.0
+        r = _make_row(900 + i, inp=67000, hit=8500, ttft=3800)
+        r["model_name"] = "glm-5.4"
+        r["throughput_tps"] = 35.4
         r["last_sample_at"] = 1000
         r["observed_at"] = 1000
         rows.append(r)
-    buffered_slow = _make_row(7894, inp=4500, hit=8500, ttft=9500)
-    buffered_slow["throughput_tps"] = None
-    buffered_slow["last_sample_at"] = 1000
-    buffered_slow["observed_at"] = 1000
-    fast_stream = _make_row(7600, inp=6750, hit=9150, ttft=4000)
-    fast_stream["throughput_tps"] = 90.0
-    fast_stream["last_sample_at"] = 1000
-    fast_stream["observed_at"] = 1000
-    crawling = _make_row(9999, inp=4500, hit=9000, ttft=5000)
-    crawling["throughput_tps"] = 8.0
+    cheap_usable = _make_row(6139, inp=39000, hit=8730, ttft=5054)
+    cheap_usable["model_name"] = "glm-5.4"
+    cheap_usable["throughput_tps"] = 18.0
+    cheap_usable["last_sample_at"] = 1000
+    cheap_usable["observed_at"] = 1000
+    expensive_fast = _make_row(7122, inp=100000, hit=8460, ttft=2613)
+    expensive_fast["model_name"] = "glm-5.4"
+    expensive_fast["throughput_tps"] = 193.0
+    expensive_fast["last_sample_at"] = 1000
+    expensive_fast["observed_at"] = 1000
+    crawling = _make_row(9999, inp=39000, hit=9000, ttft=5000)
+    crawling["model_name"] = "glm-5.4"
+    crawling["throughput_tps"] = 7.0
     crawling["last_sample_at"] = 1000
     crawling["observed_at"] = 1000
 
-    ranked = cr.rank_candidates(rows + [buffered_slow, fast_stream, crawling], baseline=None)
+    ranked = cr.rank_candidates(rows + [cheap_usable, expensive_fast, crawling], baseline=None)
     by_id = {c.channel_id: c for c in ranked}
     assert not by_id[9999].eligible and "pathological_tps" in by_id[9999].reasons
-    assert by_id[7600].eligible and by_id[7894].eligible
-    assert by_id[7600].score < by_id[7894].score
+    assert by_id[6139].eligible and by_id[7122].eligible
+    assert by_id[6139].score < by_id[7122].score
+    # Pool selection with only #6139 ($0.039) + #7122 ($0.100, 2.56x) MUST reject #7122 and keep [6139]
+    mt = gates.member_target("glm-5.4", [cheap_usable, expensive_fast])
+    assert mt["members"] == [6139]
+    assert 7122 in mt["evict_bad"]
+    assert mt["degraded"] is False
 
-    # 4. recent_perf detects real <12 tps and >=20s frt from charge rows
+    # 4. recent_perf detects real <6 tps / >=45s frt from charge rows, with bounded <=1.35x multiplier
     now = 10_000.0
     charge_rows = []
     for k in range(10):
@@ -307,14 +319,38 @@ def test_speed_and_tps_weights_demote_slow_buffered_and_exclude_sub_15_tps() -> 
         })
         charge_rows.append({
             "type": 2, "model_name": "deepseek-v4.1-flash-1214", "channel": 200,
-            "created_at": now - 60 * k, "completion_tokens": 120, "use_time": 15.0,
-            "other": {"frt": 14000},
+            "created_at": now - 60 * k, "completion_tokens": 60, "use_time": 15.0,
+            "other": {"frt": 50000},
         })
     ev = rperf.recent_perf_from_rows(charge_rows, now=now)
     assert 200 in rperf.slow_channels_for(ev, "deepseek-v4.1-flash-1214")
     assert 100 not in rperf.slow_channels_for(ev, "deepseek-v4.1-flash-1214")
     mults = rperf.multipliers_for(ev, "deepseek-v4.1-flash-1214")
-    assert mults[200] > 1.5
+    assert 1.1 < mults[200] <= rperf.MAX_PENALTY
+
+
+def test_market_floor_cap_blocks_overpriced_jump_when_cheap_tier_cools() -> None:
+    """When all cheap high-cache channels temporarily cool, never jump into 3x-5x expensive channels."""
+    rows = []
+    for cid in (7947, 7986, 7989):
+        r = _make_row(cid, inp=24000, hit=7800, ttft=3000)
+        r["model_name"] = "minimax-m4"
+        r["calls_24h"] = 5000
+        r["recent_success_rate"] = 9300
+        r["success_rate_24h"] = 9600
+        r["circuit_status"] = {"state": "cooling", "remaining_seconds": 0}
+        r["cooldown_status"] = {"state": "cooling"}
+        rows.append(r)
+    for cid in (6388, 6384):
+        r = _make_row(cid, inp=117700, hit=9200, ttft=3000)
+        r["model_name"] = "minimax-m4"
+        r["calls_24h"] = 5000
+        rows.append(r)
+    mt = gates.member_target("minimax-m4", rows)
+    assert 6388 not in mt["members"] and 6384 not in mt["members"]
+    assert 6388 in mt["evict_bad"] and 6384 in mt["evict_bad"]
+    assert set(mt["members"]).issubset({7947, 7986, 7989})
+    assert mt["degraded"] is False
 
 
 def test_lean_pool_shrinks_to_width_2_and_penalizes_low_cache_warning() -> None:
@@ -338,9 +374,9 @@ def test_lean_pool_shrinks_to_width_2_and_penalizes_low_cache_warning() -> None:
 def test_two_piece_ttft_recent_cache_drop_and_warm_member_grace() -> None:
     from engine import a6api_pool_ops as pool_ops, a6api_recent_perf as rperf, latency_gate
 
-    # 1. Two-piece ttft_factor: protects 9.4s high-cache cheap channel while crushing 15s-20s slow channel
-    assert latency_gate.ttft_factor(9395, 6600) < 1.25
-    assert latency_gate.ttft_factor(20000, 6600) >= 2.7
+    # 1. Two-piece ttft_factor: gentle in normal band, bounded cap so slow never overrides 2x price gap
+    assert latency_gate.ttft_factor(9395, 6600) < 1.15
+    assert 1.20 < latency_gate.ttft_factor(20000, 6600) <= latency_gate.TTFT_FACTOR_CAP
 
     # 2. recent_perf detects 5-sample sudden cache drop (<30% hit) when healthy cached peer exists
     now = 20_000.0
@@ -425,6 +461,7 @@ def test_two_piece_ttft_recent_cache_drop_and_warm_member_grace() -> None:
     assert decayed["hits"]["deepseek-v4.1-flash-1214"][5244] < 0.35
 
     # 5. Single-channel 100s slow channel (kimi #7583-like) must NOT self-normalize to multiplier=1.0
+    #    (bounded at MAX_PENALTY=1.35 so slow speed never overrides 2x price gap; 100s is caught by slow_channels_for)
     solo_slow_rows = [
         {
             "type": 2, "model_name": "kimi-k3.1-pro", "channel": 7583,
@@ -435,13 +472,80 @@ def test_two_piece_ttft_recent_cache_drop_and_warm_member_grace() -> None:
     ]
     ev_solo = rperf.recent_perf_from_rows(solo_slow_rows, now=now)
     assert 7583 in rperf.slow_channels_for(ev_solo, "kimi-k3.1-pro")
-    assert rperf.multipliers_for(ev_solo, "kimi-k3.1-pro")[7583] >= 2.0
+    assert 1.30 <= rperf.multipliers_for(ev_solo, "kimi-k3.1-pro")[7583] <= rperf.MAX_PENALTY
 
-    # 6. Even 2 remaining samples of >=60s extreme slow channel prevent bounce-back re-admission
+    # 6. Even 2 remaining samples of >=90s extreme slow channel prevent bounce-back re-admission
     ev_two = rperf.recent_perf_from_rows(solo_slow_rows[:2], now=now)
     assert 7583 in rperf.slow_channels_for(ev_two, "kimi-k3.1-pro")
-    assert rperf.multipliers_for(ev_two, "kimi-k3.1-pro")[7583] >= 2.0
+    assert 1.30 <= rperf.multipliers_for(ev_two, "kimi-k3.1-pro")[7583] <= rperf.MAX_PENALTY
     assert cr.low_cache_description("高缓存 稳定") is False
+
+
+def test_price_first_slow_cheap_rescue_and_active_cooling_pair() -> None:
+    """价格优先慢首字豁免（<45s 且便宜 ≥1.35× 保留，≥45s 仍剔除）+ 瞬态冷却配活渠（≤1.60×）。"""
+    import time
+    from engine import a6api_pool_gates as pg
+
+    now = time.time()
+
+    def mk(cid: int, *, model: str, price_micros: int, ttft: int, rec: int | None = None,
+           tps: float = 80.0, sr: int = 9800, hit: int = 8000, cs: dict | None = None) -> dict:
+        row = {
+            "model_name": model,
+            "channel_id": cid,
+            "supplier_id": cid,
+            "listing_availability": 1,
+            "pricing_currency": "USD",
+            "pricing_unit": "per_1m_tokens",
+            "charge_type": "per_token",
+            "input_price_micros": price_micros,
+            "output_price_micros": price_micros * 4,
+            "cache_read_price_micros": max(1, price_micros // 10),
+            "cache_write_price_micros": 0,
+            "realtime_ratio_usd": price_micros / 1e6,
+            "recent_success_rate": sr,
+            "success_rate_24h": sr,
+            "sample_count": 100,
+            "calls_24h": 5000,
+            "cache_hit_rate_24h": hit,
+            "cache_hit_state": "rate",
+            "p50_ttft_ms": ttft,
+            "recent_p50_ms": rec if rec is not None else ttft,
+            "throughput_tps": tps,
+            "observed_at": now,
+            "last_sample_at": now - 60,
+        }
+        if cs is not None:
+            row["circuit_status"] = cs
+        return row
+
+    # 1. minimax-m4 style: fast baseline (~2.7s), cheap #6139 ($0.04, ttft=27s <45s) must beat $0.07/$0.12
+    #    while truly broken cheap #9999 ($0.03, ttft=55s >=45s) stays rejected.
+    mm_rows = [
+        mk(6139, model="minimax-m4", price_micros=40_000, ttft=27_000, rec=23_000, tps=100.0),
+        mk(9999, model="minimax-m4", price_micros=30_000, ttft=55_000, rec=55_000, tps=100.0),
+        *[
+            mk(7900 + i, model="minimax-m4", price_micros=70_000 + i * 5_000, ttft=2600 + i * 100, tps=80.0)
+            for i in range(10)
+        ],
+    ]
+    res_mm = pg.member_target("minimax-m4", mm_rows)
+    assert res_mm["members"] == [6139]
+    assert 9999 not in res_mm["members"]
+    assert res_mm["degraded"] is False
+
+    # 2. Transient cooling #5276 ($0.0015) pairs with active cheap #5565 ($0.0020 <= 1.60x), not $0.0050
+    ds_rows = [
+        mk(5276, model="deepseek-v4.1-flash-1214", price_micros=1500, ttft=4000, sr=9600,
+           cs={"state": "cooling", "remaining_seconds": 120}),
+        mk(5565, model="deepseek-v4.1-flash-1214", price_micros=2000, ttft=17000, sr=9100),
+        mk(7843, model="deepseek-v4.1-flash-1214", price_micros=5000, ttft=1200, sr=9900),
+        mk(7889, model="deepseek-v4.1-flash-1214", price_micros=5200, ttft=1300, sr=9900),
+    ]
+    res_ds = pg.member_target("deepseek-v4.1-flash-1214", ds_rows)
+    assert set(res_ds["members"]) == {5276, 5565}
+    assert 7843 not in res_ds["members"]
+
 
 
 

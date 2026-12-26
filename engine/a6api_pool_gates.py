@@ -528,22 +528,105 @@ _is_cache_collapsed = _pool_ops._is_cache_collapsed
 PRICE_ASC_HIJACK_ADMIT_TOL = _pool_ops.PRICE_ASC_HIJACK_ADMIT_TOL
 PRICE_ASC_HIJACK_EVICT_TOL = _pool_ops.PRICE_ASC_HIJACK_EVICT_TOL
 PRICE_ASC_HIJACK_TOL = PRICE_ASC_HIJACK_ADMIT_TOL
-# 驱逐与准入价差线（双轴显式迟滞防多机乒乓）：
+# 驱逐与准入价差线（双轴显式迟滞防多机乒乓，并严格封顶拒绝 2×+ 高价渠道）：
 # - 综合分轴：准入 select_pool 1.35× → 驱逐 POOL_EVICT_SPREAD 1.50×（+0.15 迟滞）
-# - 裸价轴：准入裁剪 1.35×(且分>1.25×) / 硬顶 1.80× → 驱逐 1.45×(且分>1.30×) / 硬顶 2.00×
+# - 裸价轴：准入裁剪 1.35×(且分>1.20×) / 硬顶 1.60× → 驱逐 1.45×(且分>1.25×) / 硬顶 1.70×
+# - 市场低价地板硬顶：相对同模型在售低价高缓供给（含短时冷却渠道）不得超过 2.0× 有效成本
 POOL_EVICT_SPREAD = 1.50
 POOL_ADMIT_RAW_SPREAD = 1.35
-POOL_ADMIT_RAW_HARD_SPREAD = 1.60
-POOL_ADMIT_RAW_CEILING = 1.80
+POOL_ADMIT_RAW_HARD_SPREAD = 1.50
+POOL_ADMIT_RAW_CEILING = 1.60
 POOL_ADMIT_EFF_SPREAD = 1.35
 POOL_ADMIT_RAW_SCORE_FLOOR = 1.20
 POOL_EVICT_RAW_SPREAD = 1.45
-POOL_EVICT_RAW_HARD_SPREAD = 1.70
-POOL_EVICT_RAW_CEILING = 2.00
+POOL_EVICT_RAW_HARD_SPREAD = 1.60
+POOL_EVICT_RAW_CEILING = 1.70
 POOL_EVICT_EFF_SPREAD = 1.45
 POOL_EVICT_RAW_SCORE_FLOOR = 1.25
+MARKET_FLOOR_MAX_EFF_MULT = 2.0
+MARKET_FLOOR_MIN_ROWS = 3
+MARKET_FLOOR_MIN_SR24_BPS = 8500
+MARKET_FLOOR_MIN_CALLS = 50
+# 价格优先慢首字豁免：仅因相对模型中位被判 pathological_ttft，但绝对首字 <45s 且近窗 <60s、
+# 且有效成本比最便宜非慢渠再低 ≥1.35× 的健康渠道，保留候选资格（仍带 1.35× 有界延迟系数）。
+PRICE_FIRST_TTFT_RESCUE_MAX_MS = 45_000
+PRICE_FIRST_RECENT_RESCUE_MAX_MS = 60_000
+PRICE_FIRST_RESCUE_MIN_SAVING = 1.35
 CACHE_SHRINK_MIN_SAMPLES = 30
 CACHE_SHRINK_PRIOR_N = 12.0
+
+
+def _market_cheap_floor(
+    shrunk_rows: list[dict],
+    model: str,
+    *,
+    has_cached_market: bool,
+    at_ts: float | None = None,
+) -> tuple[float | None, list[tuple[float, int, dict]]]:
+    """计算同模型「在售高缓/健康低价供给」的市场地板有效成本（含短时冷却渠道，防集体冷却时跳进 2.4×–5× 贵渠）。
+
+    返回 `(floor_eff, sorted_floor_entries)`；样本不足 3 条时返回 `(None, [])`（不干预小型/孤立市场）。
+    取第 2 便宜的候选作基准，天然免疫单条极端促销/钓鱼低价，同时锚定真实低价供给档。
+    """
+    banned = short_context_excluded(model)
+    injected = _cr.prompt_injected_excluded(model)
+    workload = _workload(None)
+    has_calls_col = sum(
+        1 for r in shrunk_rows
+        if isinstance(r, dict) and isinstance(r.get("calls_24h"), (int, float))
+        and not isinstance(r.get("calls_24h"), bool) and float(r["calls_24h"]) > 0
+    ) >= MARKET_FLOOR_MIN_ROWS
+    entries: list[tuple[float, int, dict]] = []
+    for row in shrunk_rows:
+        if not isinstance(row, dict) or row.get("model_name") != model:
+            continue
+        try:
+            cid = int(row.get("channel_id"))
+        except (TypeError, ValueError):
+            continue
+        if cid in banned or cid in injected:
+            continue
+        if row.get("listing_availability", 1) not in (1, True):
+            continue
+        if row.get("supplier_channel_disabled") or row.get("user_channel_disabled"):
+            continue
+        if _cr.bait_description(row.get("description")) or _cr.prompt_inject_description(row.get("description")):
+            continue
+        sr24 = _rate_bps(row.get("success_rate_24h"))
+        if sr24 is not None and sr24 < MARKET_FLOOR_MIN_SR24_BPS:
+            continue
+        sr_rec = _rate_bps(row.get("recent_success_rate"))
+        samples = _num(row.get("sample_count"))
+        enough_samples = samples is None or samples >= POOL_RECENT_SR_MIN_SAMPLES
+        if sr_rec is not None and enough_samples and sr_rec < POOL_EVICT_RECENT_SUCCESS_RATE_BPS:
+            continue
+        _is_cool, cool_rem = _cooling_state(row)
+        if _is_cool and cool_rem >= POOL_PROLONGED_COOLING_S:
+            continue
+        if _cr.is_tail_outage(row):
+            continue
+        if has_calls_col:
+            c24 = _num(row.get("calls_24h"))
+            if c24 is None or c24 < MARKET_FLOOR_MIN_CALLS:
+                continue
+        if has_cached_market:
+            ch = _rate_bps(row.get("cache_hit_rate_24h"))
+            if ch is None or ch < 5000:
+                continue
+        try:
+            px, _flags = prices(row, at_ts=at_ts)
+            if px["input"] < _cr.MIN_LISTED_INPUT_USD:
+                continue
+            hit = cache_rate(row, [])
+            eff = effective_cost(px, hit, workload)
+        except (TypeError, ValueError):
+            continue
+        if eff > 0 and math.isfinite(eff):
+            entries.append((eff, cid, row))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    if len(entries) < MARKET_FLOOR_MIN_ROWS:
+        return None, entries
+    return entries[1][0], entries
 
 
 def _raw_listing_ratio(row: dict | None, *, at_ts: float | None = None) -> float:
@@ -638,9 +721,81 @@ def member_target(
         except (TypeError, ValueError):
             continue
         row_by_cid[cid] = row
-    eligible_ranked = [c for c in ranked if c.eligible]
+    best_non_slow_eff = min(
+        (c.eff_cost for c in ranked if c.eligible and c.eff_cost is not None and c.eff_cost > 0),
+        default=None,
+    )
+    rescued_any = False
+    rescued_ranked: list[Any] = []
+    for c in ranked:
+        if (
+            not c.eligible
+            and c.reasons == ("pathological_ttft",)
+            and c.eff_cost is not None
+            and c.eff_cost > 0
+            and math.isfinite(c.score)
+            and (
+                best_non_slow_eff is None
+                or best_non_slow_eff >= c.eff_cost * PRICE_FIRST_RESCUE_MIN_SAVING
+            )
+        ):
+            r_raw = row_by_cid.get(c.channel_id) or {}
+            raw_ttft = _num(r_raw.get("p50_ttft_ms"))
+            raw_rec = _num(r_raw.get("recent_p50_ms"))
+            ttft_ok = raw_ttft is None or raw_ttft < PRICE_FIRST_TTFT_RESCUE_MAX_MS
+            rec_ok = raw_rec is None or raw_rec < PRICE_FIRST_RECENT_RESCUE_MAX_MS
+            if ttft_ok and rec_ok:
+                rescued_ranked.append(_cr.RankedCandidate(
+                    channel_id=c.channel_id,
+                    score=c.score,
+                    eff_cost=c.eff_cost,
+                    success=c.success,
+                    ttft_factor=c.ttft_factor,
+                    tps_factor=c.tps_factor,
+                    eligible=True,
+                    unknown=tuple(dict.fromkeys((*c.unknown, "slow_but_cheap_kept"))),
+                    reasons=(),
+                    supplier=c.supplier,
+                    peak_factor=c.peak_factor,
+                ))
+                rescued_any = True
+                continue
+        rescued_ranked.append(c)
+    if rescued_any:
+        rescued_ranked.sort(key=lambda c: (
+            not c.eligible,
+            c.score,
+            math.inf if c.eff_cost is None else c.eff_cost,
+            c.channel_id,
+        ))
+        ranked = rescued_ranked
+    has_cached_market = any(
+        isinstance(r.get("cache_hit_rate_24h"), (int, float)) and not isinstance(r.get("cache_hit_rate_24h"), bool)
+        and r["cache_hit_rate_24h"] >= 5000
+        for r in shrunk_rows if isinstance(r, dict)
+    )
+    market_floor_eff, market_floor_entries = _market_cheap_floor(
+        shrunk_rows, model, has_cached_market=has_cached_market, at_ts=score_now
+    )
+    market_floor_cap_eff = (
+        market_floor_eff * MARKET_FLOOR_MAX_EFF_MULT
+        if (market_floor_eff is not None and market_floor_eff > 0)
+        else None
+    )
+    overpriced_floor_ids: set[int] = set()
+    if market_floor_cap_eff is not None:
+        for c in ranked:
+            if c.eff_cost is not None and c.eff_cost > market_floor_cap_eff * (1.0 + 1e-12):
+                overpriced_floor_ids.add(c.channel_id)
+    eligible_ranked = [
+        c for c in ranked
+        if c.eligible and c.channel_id not in overpriced_floor_ids
+    ]
     admit_hijackers: set[int] = set()
-    pool_ranked = ranked
+    pool_ranked = [
+        c for c in ranked
+        if c.channel_id not in overpriced_floor_ids
+    ]
     if eligible_ranked:
         best = eligible_ranked[0]
         best_raw = _raw_listing_ratio(row_by_cid.get(best.channel_id))
@@ -648,8 +803,16 @@ def member_target(
             safe_elig: list[Any] = []
             for cand in eligible_ranked:
                 cand_raw = _raw_listing_ratio(row_by_cid.get(cand.channel_id))
+                # 价格优先护栏：真实缓存折合有效成本更便宜的健康渠道绝不是 price_asc 劫持者，
+                # 严禁高价渠道靠速度优势借 admit_hijackers 反杀便宜渠道。
+                genuinely_cheaper = (
+                    cand.eff_cost is not None
+                    and best.eff_cost is not None
+                    and cand.eff_cost <= best.eff_cost * 0.95
+                )
                 if (
                     cand.channel_id != best.channel_id
+                    and not genuinely_cheaper
                     and cand_raw < best_raw - 1e-12
                     and cand.score > best.score * admit_tol
                 ):
@@ -657,7 +820,7 @@ def member_target(
                 else:
                     safe_elig.append(cand)
             if len(safe_elig) >= int(target_min):
-                pool_ranked = safe_elig + [c for c in ranked if not c.eligible]
+                pool_ranked = safe_elig + [c for c in pool_ranked if not c.eligible]
             else:
                 admit_hijackers.clear()
     bleed_set = {int(c) for c in (cost_bleed or ())}
@@ -695,7 +858,15 @@ def member_target(
                     continue
                 if sched_filter is not None and peer.channel_id not in sched_filter:
                     continue
-                peer_raw = _raw_listing_ratio(row_by_cid.get(peer.channel_id))
+                peer_row = row_by_cid.get(peer.channel_id)
+                if peer_row is not None:
+                    p_fail = str(peer_row.get("last_failure_code") or "")
+                    if p_fail in POOL_BAD_FAILURE_CODES:
+                        p_fat = _num(peer_row.get("last_failure_at"))
+                        p_oat = _num(peer_row.get("last_success_at"))
+                        if p_fat is None or p_oat is None or p_fat <= 0 or p_oat <= 0 or p_fat >= p_oat:
+                            continue
+                peer_raw = _raw_listing_ratio(peer_row)
                 if not (math.isfinite(peer_raw) and peer_raw > 0 and _num(peer.score) is not None):
                     continue
                 peer_score = float(peer.score)
@@ -751,8 +922,56 @@ def member_target(
                             target_max=_cr.POOL_SOFT_MAX, capacity=_cr.POOL_SOFT_MAX)
     # 紧收保险丝层：高可靠企业兜底渠道仅在可控价差内（≤1.65×分 ∧ ≤1.35×裸价）保留 1 个位置。
     target_members: list[int] = list(selection.target)
+    # 若入选目标成员当前全处于瞬态冷却，补充 1 条在售非冷却且有效成本 ≤1.60× 的低价合格备援，
+    # 避免冷却窗口内完全无活渠，同时严守 1.60× 成本硬顶不拉贵渠。
+    if target_members and all(_cooling_state(row_by_cid.get(cid) or {})[0] for cid in target_members):
+        pool_elig_by_cid = {c.channel_id: c for c in pool_ranked if c.eligible}
+        head_cand = pool_elig_by_cid.get(target_members[0])
+        head_eff = head_cand.eff_cost if head_cand is not None else None
+        if head_eff is not None and head_eff > 0:
+            active_cheap = [
+                c for c in pool_ranked
+                if c.eligible
+                and c.channel_id not in set(target_members)
+                and c.channel_id not in admit_hijackers
+                and c.channel_id not in active_bleed
+                and not _cooling_state(row_by_cid.get(c.channel_id) or {})[0]
+                and c.eff_cost is not None
+                and c.eff_cost <= head_eff * POOL_ADMIT_RAW_CEILING * (1.0 + 1e-12)
+            ]
+            if active_cheap:
+                target_members.append(active_cheap[0].channel_id)
+    standby_price_cap = False
+    # 市场地板硬顶兜底：若当前所有非冷却合格渠道都超过市场低价地板 2.0×（例如低价高缓群集体临时冷却），
+    # 绝不妥协放进 2.4×–5× 高价渠道；改为选入 1–2 条最健康的低价冷却待命渠道，立刻驱逐高价旧成员，
+    # 待平台冷却结束即刻以低价自动恢复。
+    if not target_members and market_floor_cap_eff is not None and market_floor_entries:
+        deny_now = set() if deny_fn is None else deny_fn(model)
+        standby_pool: list[tuple[int, int, float, int]] = []
+        for eff, cid, row in market_floor_entries:
+            if eff > market_floor_cap_eff * (1.0 + 1e-12):
+                continue
+            if cid in deny_now or (denylist is not None and not _gate_pass(model, cid, denylist)):
+                continue
+            if _cr.is_tail_outage(row):
+                continue
+            sr_rec = _rate_bps(row.get("recent_success_rate")) or 0
+            sr24 = _rate_bps(row.get("success_rate_24h")) or 0
+            standby_pool.append((0 if sr_rec >= 8500 else 1, -sr_rec, eff, cid))
+        if not standby_pool:
+            for eff, cid, row in market_floor_entries:
+                if eff > market_floor_cap_eff * (1.0 + 1e-12):
+                    continue
+                if cid in deny_now or (denylist is not None and not _gate_pass(model, cid, denylist)):
+                    continue
+                sr24 = _rate_bps(row.get("success_rate_24h")) or 0
+                standby_pool.append((1, -sr24, eff, cid))
+        standby_pool.sort()
+        if standby_pool:
+            target_members = [item[3] for item in standby_pool[:2]]
+            standby_price_cap = True
     # 裸价价差准入裁剪（与常态锚点同源，跳过极端促销前缀，避免促销渠污染裸价基准）：
-    # 超过 target_min 时按序裁剪「裸价 >1.35× 且综合分 >1.25×」的偏贵渠道，不足 target_min 时确定性补足前排。
+    # 超过 target_min 时按序裁剪偏贵渠道；超硬顶（POOL_ADMIT_RAW_CEILING）的渠道绝不为凑满 target_min 放回。
     if len(target_members) > int(target_min):
         _p_elig = [c for c in pool_ranked if c.eligible]
         _p_score_map = {c.channel_id: float(c.score) for c in _p_elig if _num(c.score) is not None}
@@ -775,11 +994,20 @@ def member_target(
             and math.isfinite(_p_anchor_raw) and _p_anchor_raw > 0
         ):
             trimmed: list[int] = []
-            overflow: list[int] = []
+            overflow_soft: list[int] = []
             for cid in target_members:
                 c_raw = _raw_listing_ratio(row_by_cid.get(cid))
                 c_sc = _p_score_map.get(cid)
                 c_eff = _p_eff_map.get(cid)
+                is_hard_raw_over = math.isfinite(c_raw) and (
+                    c_raw > _p_anchor_raw * POOL_ADMIT_RAW_CEILING
+                    and (
+                        c_eff is None
+                        or _p_anchor_eff is None
+                        or _p_anchor_eff <= 0
+                        or c_eff > _p_anchor_eff * 1.25
+                    )
+                )
                 eff_not_competitive = (
                     c_raw > _p_anchor_raw * POOL_ADMIT_RAW_HARD_SPREAD
                     or c_eff is None
@@ -787,30 +1015,22 @@ def member_target(
                     or _p_anchor_eff <= 0
                     or c_eff > _p_anchor_eff * POOL_ADMIT_EFF_SPREAD
                 )
-                is_raw_over = math.isfinite(c_raw) and (
-                    (
-                        c_raw > _p_anchor_raw * POOL_ADMIT_RAW_CEILING
-                        and (
-                            c_eff is None
-                            or _p_anchor_eff is None
-                            or _p_anchor_eff <= 0
-                            or c_eff > _p_anchor_eff * 1.25
-                        )
-                    )
-                    or (
-                        c_raw > _p_anchor_raw * POOL_ADMIT_RAW_SPREAD
-                        and c_sc is not None
-                        and c_sc > _p_anchor_score * POOL_ADMIT_RAW_SCORE_FLOOR
-                        and eff_not_competitive
-                    )
+                is_soft_raw_over = math.isfinite(c_raw) and (
+                    c_raw > _p_anchor_raw * POOL_ADMIT_RAW_SPREAD
+                    and c_sc is not None
+                    and c_sc > _p_anchor_score * POOL_ADMIT_RAW_SCORE_FLOOR
+                    and eff_not_competitive
                 )
-                if is_raw_over:
-                    overflow.append(cid)
+                if is_hard_raw_over:
+                    continue
+                if is_soft_raw_over:
+                    overflow_soft.append(cid)
                 else:
                     trimmed.append(cid)
             if len(trimmed) < int(target_min):
-                trimmed.extend(overflow[: int(target_min) - len(trimmed)])
-            target_members = trimmed
+                trimmed.extend(overflow_soft[: int(target_min) - len(trimmed)])
+            if trimmed:
+                target_members = trimmed
     pos_calls_all = sorted(
         float(r["calls_24h"]) for r in shrunk_rows
         if isinstance(r, dict)
@@ -818,11 +1038,6 @@ def member_target(
         and r["calls_24h"] > 0
     )
     p75_calls = pos_calls_all[int(len(pos_calls_all) * 0.75)] if len(pos_calls_all) >= 5 else None
-    has_cached_market = any(
-        isinstance(r.get("cache_hit_rate_24h"), (int, float)) and not isinstance(r.get("cache_hit_rate_24h"), bool)
-        and r["cache_hit_rate_24h"] >= 5000
-        for r in shrunk_rows if isinstance(r, dict)
-    )
 
     def _is_fuse_grade(row: dict) -> bool:
         if _cooling_state(row)[0]:
@@ -1008,9 +1223,25 @@ def member_target(
                 )
             )
         )
+        is_market_floor_overpriced = (
+            market_floor_cap_eff is not None
+            and cand.eff_cost is not None
+            and float(cand.eff_cost) > market_floor_cap_eff * (1.0 + 1e-12)
+        )
+        is_eff_overpriced = (
+            anchor_eff is not None and anchor_eff > 0
+            and cand.eff_cost is not None
+            and float(cand.eff_cost) > anchor_eff * POOL_EVICT_RAW_CEILING
+        )
         if (
             cid not in target_members
-            and (is_score_overpriced or is_raw_overpriced or cid in active_bleed)
+            and (
+                is_score_overpriced
+                or is_raw_overpriced
+                or is_eff_overpriced
+                or is_market_floor_overpriced
+                or cid in active_bleed
+            )
         ):
             evict_bad.add(cid)
     return {
@@ -1025,8 +1256,16 @@ def member_target(
         "soft_unhealthy": sorted(c for c in (soft_deny or ()) if c in row_by_cid),
         "evict_bad": sorted(evict_bad),
         "width": len(target_members),
-        "degraded": bool(selection.degradations),
-        "degradations": list(selection.degradations),
+        "degraded": (
+            False
+            if (standby_price_cap or (len(target_members) == 1 and bool(overpriced_floor_ids)))
+            else bool(selection.degradations)
+        ),
+        "degradations": (
+            []
+            if (standby_price_cap or (len(target_members) == 1 and bool(overpriced_floor_ids)))
+            else list(selection.degradations)
+        ),
         "cliff_at": selection.truncated_at,
         "near_group": list(selection.near_group),
         "ineligible": ineligible,

@@ -36,17 +36,17 @@ from typing import Any, Iterable, Mapping
 WINDOW_S = 2 * 3600.0
 HALF_LIFE_S = 3600.0
 MIN_SAMPLES = 5
-#: 极端慢首字（≥60s）仅需 2 条样本即生效，防止刚被剔除的 100s+ 慢渠在 15min 窗样本衰减到 2–4 条后立刻反弹回池。
-EXTREME_SLOW_ABS_MS = 60_000.0
+#: 极端慢首字（≥90s）仅需 2 条样本即生效，避免正常长上下文预填充被误判反弹。
+EXTREME_SLOW_ABS_MS = 90_000.0
 MIN_EXTREME_SAMPLES = 2
-MAX_PENALTY = 2.20
-SLOW_EXPONENT = 0.85
-TPS_SLOW_EXPONENT = 0.75
-TPS_ABS_FLOOR = 15.0
+MAX_PENALTY = 1.35
+SLOW_EXPONENT = 0.35
+TPS_SLOW_EXPONENT = 0.30
+TPS_ABS_FLOOR = 10.0
 TPS_MIN_COMPLETION_TOKENS = 30
-#: 绝对慢门（中位首字 ≥20s 或实测端到端吞吐 <12 tps 且样本足够）：用于成员池软剔除。
-SLOW_ABS_MS = 20_000.0
-SLOW_ABS_TPS = 12.0
+#: 绝对慢门（中位首字 ≥45s 或实测端到端吞吐 <6 tps 且样本足够）：放宽慢速容忍，优先保低价渠道。
+SLOW_ABS_MS = 45_000.0
+SLOW_ABS_TPS = 6.0
 #: 近 2h 实测大 prompt（≥20k）缓存骤降惩罚与软剔除门（避免突发掉缓存渠道被 24h 均值掩盖）。
 CACHE_MIN_PROMPT_TOKENS = 20_000
 CACHE_DROP_PENALTY_THRESHOLD = 0.40
@@ -299,7 +299,9 @@ def recent_perf_from_rows(
                         CACHE_DROP_MAX_MULT,
                         CACHE_DROP_PENALTY_THRESHOLD / max(0.10, c_hit),
                     )
-            multiplier = min(cap, lat_mult * tps_mult * cache_mult)
+            speed_mult = min(cap, lat_mult * tps_mult)
+            total_cap = max(cap, CACHE_DROP_MAX_MULT) if cache_mult > 1.0 else cap
+            multiplier = min(total_cap, speed_mult * cache_mult)
             entry: dict[str, Any] = {
                 "multiplier": round(multiplier, 4),
                 "samples": samples,
@@ -339,7 +341,15 @@ def multipliers_for(evidence: Any, model: str) -> dict[int, float]:
         raw = value.get("multiplier") if isinstance(value, Mapping) else value
         num = _number(raw)
         if num is not None and num > 0:
-            out[cid] = min(MAX_PENALTY, max(1.0, float(num)))
+            is_cache_drop = (
+                isinstance(value, Mapping)
+                and value.get("has_healthy_cache_peer") is True
+                and (_number(value.get("cache_samples")) or 0) >= MIN_SAMPLES
+                and (_number(value.get("cache_hit")) is not None)
+                and float(_number(value.get("cache_hit")) or 0.0) < CACHE_DROP_PENALTY_THRESHOLD
+            )
+            eff_cap = max(MAX_PENALTY, CACHE_DROP_MAX_MULT) if is_cache_drop else MAX_PENALTY
+            out[cid] = min(eff_cap, max(1.0, float(num)))
     return out
 
 

@@ -78,7 +78,7 @@ MEDIAN_BLOCK_MULT = 2.5     # 封禁：至少比中位慢 150%（2.5×）——�
 
 SUSPECT_FAST_MULT = 2.0     # 掺水：比中位快 2× 以上
 TPS_REL_DIV = 1.5           # 吞吐腿：tps ≤ 中位 / 1.5
-BODY_SLOW_ABS_TPS = 15.0    # 严重低吞吐硬底（<15 tps 且 ≤ 中位/3）：修复正态 z 门在宽 σ 下不可达
+BODY_SLOW_ABS_TPS = 10.0    # 极端低吞吐硬底（<10 tps 且 ≤ 中位/3）：仅剔除真正卡死渠道，不误杀 15-20 tps 低价渠
 BODY_SLOW_REL_DIV = 3.0
 # 竞争圈窗口（市场原生 `price_asc` 排序的前 N 个在售渠道）。用户口径：取前 30 或
 # 前 50 条算统计特征——窗口太小（旧 20、更早的「池成员」）会被少数变数主导。
@@ -812,22 +812,23 @@ def market_releases(rows: Iterable[Mapping[str, Any]], model: str,
     return out
 
 
-# ── 统一综合分的两个速度/吞吐乘数（双向加权：快渠道小幅加分、慢/低TPS渠道强惩罚）──
+# ── 统一综合分的两个速度/吞吐乘数（价格优先、速度有界次要：同价档优中选快，绝不反杀 1.6×+ 低价渠）──
 # `channel_ranker.rank_candidates` 的 S = D/R × L_ttft × L_tps 用这两个函数算乘数；
-# 它们**只**是 S 的因子，不参与封禁判定（封禁仍走 pool_vetoes）。
+# 它们**只**是 S 的有界微调因子，真正极端病态慢渠道由 `pathological_ttft`/`body_slow` 独立剔除。
 # 无证据一律取 1（unknown：没有证据不等于慢，也不罚）。
-TTFT_FACTOR_CAP = 2.8       # 慢首字惩罚上限（压制 15–30s 慢渠道）
-TTFT_FAST_FLOOR = 0.88      # 快首字奖励下限（最多 12% 加分，防止 3× 贵渠仅靠首字反超低价快渠）
-TTFT_SOFT_MAX_MS = 10_000.0 # 正常响应宽容带上限（≤10s 且 ≤1.8×中位按温和 0.50 幂次，保护 8–9s 86% 高缓存黄金低价渠）
-TTFT_SOFT_RATIO_MAX = 1.8
-TTFT_SOFT_EXPONENT = 0.50
-TTFT_SLOW_EXPONENT = 1.35   # 超出宽容带后陡峭加罚，确保 15s+/20s+ 慢渠道被坚决压制
-TTFT_FAST_EXPONENT = 0.20
-TPS_FACTOR_CAP = 3.0        # 低吞吐相对惩罚上限（压制 <20 tps 慢吐字渠道）
-TPS_ABS_LOW_CAP = 4.0       # 绝对低吞吐（<15 tps）强化上限
-TPS_LOW_ABS_THRESHOLD = 15.0
-TPS_FAST_FLOOR = 0.90       # 高吞吐奖励下限（最多 10% 加分）
-TPS_FAST_EXPONENT = 0.20
+TTFT_FACTOR_CAP = 1.35      # 慢首字惩罚上限（最多 +35%，防止 2×+ 高价渠靠快首字反超低价渠）
+TTFT_FAST_FLOOR = 0.95      # 快首字奖励下限（最多 5% 加分）
+TTFT_SOFT_MAX_MS = 20_000.0 # 正常响应宽容带上限（≤20s 且 ≤2.0×中位按温和 0.20 幂次，兼容深度推理与长上下文）
+TTFT_SOFT_RATIO_MAX = 2.0
+TTFT_SOFT_EXPONENT = 0.20
+TTFT_SLOW_EXPONENT = 0.55   # 超出宽容带后平滑缓升至上限 1.35×
+TTFT_FAST_EXPONENT = 0.10
+TPS_FACTOR_CAP = 1.30       # 低吞吐相对惩罚上限（次线性封顶 1.30×，18 tps 便宜渠不被 190 tps 2.5× 贵渠反杀）
+TPS_ABS_LOW_CAP = 1.45      # 绝对低吞吐（<10 tps）上限
+TPS_LOW_ABS_THRESHOLD = 10.0
+TPS_SLOW_EXPONENT = 0.25    # 低于中位改用次线性幂次 (med/v)^0.25，避免线性放大把速度权重盖过价格
+TPS_FAST_FLOOR = 0.95       # 高吞吐奖励下限（最多 5% 加分）
+TPS_FAST_EXPONENT = 0.10
 
 def tps_evidence(row: Mapping[str, Any]) -> float | None:
     """吞吐证据：与 `ttft_ms` 同源同门槛（样本量、测量新鲜度、冲突行）。
@@ -850,10 +851,10 @@ def tps_evidence(row: Mapping[str, Any]) -> float | None:
     return value
 
 def ttft_factor(value: float | None, median_ttft: float | None) -> float:
-    """双向首字速度乘数（连续两段式）：
-    - 快于中位：享至多 12% 奖励 `[0.88, 1.0]`；
-    - 慢于中位但在正常响应宽容带内（≤ min(1.8×中位, 10s)）：温和 `ratio^0.50`，避免 8–9s 高缓存低价渠被误踢；
-    - 超出宽容带（>10s 或 >1.8×中位）：陡峭 `1.35` 幂次抬升至 `2.8×`，压制 15–30s 慢渠道；任一未知 → 1。
+    """价格优先的双向首字速度乘数（有界两段式）：
+    - 快于中位：至多 5% 奖励 `[0.95, 1.0]`；
+    - 慢于中位但在正常宽容带内（≤ min(2.0×中位, 20s)）：温和 `ratio^0.20`；
+    - 超出宽容带：缓升封顶 `1.35×`，确保速度只在近价档分胜负、绝不压过价格；任一未知 → 1。
     """
     if value is None or not median_ttft or float(median_ttft) <= 0:
         return 1.0
@@ -873,16 +874,16 @@ def ttft_factor(value: float | None, median_ttft: float | None) -> float:
 
 def tps_factor(value: float | None, median_tps: float | None, *,
                reliable: bool) -> float:
-    """双向吞吐乘数：高于中位享至多 15% 奖励 `[0.85, 1.0]`，低于中位按 `中位/tps` 罚至 `3.0×`；`<15 tps` 叠加绝对低速罚至 `4.0×`。"""
+    """价格优先的双向吞吐乘数：高于中位至多 5% 奖励 `[0.95, 1.0]`，低于中位次线性 `(中位/tps)^0.25` 封顶 `1.30×`；`<10 tps` 封顶 `1.45×`。"""
     if not reliable or value is None or value <= 0 or not median_tps or median_tps <= 0:
         return 1.0
     v = float(value)
     med = float(median_tps)
     if v >= med:
         return max(TPS_FAST_FLOOR, (med / v) ** TPS_FAST_EXPONENT)
-    rel_pen = min(med / v, TPS_FACTOR_CAP)
+    rel_pen = min((med / v) ** TPS_SLOW_EXPONENT, TPS_FACTOR_CAP)
     if v < TPS_LOW_ABS_THRESHOLD:
-        abs_pen = min(TPS_LOW_ABS_THRESHOLD / max(1.0, v), TPS_ABS_LOW_CAP)
+        abs_pen = min((TPS_LOW_ABS_THRESHOLD / max(1.0, v)) ** 0.40, TPS_ABS_LOW_CAP)
         return max(rel_pen, abs_pen)
     return rel_pen
 

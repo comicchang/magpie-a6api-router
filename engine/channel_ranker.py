@@ -1028,7 +1028,7 @@ DEFAULT_NEAR_RATIO = 1.05    # 近分扩展带容差（供显式传 capacity 时
 DEFAULT_CLIFF_RATIO = 1.30   # 相邻代差：后一名 ≥ 前一名 ×130% 在此截断（优秀候选不足时允许缩至 2）
 DEFAULT_MAX_SPREAD = 1.35    # 相对常态基线的累计倍率上限（收紧至 1.35×，拒绝拉进偏贵/低效渠道）
 DEFAULT_PROMO_GAP = 10.0     # 极端促销价断层（如 1 micro）：保留红利同时锚定常态档
-DEFAULT_BACKUP_MAX_RATIO = 1.8  # 头名孤立低价时的常态备援档上限（≤1.8× 纳入防单点，拒绝高价粘滞）
+DEFAULT_BACKUP_MAX_RATIO = 1.60 # 头名孤立低价时的常态备援档上限（≤1.60× 纳入防单点，严拒 2×+ 高价粘滞）
 DEFAULT_MAX_PER_SUPPLIER = 2 # 全池软供应商上限（仅当存在 ≥2 个不同供应商时生效，防单上游克隆击穿容灾）
 DEFAULT_REPLACE_GAIN = 0.10  # 替换容差：新候选须优于待替换成员 10%
 
@@ -1427,11 +1427,10 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
             raw_mult = recent_multipliers.get(channel_id) if recent_multipliers else None
             if raw_mult is not None and isinstance(raw_mult, (int, float)) \
                     and not isinstance(raw_mult, bool) and math.isfinite(float(raw_mult)):
-                # 本地与云端数据加权融合（用户指示：本地真实实测/最近1小时的数据权重要比云端24h平均更高）
-                # 如果本地有实测惩罚/表现数据（raw_mult != 1.0），我们给予更强的置信度与权重融合，
-                # 让本地真实测试、首字延迟与成功率实测优先于云端全局平均。
-                effective_mult = 1.0 + (float(raw_mult) - 1.0) * 1.35
-                score *= max(0.5, effective_mult)
+                # 价格优先下的有界本地微调：慢速惩罚已在 a6api_recent_perf 封顶 1.35×，
+                # 此处保留 1.80× 上界仅承接实测掉缓存（CACHE_DROP_MAX_MULT）成本急症。
+                effective_mult = max(0.90, min(1.80, float(raw_mult)))
+                score *= effective_mult
         supplier = row.get("supplier_id")
         if supplier in (None, ""):
             supplier = row.get("supplier_nickname") or row.get("supplier_name")
@@ -1589,31 +1588,48 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
         return PoolSelection((ordered[0].channel_id,), None, (),
                              ("候选不足:1", "单成员降级"))
 
+    def _eff_within(cand: RankedCandidate, base_eff: float | None, limit: float) -> bool:
+        if base_eff is None or base_eff <= 0 or cand.eff_cost is None:
+            return True
+        return cand.eff_cost <= base_eff * limit * (1.0 + 1e-12)
+
     anchor_idx = _normal_anchor_index(ordered, promo_gap=promo_gap)
     anchor_score = ordered[anchor_idx].score
+    anchor_eff = ordered[anchor_idx].eff_cost
     quality: list[RankedCandidate] = list(ordered[:anchor_idx + 1])
     prev_score = anchor_score
     for idx in range(anchor_idx + 1, total):
         cand = ordered[idx]
+        # 硬价格护栏：即使尚未凑满 target_min，也绝不把有效成本或分数超过 backup_max_ratio 的高价渠拉进主池。
+        if anchor_score > 0 and cand.score > anchor_score * backup_max_ratio * (1.0 + 1e-12):
+            break
+        if not _eff_within(cand, anchor_eff, backup_max_ratio):
+            continue
         if len(quality) >= target_min:
             if prev_score > 0 and cand.score > prev_score * cliff_ratio * (1.0 + 1e-12):
                 break
             if anchor_score > 0 and cand.score > anchor_score * max_spread * (1.0 + 1e-12):
                 break
+            if not _eff_within(cand, anchor_eff, max_spread):
+                continue
         quality.append(cand)
         prev_score = cand.score
 
     # 头名孤立防单点（受控价差备援）：
-    # 头名比次名便宜 1.5×–backup_max_ratio（默认 2×）时纳入次名防单点，拒绝 3–4× 高价粘滞风险。
+    # 仅当次名在 score 与 eff_cost 双轴上均 ≤ backup_max_ratio（默认 1.60×）时纳入防单点；
+    # 超出价差上限宁可保留健康单成员低价池（允许短时中断，绝不拉入 2×+ 高价渠粘滞烧账单）。
     if len(quality) == 1 and total >= 2:
         head_score = quality[0].score
+        head_eff = quality[0].eff_cost
         second = ordered[1]
         if (
             head_score > 0
             and second.score <= head_score * backup_max_ratio * (1.0 + 1e-12)
+            and _eff_within(second, head_eff, backup_max_ratio)
         ):
             quality.append(second)
             backup_anchor = second.score
+            backup_eff = second.eff_cost
             prev_score = second.score
             for idx in range(2, total):
                 cand = ordered[idx]
@@ -1621,19 +1637,30 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
                     break
                 if backup_anchor > 0 and cand.score > backup_anchor * max_spread * (1.0 + 1e-12):
                     break
+                if not _eff_within(cand, backup_eff, max_spread):
+                    continue
+                if not _eff_within(cand, head_eff, backup_max_ratio):
+                    continue
                 quality.append(cand)
                 prev_score = cand.score
-    # 池底兜底（POOL FLOOR=2）：代差/累计带宽截断或备援价差超限后仍只剩 1 条时，
-    # 按分数序补入下一名合格候选凑满 `POOL_MIN_KEEP`，避免单点池无备援。
+    # 池底补位（受价格硬顶约束）：仅从同时满足 score 与 eff_cost ≤ backup_max_ratio 的合格候选中
+    # 补足至 POOL_MIN_KEEP；若其余候选全超价差硬顶，保持单成员低价池（不设 degraded 阻删，确保高价旧成员被立刻出清）。
     degradations: tuple[str, ...] = ()
     if len(quality) < POOL_MIN_KEEP and total >= POOL_MIN_KEEP:
+        head_score = quality[0].score
+        head_eff = quality[0].eff_cost
         quality_ids = {c.channel_id for c in quality}
         for cand in ordered:
             if len(quality) >= POOL_MIN_KEEP:
                 break
-            if cand.channel_id not in quality_ids:
-                quality.append(cand)
-                quality_ids.add(cand.channel_id)
+            if cand.channel_id in quality_ids:
+                continue
+            if head_score > 0 and cand.score > head_score * backup_max_ratio * (1.0 + 1e-12):
+                continue
+            if not _eff_within(cand, head_eff, backup_max_ratio):
+                continue
+            quality.append(cand)
+            quality_ids.add(cand.channel_id)
         if len(quality) >= POOL_MIN_KEEP:
             degradations = ("单成员降级补足:2",)
 

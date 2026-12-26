@@ -214,14 +214,14 @@ def test_passive_scan_detects_slow_cache_drop_and_price_change(tmp_path: Path, m
         ],
     )
 
-    # 1. usage.jsonl：glm-5.4 真实流式速度极慢（ttft 24s / 40s 总耗时，非暂存缓冲）+ 掉缓存（hit 10%）；
+    # 1. usage.jsonl：glm-5.4 真实流式速度极慢（ttft 48s / 68s 总耗时，非暂存缓冲）+ 掉缓存（hit 10%）；
     #    gpt-6.2-sol 模拟 relay a6apiStageSse 暂存工具调用轮（ttft≈ms=85s, prompt=300k）绝不误报慢速！
     usage_path = tmp_path / "usage.jsonl"
     usage_rows = [
-        {"t": now - 120, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 24000, "ms": 40000, "in": 45000, "cache_read": 5000, "out": 100},
-        {"t": now - 90, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 26000, "ms": 42000, "in": 46000, "cache_read": 4000, "out": 120},
-        {"t": now - 60, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 22000, "ms": 38000, "in": 44000, "cache_read": 6000, "out": 110},
-        {"t": now - 30, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 25000, "ms": 41000, "in": 47000, "cache_read": 3000, "out": 100},
+        {"t": now - 120, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 48000, "ms": 68000, "in": 45000, "cache_read": 5000, "out": 100},
+        {"t": now - 90, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 52000, "ms": 74000, "in": 46000, "cache_read": 4000, "out": 120},
+        {"t": now - 60, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 46000, "ms": 66000, "in": 44000, "cache_read": 6000, "out": 110},
+        {"t": now - 30, "provider": "a6api", "model": "glm-5.4", "status": 200, "ttft_ms": 50000, "ms": 70000, "in": 47000, "cache_read": 3000, "out": 100},
         # relay 暂存工具调用轮 + 300k 超大上下文：不应误报 slow_speed
         {"t": now - 100, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 85000, "ms": 85200, "first_reasoning_ms": 85000, "in": 100000, "cache_read": 200000, "out": 200},
         {"t": now - 80, "provider": "a6api", "model": "gpt-6.2-sol", "status": 200, "ttft_ms": 92000, "ms": 92150, "first_reasoning_ms": 92000, "in": 100000, "cache_read": 200000, "out": 220},
