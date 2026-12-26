@@ -329,27 +329,16 @@ def test_speed_and_tps_weights_price_first_and_exclude_sub_10_tps() -> None:
     assert 1.1 < mults[200] <= rperf.MAX_PENALTY
 
 
-def test_market_floor_cap_blocks_overpriced_jump_when_cheap_tier_cools() -> None:
-    """When all cheap high-cache channels temporarily cool, never jump into 3x-5x expensive channels."""
-    rows = []
-    for cid in (7947, 7986, 7989):
-        r = _make_row(cid, inp=24000, hit=7800, ttft=3000)
-        r["model_name"] = "minimax-m4"
-        r["calls_24h"] = 5000
-        r["recent_success_rate"] = 9300
-        r["success_rate_24h"] = 9600
-        r["circuit_status"] = {"state": "cooling", "remaining_seconds": 0}
-        r["cooldown_status"] = {"state": "cooling"}
-        rows.append(r)
-    for cid in (6388, 6384):
-        r = _make_row(cid, inp=117700, hit=9200, ttft=3000)
-        r["model_name"] = "minimax-m4"
-        r["calls_24h"] = 5000
-        rows.append(r)
-    mt = gates.member_target("minimax-m4", rows)
-    assert 6388 not in mt["members"] and 6384 not in mt["members"]
-    assert 6388 in mt["evict_bad"] and 6384 in mt["evict_bad"]
-    assert set(mt["members"]).issubset({7947, 7986, 7989})
+def test_weight_driven_scoring_separates_wide_price_spread_without_hard_walls() -> None:
+    """Pure unified weights: a 2.5x-4x pricier faster channel must lose on score and get evicted naturally."""
+    rows = [
+        {**_make_row(6139, inp=39000, hit=8730, ttft=5054), "model_name": "glm-5.4", "throughput_tps": 18.0, "calls_24h": 28000, "recent_success_rate": 9500, "success_rate_24h": 9830, "last_sample_at": 1000, "observed_at": 1000},
+        {**_make_row(7122, inp=100000, hit=8457, ttft=2400), "model_name": "glm-5.4", "throughput_tps": 190.0, "calls_24h": 28000, "recent_success_rate": 10000, "success_rate_24h": 9950, "last_sample_at": 1000, "observed_at": 1000},
+        {**_make_row(6388, inp=153100, hit=9332, ttft=2700), "model_name": "glm-5.4", "throughput_tps": 100.0, "calls_24h": 28000, "recent_success_rate": 10000, "success_rate_24h": 9990, "last_sample_at": 1000, "observed_at": 1000},
+    ]
+    mt = gates.member_target("glm-5.4", rows)
+    assert mt["members"] == [6139]
+    assert 7122 in mt["evict_bad"] and 6388 in mt["evict_bad"]
     assert mt["degraded"] is False
 
 
@@ -558,6 +547,17 @@ def test_price_first_slow_cheap_rescue_and_active_cooling_pair() -> None:
         lazy_pool=True,
     )
     assert 7122 in evict_res["removes"]
+
+    # 4. Large price dispersion (1.45x gap to #2) cleanly narrows pool to 1 single supplier (degraded=False)
+    wide_gap_rows = [
+        mk(6018, model="gpt-6.2-sol", price_micros=10_000, ttft=5000, sr=9900, hit=8500),
+        mk(5312, model="gpt-6.2-sol", price_micros=14_500, ttft=3500, sr=9950, hit=8600),
+        mk(5313, model="gpt-6.2-sol", price_micros=18_000, ttft=3000, sr=9950, hit=8600),
+    ]
+    res_wide = pg.member_target("gpt-6.2-sol", wide_gap_rows)
+    assert res_wide["members"] == [6018]
+    assert res_wide["degraded"] is False
+
 
 
 

@@ -41,8 +41,9 @@ MULTI_CHANNEL_MIN_REMAINING_WIDTH = 2  # 多渠道风控剩余池宽下限：移
 TEMP_BLACKLIST_TTL_TIERS_S: tuple[int, ...] = (5 * 60, 10 * 60, 30 * 60)  # 分级递进封禁 TTL：5 分钟 → 10 分钟 → 30 分钟
 TEMP_BLACKLIST_STRIKE_WINDOW_S = 2 * 3600.0  # 2 小时无再犯自动重置回 5 分钟档
 TEMP_BLACKLIST_TTL_S = TEMP_BLACKLIST_TTL_TIERS_S[-1]  # 兼容上限常量（30 分钟）
-EVICT_COOLDOWN_S = 180.0  # 同 (model, channel) 触发 route_pin 除名最小间隔（3 分钟）
-SYNC_OPT_COOLDOWN_S = 300.0  # 同模型旁路同步优化最小间隔（5 分钟防抖，可用环境变量覆盖）
+EVICT_COOLDOWN_S = 30.0  # 同 (model, channel) 触发 route_pin 除名最小间隔（30 秒，支持单供应商异常秒级切池）
+SYNC_OPT_COOLDOWN_S = 300.0  # 同模型常规旁路同步优化最小间隔（5 分钟防抖，可用环境变量覆盖）
+EMERGENCY_SYNC_OPT_COOLDOWN_S = 20.0  # 硬下线/池空/冷却/单供应商异常紧急恢复防抖（20 秒，立即可恢复）
 SYNC_OPT_REFRESH_STALE_S = 180.0  # 触发同步优化时，若该模型快照超 3 分钟则先单模型增量刷新
 SYNC_OPT_CHARGE_FRESH_S = 90.0  # 单模型近 2h 账单快照增量刷新最小间隔（避免重复拉 /api/log/self）
 SYNC_OPT_CHARGE_WINDOW_S = 2 * 3600.0  # 同步优化前拉取单模型近 2h 实结行供 recent_perf 实时识别劣化渠道
@@ -69,6 +70,10 @@ OFFLINE_SIGNATURES = (
     "未指定供应商",
     "没有活跃候选",
     "订阅池中没有可进入路由的活跃商家",
+    "固定商家冷却中",
+    "冷却中",
+    "channel_cooling",
+    "all channels cooling",
     "channel_disabled",
     "model not found",
     "no upstream",
@@ -658,12 +663,14 @@ def _sync_optimize_model(
     root: Path,
     now: float,
     force_refresh: bool = False,
+    emergency: bool = False,
     rem_state: dict[str, float] | None = None,
     channels_path: Path | None = None,
 ) -> "dict[str, Any]":
-    """单模型即时同步优化：按需单模型增量刷新快照 → 多账号串行 `apply --allow-create --models <m>`。
+    """单模型即时同步优化：按需单模型增量刷新快照 → 多账号串行 `apply --allow-create --demand-window 0 --models <m>`。
 
-    防风暴：同模型 `SYNC_OPT_COOLDOWN_S`（默认 5 分钟）冷却；遇 `apply_busy` 不消耗满冷却。
+    防风暴：常规优化 `SYNC_OPT_COOLDOWN_S`（默认 5 分钟），硬下线/池空/冷却/单供应商突发恢复
+    走 `EMERGENCY_SYNC_OPT_COOLDOWN_S`（20 秒）确保立即可恢复；遇 `apply_busy` 不消耗满冷却。
     """
     model = (model or "").strip()
     if not model:
@@ -697,7 +704,14 @@ def _sync_optimize_model(
     own_state = rem_state is None
     state = read_state(root) if own_state else rem_state
     opt_key = f"sync_opt:{model}"
-    cooldown_s = cooldown_fn()
+    is_emergency = emergency or reason in (
+        "channel_offline_or_pool_empty",
+        "unattributed_error_burst",
+        "single_channel_pool_width_guarded",
+        "single_channel_snapshot_unavailable",
+    )
+    base_cooldown = cooldown_fn()
+    cooldown_s = min(base_cooldown, EMERGENCY_SYNC_OPT_COOLDOWN_S) if is_emergency else base_cooldown
     last_opt = state.get(opt_key, 0.0)
     try:
         from .. import peer_sync as _peer_sync
@@ -730,12 +744,12 @@ def _sync_optimize_model(
             model, root=root, now=now,
         )
 
-    # Step 2：对全部启用且具控制台凭据的账号串行执行单模型 apply（避免 _ApplyLock 冲突）
+    # Step 2：对全部启用且具控制台凭据的账号串行执行单模型 apply（带 --demand-window 0 确保紧急恢复不被需求窗跳过）
     accounts = resolve_accts()
     account_results: dict[str, str] = {}
     any_ok = False
     for acct in accounts:
-        cmd_args = ["apply", "--allow-create", "--models", model]
+        cmd_args = ["apply", "--allow-create", "--demand-window", "0", "--models", model]
         if acct:
             cmd_args += ["--account", acct]
         ok_apply, detail = run_cmd(cmd_args, timeout_s=120)
@@ -769,7 +783,7 @@ def _sync_optimize_model(
 
 
 def _evict_channel_from_pool(model: str) -> tuple[bool, str]:
-    """触发单模型刷新 + 多账号 `a6api_route_pin.py apply --allow-create` 立即替换异常渠道。"""
+    """触发单模型刷新 + 多账号 `a6api_route_pin.py apply --allow-create --demand-window 0` 立即替换异常渠道。"""
     run_cmd = _facade_attr("_run_route_pin_cmd", _run_route_pin_cmd)
     resolve_accts = _facade_attr("_resolve_apply_accounts", _resolve_apply_accounts)
     ref_ok, _ = run_cmd(["refresh-channels", "--models", model], timeout_s=75)
@@ -777,7 +791,7 @@ def _evict_channel_from_pool(model: str) -> tuple[bool, str]:
     any_ok = False
     details: list[str] = []
     for acct in accounts:
-        cmd_args = ["apply", "--allow-create", "--models", model]
+        cmd_args = ["apply", "--allow-create", "--demand-window", "0", "--models", model]
         if acct:
             cmd_args += ["--account", acct]
         ok, msg = run_cmd(cmd_args, timeout_s=120)

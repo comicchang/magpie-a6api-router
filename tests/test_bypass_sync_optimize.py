@@ -54,8 +54,8 @@ def test_offline_single_hit_triggers_immediate_sync_optimize(tmp_path: Path, mon
     assert rem["sync_optimize"]["ok"] is True
     assert calls == [
         ["refresh-channels", "--models", "glm-5.4"],
-        ["apply", "--allow-create", "--models", "glm-5.4", "--account", "default"],
-        ["apply", "--allow-create", "--models", "glm-5.4", "--account", "comicchang"],
+        ["apply", "--allow-create", "--demand-window", "0", "--models", "glm-5.4", "--account", "default"],
+        ["apply", "--allow-create", "--demand-window", "0", "--models", "glm-5.4", "--account", "comicchang"],
     ]
     assert 5887 in ch_health.load_unavailable_channels("glm-5.4", path=unavail, now=now)
 
@@ -184,8 +184,51 @@ def test_realtime_slow_and_cache_drop_alerts_attribute_and_evict(tmp_path: Path,
     assert r_cache["remediation"]["sync_optimize"]["ok"] is True
     assert calls == [
         ["refresh-channels", "--models", "glm-5.4"],
-        ["apply", "--allow-create", "--models", "glm-5.4", "--account", "default"],
+        ["apply", "--allow-create", "--demand-window", "0", "--models", "glm-5.4", "--account", "default"],
     ]
+
+
+def test_single_supplier_cooling_offline_bypasses_5min_cooldown_and_recovers_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单供应商精简池遇「固定商家冷却中」：即使距上次优化仅 30 秒（<5min 常规冷却），也走 20s 紧急恢复并允许移出故障渠。"""
+    calls: list[list[str]] = []
+    monkeypatch.delenv("MAGPIE_A6_ROUTE_APPLY", raising=False)
+    monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default"])
+    monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (calls.append(list(args)), (True, "ok"))[1])
+    monkeypatch.setattr(ra, "_resolve_batch", lambda rids: ({rids[0]: {"channel_id": 6139, "model_name": "glm-5.4", "type": 5}}, None))
+
+    now = 1_780_050_000.0
+    unavail = tmp_path / "unavailable.json"
+    channels = tmp_path / "channels.json"
+    channels.write_text(json.dumps([
+        {"model_name": "glm-5.4", "channel_id": 6139, "listing_availability": 1, "success_rate_24h": 9800, "recent_success_rate": 9800, "sample_count": 100, "observed_at": now},
+        {"model_name": "glm-5.4", "channel_id": 7986, "listing_availability": 1, "success_rate_24h": 9800, "recent_success_rate": 9800, "sample_count": 100, "observed_at": now},
+    ]), encoding="utf-8")
+    # 模拟 30 秒前刚做过常规优化（<300s 常规冷却，但 >20s 紧急恢复防抖）
+    ra._write_remediation_state(tmp_path, {"sync_opt:glm-5.4": now - 30.0}, now=now)
+
+    alert = {
+        "alert_id": "a-cooling-1",
+        "ts": _iso(now - 1),
+        "station": "a6api",
+        "provider": "a6api",
+        "model": "glm-5.4",
+        "status": 503,
+        "reason": "channel_offline",
+        "detail": "固定商家冷却中，本次不会请求上游",
+        "request_id": "req-cool-1",
+    }
+    row = ra.investigate(
+        alert, state_dir=tmp_path, wait_s=0, balance=False,
+        unavailable_path=unavail, channels_path=channels, now=now,
+    )
+    rem = row["remediation"]
+    assert rem["action"] == "offline_sync_optimized"
+    assert rem["blacklisted"] is True
+    assert rem["sync_optimize"]["ok"] is True
+    assert 6139 in ch_health.load_unavailable_channels("glm-5.4", path=unavail, now=now)
+    assert any("--demand-window" in c and "0" in c for c in calls)
 
 
 def test_passive_scan_detects_slow_cache_drop_and_price_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -357,7 +357,8 @@ def _evaluate_burst_remediation(
 
     rem_state = read_state(root)
 
-    # 分支 0：硬下线 / 订阅池无活跃候选 → 宽度=2 零冗余场景，单次命中立即触发同步优化
+    # 分支 0：硬下线 / 订阅池无活跃候选 / 固定商家冷却中 → 单供应商精简池零冗余场景，
+    # 单次命中立即临时封禁故障渠道（只要快照仍有 ≥1 条健康替代即放行，不卡 min_width=2）+ 秒级紧急换池。
     if _is_offline_or_pool_empty_alert(alert, classification):
         bad_cid = (
             _valid_channel_id(attribution.get("channel_id"))
@@ -371,6 +372,13 @@ def _evaluate_burst_remediation(
             can_bl, _bl_guard = can_bl_fn(
                 model, bad_cid, channels_path=channels_path, unavailable_path=unavailable_path, now=now,
             )
+            if not can_bl and _bl_guard == "min_pool_width_reached":
+                # 确认是硬下线/池空时，只要移出后仍保留 ≥1 条可用候选即允许立即临时拉黑换路（5 分钟档自动恢复）
+                elig_now = eligible_fn(
+                    model, channels_path=channels_path, include_peer_measured=(unavailable_path is None), now=now,
+                )
+                if len(set(elig_now) - {bad_cid}) >= 1:
+                    can_bl = True
             if can_bl:
                 try:
                     from .. import a6api_pool_ops_channel_health as _ch_health

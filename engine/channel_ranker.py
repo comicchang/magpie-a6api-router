@@ -1025,10 +1025,10 @@ def _measured_missing_rate(row: Mapping[str, Any]) -> float:
     value = float(raw)
     return value if math.isfinite(value) and 0.0 < value <= 1.0 else 0.0
 DEFAULT_NEAR_RATIO = 1.05    # 近分扩展带容差（供显式传 capacity 时使用）
-DEFAULT_CLIFF_RATIO = 1.30   # 相邻代差：后一名 ≥ 前一名 ×130% 在此截断（优秀候选不足时允许缩至 2）
+DEFAULT_CLIFF_RATIO = 1.30   # 相邻代差：后一名 ≥ 前一名 ×130% 在此截断（大价差允许缩至 1 供应商）
 DEFAULT_MAX_SPREAD = 1.35    # 相对常态基线的累计倍率上限（收紧至 1.35×，拒绝拉进偏贵/低效渠道）
 DEFAULT_PROMO_GAP = 10.0     # 极端促销价断层（如 1 micro）：保留红利同时锚定常态档
-DEFAULT_BACKUP_MAX_RATIO = 1.60 # 头名孤立低价时的常态备援档上限（≤1.60× 纳入防单点，严拒 2×+ 高价粘滞）
+DEFAULT_BACKUP_MAX_RATIO = 1.30 # 头名孤立低价时的备援上限（>1.30× 宁可缩至单供应商池，异常由旁路秒级恢复）
 DEFAULT_MAX_PER_SUPPLIER = 2 # 全池软供应商上限（仅当存在 ≥2 个不同供应商时生效，防单上游克隆击穿容灾）
 DEFAULT_REPLACE_GAIN = 0.10  # 替换容差：新候选须优于待替换成员 10%
 
@@ -1588,48 +1588,31 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
         return PoolSelection((ordered[0].channel_id,), None, (),
                              ("候选不足:1", "单成员降级"))
 
-    def _eff_within(cand: RankedCandidate, base_eff: float | None, limit: float) -> bool:
-        if base_eff is None or base_eff <= 0 or cand.eff_cost is None:
-            return True
-        return cand.eff_cost <= base_eff * limit * (1.0 + 1e-12)
-
     anchor_idx = _normal_anchor_index(ordered, promo_gap=promo_gap)
     anchor_score = ordered[anchor_idx].score
-    anchor_eff = ordered[anchor_idx].eff_cost
     quality: list[RankedCandidate] = list(ordered[:anchor_idx + 1])
     prev_score = anchor_score
     for idx in range(anchor_idx + 1, total):
         cand = ordered[idx]
-        # 硬价格护栏：即使尚未凑满 target_min，也绝不把有效成本或分数超过 backup_max_ratio 的高价渠拉进主池。
+        # 统一综合分单轴收敛：价差过大（综合分超 backup_max_ratio）直接截断，允许缩至单供应商池。
         if anchor_score > 0 and cand.score > anchor_score * backup_max_ratio * (1.0 + 1e-12):
             break
-        if not _eff_within(cand, anchor_eff, backup_max_ratio):
-            continue
         if len(quality) >= target_min:
             if prev_score > 0 and cand.score > prev_score * cliff_ratio * (1.0 + 1e-12):
                 break
             if anchor_score > 0 and cand.score > anchor_score * max_spread * (1.0 + 1e-12):
                 break
-            if not _eff_within(cand, anchor_eff, max_spread):
-                continue
         quality.append(cand)
         prev_score = cand.score
 
-    # 头名孤立防单点（受控价差备援）：
-    # 仅当次名在 score 与 eff_cost 双轴上均 ≤ backup_max_ratio（默认 1.60×）时纳入防单点；
-    # 超出价差上限宁可保留健康单成员低价池（允许短时中断，绝不拉入 2×+ 高价渠粘滞烧账单）。
+    # 头名孤立备援：仅当次名综合分在 backup_max_ratio（默认 1.30×）内时纳入；
+    # 价差过大时保持单供应商精简池（由旁路异常秒级恢复兜底，不拉入高价渠）。
     if len(quality) == 1 and total >= 2:
         head_score = quality[0].score
-        head_eff = quality[0].eff_cost
         second = ordered[1]
-        if (
-            head_score > 0
-            and second.score <= head_score * backup_max_ratio * (1.0 + 1e-12)
-            and _eff_within(second, head_eff, backup_max_ratio)
-        ):
+        if head_score > 0 and second.score <= head_score * backup_max_ratio * (1.0 + 1e-12):
             quality.append(second)
             backup_anchor = second.score
-            backup_eff = second.eff_cost
             prev_score = second.score
             for idx in range(2, total):
                 cand = ordered[idx]
@@ -1637,18 +1620,12 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
                     break
                 if backup_anchor > 0 and cand.score > backup_anchor * max_spread * (1.0 + 1e-12):
                     break
-                if not _eff_within(cand, backup_eff, max_spread):
-                    continue
-                if not _eff_within(cand, head_eff, backup_max_ratio):
-                    continue
                 quality.append(cand)
                 prev_score = cand.score
-    # 池底补位（受价格硬顶约束）：仅从同时满足 score 与 eff_cost ≤ backup_max_ratio 的合格候选中
-    # 补足至 POOL_MIN_KEEP；若其余候选全超价差硬顶，保持单成员低价池（不设 degraded 阻删，确保高价旧成员被立刻出清）。
+    # 池底补位：仅从综合分 ≤ backup_max_ratio 的同档候选中补足；无同档候选时保留单成员精简池（不标 degraded）。
     degradations: tuple[str, ...] = ()
     if len(quality) < POOL_MIN_KEEP and total >= POOL_MIN_KEEP:
         head_score = quality[0].score
-        head_eff = quality[0].eff_cost
         quality_ids = {c.channel_id for c in quality}
         for cand in ordered:
             if len(quality) >= POOL_MIN_KEEP:
@@ -1656,8 +1633,6 @@ def select_pool(ranked: Iterable[RankedCandidate], *,
             if cand.channel_id in quality_ids:
                 continue
             if head_score > 0 and cand.score > head_score * backup_max_ratio * (1.0 + 1e-12):
-                continue
-            if not _eff_within(cand, head_eff, backup_max_ratio):
                 continue
             quality.append(cand)
             quality_ids.add(cand.channel_id)

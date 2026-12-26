@@ -816,17 +816,17 @@ def market_releases(rows: Iterable[Mapping[str, Any]], model: str,
 # `channel_ranker.rank_candidates` 的 S = D/R × L_ttft × L_tps 用这两个函数算乘数；
 # 它们**只**是 S 的有界微调因子，真正极端病态慢渠道由 `pathological_ttft`/`body_slow` 独立剔除。
 # 无证据一律取 1（unknown：没有证据不等于慢，也不罚）。
-TTFT_FACTOR_CAP = 1.35      # 慢首字惩罚上限（最多 +35%，防止 2×+ 高价渠靠快首字反超低价渠）
+TTFT_FACTOR_CAP = 1.30      # 慢首字惩罚上限（最多 +30%，同价档优中选快，绝不压过价格主权重）
 TTFT_FAST_FLOOR = 0.95      # 快首字奖励下限（最多 5% 加分）
-TTFT_SOFT_MAX_MS = 20_000.0 # 正常响应宽容带上限（≤20s 且 ≤2.0×中位按温和 0.20 幂次，兼容深度推理与长上下文）
+TTFT_SOFT_MAX_MS = 20_000.0 # 正常响应宽容带上限（≤20s 且 ≤2.0×中位按温和 0.15 幂次，兼容深度推理与长上下文）
 TTFT_SOFT_RATIO_MAX = 2.0
-TTFT_SOFT_EXPONENT = 0.20
-TTFT_SLOW_EXPONENT = 0.55   # 超出宽容带后平滑缓升至上限 1.35×
+TTFT_SOFT_EXPONENT = 0.15
+TTFT_SLOW_EXPONENT = 0.35   # 超出宽容带后平滑缓升至上限 1.30×
 TTFT_FAST_EXPONENT = 0.10
-TPS_FACTOR_CAP = 1.30       # 低吞吐相对惩罚上限（次线性封顶 1.30×，18 tps 便宜渠不被 190 tps 2.5× 贵渠反杀）
-TPS_ABS_LOW_CAP = 1.45      # 绝对低吞吐（<10 tps）上限
+TPS_FACTOR_CAP = 1.25       # 低吞吐相对惩罚上限（次线性封顶 1.25×，18 tps 便宜渠不被 190 tps 高价渠反杀）
+TPS_ABS_LOW_CAP = 1.40      # 绝对低吞吐（<10 tps）上限
 TPS_LOW_ABS_THRESHOLD = 10.0
-TPS_SLOW_EXPONENT = 0.25    # 低于中位改用次线性幂次 (med/v)^0.25，避免线性放大把速度权重盖过价格
+TPS_SLOW_EXPONENT = 0.20    # 低于中位改用次线性幂次 (med/v)^0.20，避免速度权重盖过价格
 TPS_FAST_FLOOR = 0.95       # 高吞吐奖励下限（最多 5% 加分）
 TPS_FAST_EXPONENT = 0.10
 
