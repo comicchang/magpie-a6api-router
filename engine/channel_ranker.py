@@ -129,6 +129,21 @@ NEGATED_PROMPT_INJECT = (
 IDENTITY_FAILURES = {"model_not_found", "upstream_malformed_stream_frame"}
 HARD_FAILURES = {"model_not_found", "invalid_api_key", "insufficient_quota",
                  "channel_disabled", "authentication_error"}
+# 平台显式标注的蒸馏/注入/钓鱼标签（如 9key tags/smart_routing_labels 含 "distill"）：
+# 实测会向短提示注入 10k+ token 上游系统提示词并扭曲回答，直接剔除候选面。
+DISALLOWED_CHANNEL_TAGS = frozenset({"distill", "bait", "fake", "inject", "prompt_inject"})
+
+
+def _disallowed_channel_tag(row: Mapping[str, Any]) -> str | None:
+    for field in ("tags", "smart_routing_labels"):
+        raw = row.get(field)
+        if not isinstance(raw, (list, tuple, set)):
+            continue
+        for item in raw:
+            tag = str(item or "").strip().lower()
+            if tag in DISALLOWED_CHANNEL_TAGS:
+                return tag
+    return None
 # Round-3 rulings (2026-11-11 consensus): N1 cost-dominance guardrail promotes the
 # cheapest success-adjusted EC channel when the score leader costs more than this
 # ratio times it (cost first); N2 caps the stability pillar for unrecovered failures
@@ -1301,6 +1316,9 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
             reasons.append("prompt_injected_description")
         if bait_description(row.get("description")):
             reasons.append("bait_or_cross_model_description")
+        bad_tag = _disallowed_channel_tag(row)
+        if bad_tag:
+            reasons.append(f"disallowed_tag:{bad_tag}")
         failure = str(row.get("last_failure_code") or "")
         unresolved = bool(failure) and ((row.get("last_failure_at") or 0)
                                         >= (row.get("last_success_at") or 0))

@@ -319,6 +319,9 @@ _ALL_STAGES: tuple[dict, ...] = (
     # 独立部署无此脚本时由 STAGES 自动裁剪；运行期若脚本缺失或 MAGPIE_EPHEMERA_GC=0/false/no/off 亦优雅跳过，不降级整体状态。
     {"name": "ephemera-gc", "script": "scripts/cleanup.py",
      "args": ["--ephemera-only"], "interval_s": 86400, "timeout_s": 300},
+    # 跨站（A6API vs 9key）每小时只读比价与余额/连胜快照（写入 0600 缓存 cross-station-rank.json，不改 git 模板）：
+    {"name": "cross-station-groups", "script": "scripts/cross_station_groups.py",
+     "args": ["--json"], "interval_s": 3600, "timeout_s": 180},
 )
 # 独立仓库模式自动裁剪宿主专属脚本（pricing-drift / skills-refresh / station-models / pool-price-sentinel / ephemera-gc），
 # 宿主模式（脚本在位）保持全量阶段。

@@ -349,3 +349,29 @@ def test_cross_station_ranker_tiers_telemetry_gate_and_hysteresis() -> None:
     updated, changes = cross_station_ranker.apply_group_plans_to_providers_doc(doc, [plan_r2])
     assert len(changes) == 1
     assert updated["groups"][0]["members"] == list(plan_r2.planned_members)
+
+
+def test_distill_tag_is_rejected_by_channel_ranker() -> None:
+    now_ts = 1798622000.0
+    distill_row = a8key_adapter.normalize_market_row(
+        {
+            **_make_market_row(cid=5699, lid=18051, sid=2505, in_micros=9800, out_micros=49000, cr_micros=490, hit_bps=8980),
+            "tags": ["distill"],
+            "smart_routing_labels": ["cheap", "distill", "stable"],
+        },
+        observed_at=now_ts,
+    )
+    clean_row = a8key_adapter.normalize_market_row(
+        {
+            **_make_market_row(cid=5698, lid=20086, sid=2504, in_micros=10000, out_micros=50000, cr_micros=500, hit_bps=8810),
+            "tags": ["pro"],
+            "smart_routing_labels": ["cheap", "stable"],
+        },
+        observed_at=now_ts,
+    )
+    sc = cross_station_ranker.evaluate_station_rows(
+        "9key", [distill_row, clean_row], "gpt-6.2-sol", fx_cny_per_usd=6.75, now_ts=now_ts, clear_a6_id_lists=True
+    )
+    assert sc.eligible_count == 1
+    assert sc.top_channel_ids == (5698,)
+    assert sc.narrow_pool_target == (5698,)
