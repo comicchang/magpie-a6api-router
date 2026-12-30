@@ -6,7 +6,7 @@
   "main": "index.mjs",
   "engines": {
     "node": ">=20.0.0",
-    "python": ">=3.10"
+    "python": ">=3.9"
   },
   "scripts": {
     "test": "bun test index.test.mjs page/usage-panel-logic.test.mjs",

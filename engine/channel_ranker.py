@@ -1215,6 +1215,8 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
                     recent_multipliers: Mapping[int, float] | None = None,
                     shrink_cache: bool = True,
                     peak_profile: Mapping[str, Any] | None = None,
+                    short_context_channels: Mapping[str, frozenset[int]] | None = None,
+                    prompt_injected_channels: Mapping[str, frozenset[int]] | None = None,
                     ) -> list[RankedCandidate]:
     """单模型的市场行 → 统一综合分排序（纯函数，零网络）。
 
@@ -1260,8 +1262,16 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]], *,
     median_ttft = stats.get("median_ms")
     median_tps = stats.get("tps_median")
     tps_reliable = stats.get("tps_reliable") is True
-    excluded = short_context_excluded(model)
-    injected = prompt_injected_excluded(model)
+    excluded = (
+        short_context_channels.get(str(model), frozenset())
+        if short_context_channels is not None
+        else short_context_excluded(model)
+    )
+    injected = (
+        prompt_injected_channels.get(str(model), frozenset())
+        if prompt_injected_channels is not None
+        else prompt_injected_excluded(model)
+    )
     workload = Workload()
     has_now = (now is not None and not isinstance(now, bool)
                and isinstance(now, (int, float)) and math.isfinite(float(now)))

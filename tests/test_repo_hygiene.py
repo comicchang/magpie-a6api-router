@@ -57,6 +57,7 @@ _HOME_PREFIX = "/" + "home/"
 
 SECRET_AND_PRIVATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("api_key", re.compile(r"sk-[A-Za-z0-9_-]{20,}")),
+    ("a8key_console_token", re.compile(r"uat_[A-Za-z0-9_-]{20,}")),
     ("github_token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}")),
     ("aws_key", re.compile(r"AKIA[0-9A-Z]{16}")),
     ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
