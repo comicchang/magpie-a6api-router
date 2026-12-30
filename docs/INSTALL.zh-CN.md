@@ -34,7 +34,7 @@ Magpie 是独立产品，请先从它自己的发布渠道安装并完成首次�
 |---|---|
 | macOS | 当前只在 macOS 开发与验证。 |
 | Magpie | 已安装并登录；`magpie` 命令在 `PATH` 中。 |
-| Python | 3.10+；`python3 --version` 可用。非默认解释器用 `MAGPIE_PYTHON` 指定。 |
+| Python | 3.9+；`python3 --version` 可用。非默认解释器用 `MAGPIE_PYTHON` 指定。 |
 | Node.js | 20+，插件宿主需要。Bun 只用于跑测试。 |
 | A6API 账号 | 推理 key（`sk-...`）和控制台凭据（Bearer key，或 session cookie + UID）。 |
 

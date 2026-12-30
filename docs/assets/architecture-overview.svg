@@ -132,7 +132,7 @@
   <!-- Footer Strip -->
   <rect x="48" y="550" width="1104" height="46" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
   <circle cx="76" cy="573" r="4" fill="#34d399"/>
-  <text x="90" y="577" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Pure stdlib Python 3.10+ (_yaml_compat / _toml_compat)</text>
+  <text x="90" y="577" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Pure stdlib Python 3.9+ (_yaml_compat / _toml_compat)</text>
 
   <circle cx="516" cy="573" r="4" fill="#38bdf8"/>
   <text x="530" y="577" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Atomic 0600 local state &amp; secret scrubbing</text>

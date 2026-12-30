@@ -112,8 +112,8 @@ def test_route_pin_write_gate_peer_retry_after_scoped_and_emergency_safe(
     ok_emg, _ = rp.write_gate(model, now=now + 10, emergency=True, account_id="default")
     assert ok_emg is True
 
-    # 另一账号 comicchang 严格隔离，不受 default 的 429 影响
-    ok_other, _ = rp.write_gate(model, now=now + 10, account_id="comicchang")
+    # 另一账号 secondary 严格隔离，不受 default 的 429 影响
+    ok_other, _ = rp.write_gate(model, now=now + 10, account_id="secondary")
     assert ok_other is True
 
     # 常规 ok 写成功（无历史 retry_after）不刷分片；解除后清除退避
@@ -327,7 +327,7 @@ def test_peer_recent_apply_scoped_and_ignores_zero_write_observations(
     assert prices[model]["members"] == [5243, 5244]
     assert prices[model]["median_ratio"] == pytest.approx(0.006)
 
-    # Host A 真实写入 default 后，仅 default 命中 5min 防抖，comicchang 不受影响
+    # Host A 真实写入 default 后，仅 default 命中 5min 防抖，secondary 不受影响
     monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "host-a")
     ps.publish_pool_meta(
         {model: {"members": [5243, 5244], "last_applied_at": now + 20, "decision": "drift"}},
@@ -337,7 +337,7 @@ def test_peer_recent_apply_scoped_and_ignores_zero_write_observations(
     monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "host-b")
     hit_def = ps.peer_recent_apply(model, account_id="default", now=now + 40)
     assert hit_def is not None and hit_def["host"] == "host-a"
-    assert ps.peer_recent_apply(model, account_id="comicchang", now=now + 40) is None
+    assert ps.peer_recent_apply(model, account_id="secondary", now=now + 40) is None
 
     # 业务字段不变时重复 publish_pool_meta 必须零写盘（防 observed_at 抖动）
     monkeypatch.setenv("MAGPIE_A6_PEER_HOST", "host-a")

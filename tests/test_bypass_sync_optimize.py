@@ -29,7 +29,7 @@ def test_offline_single_hit_triggers_immediate_sync_optimize(tmp_path: Path, mon
     """宽度=2 精简池：单次渠道下线 / 池无活跃候选即立即刷新该模型快照并跨账号 apply。"""
     calls: list[list[str]] = []
     monkeypatch.delenv("MAGPIE_A6_ROUTE_APPLY", raising=False)
-    monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default", "comicchang"])
+    monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default", "secondary"])
     monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (calls.append(list(args)), (True, "ok"))[1])
     monkeypatch.setattr(ra, "_resolve_batch", lambda rids: ({rids[0]: {"channel_id": 5887, "model_name": "glm-5.4", "type": 5}}, None))
 
@@ -55,7 +55,7 @@ def test_offline_single_hit_triggers_immediate_sync_optimize(tmp_path: Path, mon
     assert calls == [
         ["refresh-channels", "--models", "glm-5.4"],
         ["apply", "--allow-create", "--demand-window", "0", "--models", "glm-5.4", "--account", "default"],
-        ["apply", "--allow-create", "--demand-window", "0", "--models", "glm-5.4", "--account", "comicchang"],
+        ["apply", "--allow-create", "--demand-window", "0", "--models", "glm-5.4", "--account", "secondary"],
     ]
     assert 5887 in ch_health.load_unavailable_channels("glm-5.4", path=unavail, now=now)
 
@@ -64,7 +64,7 @@ def test_width2_two_errors_single_and_multi_channel(tmp_path: Path, monkeypatch:
     """2 次报错即触发处置：单渠道拉黑+换池；多渠道不拉黑但仍同步优化；冷却期内防风暴。"""
     calls: list[list[str]] = []
     monkeypatch.delenv("MAGPIE_A6_ROUTE_APPLY", raising=False)
-    monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default", "comicchang"])
+    monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default", "secondary"])
     monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (calls.append(list(args)), (True, "ok"))[1])
     monkeypatch.setattr(ra, "_notify_telegram_burst", lambda **kw: True)
     monkeypatch.setattr(ra, "_notify_multi_channel", lambda *a, **kw: True)

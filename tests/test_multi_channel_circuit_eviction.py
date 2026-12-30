@@ -37,7 +37,7 @@ def test_multi_channel_burst_evicts_tripped_channels_and_spares_subthreshold(
 
     calls: list[list[str]] = []
     monkeypatch.delenv("MAGPIE_A6_ROUTE_APPLY", raising=False)
-    monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default", "comicchang"])
+    monkeypatch.setattr(ra, "_resolve_apply_accounts", lambda: ["default", "secondary"])
     monkeypatch.setattr(ra, "_run_route_pin_cmd", lambda args, timeout_s=90: (calls.append(list(args)), (True, "ok"))[1])
     monkeypatch.setattr(ra, "_notify_telegram_burst", lambda **kw: True)
     monkeypatch.setattr(ra, "_notify_multi_channel", lambda *a, **kw: True)

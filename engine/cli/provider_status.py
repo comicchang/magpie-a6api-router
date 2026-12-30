@@ -205,17 +205,84 @@ def _token_items(payload: object) -> list:
     return []
 
 
+def _collect_a8key_console(station_id: str, token: str, fetcher=None) -> dict:
+    """a8key（9key.cc 等）控制台只读档：`/api/user/self`（USD micros，1 USD = 1e6）+ `/api/console/tokens`。"""
+    out: dict = {"status": "ok"}
+    try:
+        status, data = fetch_console_json(station_id, "/api/user/self", token, fetcher)
+    except Exception as e:  # noqa: BLE001 — 单站网络故障不击穿整次 CLI
+        out["status"] = "error"
+        out["error"] = f"/api/user/self -> network {type(e).__name__}: {str(e)[:80]}"
+        return out
+    out["self_status"] = status
+    if status != 200 or not isinstance(data, dict) or data.get("success") is not True:
+        msg = data.get("message") if isinstance(data, dict) else ""
+        out["status"] = "error"
+        out["error"] = f"/api/user/self -> {status}" + (f": {str(msg)[:120]}" if msg else "")
+        return out
+    payload = data.get("data")
+    if not isinstance(payload, dict):
+        out["status"] = "error"
+        out["error"] = "/api/user/self -> missing data object"
+        return out
+    balance = _opt_number(payload.get("balance"))
+    if balance is None:
+        out["status"] = "error"
+        out["error"] = "/api/user/self -> missing numeric balance"
+        return out
+    used_amount = _opt_number(payload.get("used_amount"))
+    self_d: dict[str, float] = {"quota": balance}
+    if used_amount is not None:
+        self_d["used_quota"] = used_amount
+    out["self"] = self_d
+    out["quota_per_unit"] = 1_000_000.0
+    out["quota_per_unit_estimated"] = False
+    out["balance_usd"] = round(balance / 1_000_000.0, 6)
+    if used_amount is not None:
+        out["used_usd"] = round(used_amount / 1_000_000.0, 6)
+    # 令牌列表仅作辅助元数据（免费/付费数量与状态），失败不覆盖已取得的余额读数。
+    try:
+        t_status, t_data = fetch_console_json(station_id, "/api/console/tokens?page=1&page_size=50", token, fetcher)
+        out["tokens_status"] = t_status
+        if t_status == 200 and isinstance(t_data, dict) and t_data.get("success") is True:
+            raw_items = _token_items(t_data)
+            safe_keys = ("name", "kind", "status", "used_amount", "remain_quota")
+            out["tokens"] = [
+                {k: it[k] for k in safe_keys if k in it}
+                for it in raw_items
+                if isinstance(it, dict)
+            ]
+            free_items = [
+                it for it in raw_items
+                if isinstance(it, dict) and str(it.get("kind") or "").strip().lower() == "free"
+            ]
+            out["free_tokens_total"] = len(free_items)
+            out["free_tokens_active"] = sum(
+                1 for it in free_items
+                if not isinstance(it.get("status"), bool) and it.get("status") == 1
+            )
+        else:
+            msg = t_data.get("message") if isinstance(t_data, dict) else ""
+            out["tokens_error"] = f"/api/console/tokens -> {t_status}" + (f": {str(msg)[:120]}" if msg else "")
+    except Exception as e:  # noqa: BLE001 — 辅助读数降级标注，不吞余额
+        out["tokens_error"] = f"/api/console/tokens -> network {type(e).__name__}: {str(e)[:80]}"
+    return out
+
+
 def collect_console(station_id: str, token: str | None, fetcher=None) -> dict:
     """console 认证档（可选）：/api/user/self（quota/used_quota/request_count）+
     /api/token/（逐 token remain_quota/used_quota/daily_quota/group）。
     token 只进请求头（共享层保证），绝不进返回值。"""
     if not token:
         return {"status": NO_TOKEN}
-    if STATIONS[station_id].family == "sub2api":
+    family = STATIONS[station_id].family
+    if family == "sub2api":
         return {
             "status": CONSOLE_REQUIRED,
             "note": "Sub2API trpc 面无 New-API /api/*；auth_user.balance 在浏览器 localStorage",
         }
+    if family == "a8key":
+        return _collect_a8key_console(station_id, token, fetcher)
     out: dict = {"status": "ok"}
     try:
         status, data = fetch_console_json(station_id, "/api/user/self", token, fetcher)
@@ -1020,6 +1087,14 @@ def _fmt_num(v: float) -> str:
 def console_cell(console: dict) -> str:
     st = console.get("status")
     if st == "ok":
+        if console.get("quota_per_unit") == 1_000_000.0 and console.get("balance_usd") is not None:
+            bal = float(console["balance_usd"])
+            used = console.get("used_usd")
+            used_part = f",used=${float(used):.4f}" if isinstance(used, (int, float)) else ""
+            free_part = ""
+            if isinstance(console.get("free_tokens_total"), int):
+                free_part = f" free={console.get('free_tokens_active', 0)}/{console['free_tokens_total']}"
+            return f"balance=${bal:.4f}{used_part} tokens={len(console.get('tokens', []))}{free_part}"
         self_d = console.get("self") or {}
         parts = ",".join(
             f"{k}={self_d.get(k, '—')}" for k in ("quota", "used_quota", "request_count")

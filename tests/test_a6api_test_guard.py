@@ -30,7 +30,7 @@ def _state(*, reason="http_403_prededuct", fail_count=3, cooldown_until=0, statu
                 "status": status, "reason": reason, "cooldown_until": cooldown_until,
                 "fail_count": fail_count, "last_balance_usd": 0.0,
             },
-            "comicchang": {
+            "secondary": {
                 "status": "healthy", "reason": "", "cooldown_until": 0,
                 "fail_count": 0, "last_balance_usd": 3.5016,
             },
@@ -40,18 +40,18 @@ def _state(*, reason="http_403_prededuct", fail_count=3, cooldown_until=0, statu
 
 
 def _two_account_env(monkeypatch) -> None:
-    monkeypatch.setenv("A6API_ACCOUNTS", "default,comicchang")
+    monkeypatch.setenv("A6API_ACCOUNTS", "default,secondary")
     monkeypatch.setenv("A6API_ACCOUNT_DEFAULT_MODEL_TOKEN", "sk-test-default-key-0001")
-    monkeypatch.setenv("A6API_ACCOUNT_COMICCHANG_MODEL_TOKEN", "sk-test-comic-key-0002")
+    monkeypatch.setenv("A6API_ACCOUNT_SECONDARY_MODEL_TOKEN", "sk-test-acct2-0002")
     monkeypatch.setenv("A6API_ACCOUNT_DEFAULT_CONSOLE_UID", "1111")
-    monkeypatch.setenv("A6API_ACCOUNT_COMICCHANG_CONSOLE_UID", "2222")
+    monkeypatch.setenv("A6API_ACCOUNT_SECONDARY_CONSOLE_UID", "2222")
 
 
 def _plugin_auth(tmp_path, monkeypatch) -> Path:
     auth = tmp_path / "plugin-auth.json"
     auth.write_text(json.dumps({
         "a6api": {"type": "api", "key": "sk-test-default-key-0001", "consoleUid": "1111"},
-        "a6api#comicchang": {"type": "api", "key": "sk-test-comic-key-0002", "consoleUid": "2222"},
+        "a6api#secondary": {"type": "api", "key": "sk-test-acct2-0002", "consoleUid": "2222"},
     }))
     monkeypatch.setenv("MAGPIE_A6API_PLUGIN_AUTH_FILE", str(auth))
     return auth
@@ -93,11 +93,11 @@ def test_cut_marks_cooldown_and_disables_plugin_slot(tmp_path, monkeypatch) -> N
     assert entry["status"] == "cooldown"
     assert entry["reason"] == "test_guard.http_403_prededuct"
     assert entry["cooldown_until"] == 100 + 300
-    assert st["active_account"] == "comicchang"  # 自动晋升健康备选
+    assert st["active_account"] == "secondary"  # 自动晋升健康备选
     doc = json.loads(auth.read_text())
     assert doc["a6api#default"]["disabled"] is True
     assert "disabled" not in doc["a6api"]
-    assert "disabled" not in doc["a6api#comicchang"]
+    assert "disabled" not in doc["a6api#secondary"]
 
 
 def test_probe_healthy_auto_restores(tmp_path, monkeypatch) -> None:
@@ -180,19 +180,19 @@ def test_resolve_active_account_keeps_rotated_standby_and_failovers_on_depletion
     state_file = tmp_path / "accounts-state.json"
 
     sw = accounts.switch_active_account(
-        "comicchang", state_file=state_file, plugin_auth_path=auth, include_plugin_auth=True, now=100
+        "secondary", state_file=state_file, plugin_auth_path=auth, include_plugin_auth=True, now=100
     )
-    assert sw.account is not None and sw.account.id == "comicchang"
+    assert sw.account is not None and sw.account.id == "secondary"
     assert json.loads(auth.read_text())["a6api#default"]["disabled"] is True
 
     res = accounts.resolve_active_account(
         state_file=state_file, plugin_auth_path=auth, include_plugin_auth=True, now=101
     )
-    assert res.account is not None and res.account.id == "comicchang"
+    assert res.account is not None and res.account.id == "secondary"
     assert res.standby_accounts == ("default",)
 
     # 活跃账号余额归零后，只读解析应 failover 到 default（而非因槽位 disabled 判无备选）
-    accounts.update_account_balance("comicchang", 0.0, state_file=state_file, now=102)
+    accounts.update_account_balance("secondary", 0.0, state_file=state_file, now=102)
     res2 = accounts.resolve_active_account(
         state_file=state_file, plugin_auth_path=auth, include_plugin_auth=True, now=103
     )
@@ -204,7 +204,7 @@ def test_resolve_active_account_keeps_rotated_standby_and_failovers_on_depletion
     res3 = accounts.resolve_active_account(
         state_file=state_file, plugin_auth_path=auth, include_plugin_auth=True, now=104
     )
-    assert res3.account is not None and res3.account.id == "comicchang"
+    assert res3.account is not None and res3.account.id == "secondary"
     assert res3.standby_accounts == ()
 
 
@@ -226,8 +226,8 @@ def test_mark_disabled_respects_explicit_path_uid(tmp_path, monkeypatch) -> None
     monkeypatch.delenv("MAGPIE_A6API_PLUGIN_AUTH_FILE", raising=False)
     auth = tmp_path / "isolated-auth.json"
     auth.write_text(json.dumps({
-        "a6api": {"type": "api", "key": "sk-comic", "consoleUid": "9999"},
-        "a6api#comicchang": {"type": "api", "key": "sk-comic", "consoleUid": "9999"},
+        "a6api": {"type": "api", "key": "sk-acct2", "consoleUid": "9999"},
+        "a6api#secondary": {"type": "api", "key": "sk-acct2", "consoleUid": "9999"},
         "a6api#default": {"type": "api", "key": "sk-def", "consoleUid": "8888"},
     }))
     guard.mark_disabled("default", True, path=auth)
@@ -258,7 +258,7 @@ def test_switch_active_account_rolls_back_when_plugin_auth_rotation_fails(tmp_pa
 
     with pytest.raises(RuntimeError, match="回滚"):
         accounts.switch_active_account(
-            "comicchang", state_file=state_file,
+            "secondary", state_file=state_file,
             plugin_auth_path=missing_auth, include_plugin_auth=True, now=100,
         )
     # 状态面无残留切换：active_account 回到未设置（None）
@@ -271,15 +271,15 @@ def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_p
     _two_account_env(monkeypatch)
     auth = _plugin_auth(tmp_path, monkeypatch)
     state_file = tmp_path / "accounts-state.json"
-    json.dump({"a6api": {"type": "api", "accountId": "comicchang", "key": "sk-comic"},
-              "a6api#comicchang": {"type": "api", "accountId": "comicchang", "key": "sk-comic"},
+    json.dump({"a6api": {"type": "api", "accountId": "secondary", "key": "sk-acct2"},
+              "a6api#secondary": {"type": "api", "accountId": "secondary", "key": "sk-acct2"},
               "a6api#default": {"type": "api", "accountId": "default", "key": "sk-default"}},
              open(auth, "w"))
     sw = accounts.switch_active_account(
-        "comicchang", state_file=state_file, plugin_auth_path=auth,
+        "secondary", state_file=state_file, plugin_auth_path=auth,
         include_plugin_auth=True, now=100,
     )
-    assert sw.account is not None and sw.account.id == "comicchang"
+    assert sw.account is not None and sw.account.id == "secondary"
 
     # 切回 default 时裸槽还原为 default，且移除冗余备份槽 a6api#default（避免 UI 出现双卡片）
     sw_back = accounts.switch_active_account(
@@ -290,7 +290,7 @@ def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_p
     doc_back = json.loads(auth.read_text())
     assert doc_back["a6api"]["key"] == "sk-default"
     assert "a6api#default" not in doc_back
-    assert doc_back["a6api#comicchang"]["disabled"] is True
+    assert doc_back["a6api#secondary"]["disabled"] is True
 
     # 再次幂等切回 default（已无 a6api#default 备份槽）必须成功不抛异常
     sw_back2 = accounts.switch_active_account(
@@ -304,7 +304,7 @@ def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_p
 
     # 裸槽存有未在任何具名槽备份的独立手工凭据时，切回 default 必须 fail-closed 拒绝覆盖
     json.dump({"a6api": {"type": "api", "accountId": "manual-x", "key": "sk-manual-unbacked", "consoleUid": "999"},
-               "a6api#comicchang": {"type": "api", "accountId": "comicchang", "key": "sk-comic", "consoleUid": "200"}},
+               "a6api#secondary": {"type": "api", "accountId": "secondary", "key": "sk-acct2", "consoleUid": "200"}},
               open(auth, "w"))
     default_acct = accounts.A6ApiAccount(
         id="default",
@@ -321,17 +321,17 @@ def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_p
     assert json.loads(auth.read_text())["a6api"]["key"] == "sk-manual-unbacked"
 
     # 同 UID 但裸槽更新了新 key（具名槽仍是旧 key）时，切回 default 亦必须 fail-closed 保护新 key
-    json.dump({"a6api": {"type": "api", "accountId": "comicchang", "key": "sk-comic-newer", "consoleUid": "200"},
-               "a6api#comicchang": {"type": "api", "accountId": "comicchang", "key": "sk-comic-old", "consoleUid": "200"}},
+    json.dump({"a6api": {"type": "api", "accountId": "secondary", "key": "sk-acct2-newer", "consoleUid": "200"},
+               "a6api#secondary": {"type": "api", "accountId": "secondary", "key": "sk-acct2-old", "consoleUid": "200"}},
               open(auth, "w"))
     assert accounts.rotate_bare_auth_slot(
         default_acct, plugin_auth_path=auth, include_plugin_auth=True,
     ) is False
-    assert json.loads(auth.read_text())["a6api"]["key"] == "sk-comic-newer"
+    assert json.loads(auth.read_text())["a6api"]["key"] == "sk-acct2-newer"
 
     # 同 UID 但裸槽带独有 refresh token（具名槽无 refresh）时，切回 default 亦必须 fail-closed 保护且文件字节不变
-    json.dump({"a6api": {"type": "oauth", "accountId": "comicchang", "key": "sk-comic", "refresh": "rf-unique", "consoleUid": "200"},
-               "a6api#comicchang": {"type": "api", "accountId": "comicchang", "key": "sk-comic", "consoleUid": "200"}},
+    json.dump({"a6api": {"type": "oauth", "accountId": "secondary", "key": "sk-acct2", "refresh": "rf-unique", "consoleUid": "200"},
+               "a6api#secondary": {"type": "api", "accountId": "secondary", "key": "sk-acct2", "consoleUid": "200"}},
               open(auth, "w"))
     raw_before_rf = auth.read_bytes()
     assert accounts.rotate_bare_auth_slot(
@@ -340,13 +340,13 @@ def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_p
     assert auth.read_bytes() == raw_before_rf
 
     # a6api#default 存在但 UID 与目标 default 冲突时，切回 default 必须 fail-closed 拒绝跨账号污染裸槽
-    json.dump({"a6api": {"type": "api", "accountId": "comicchang", "key": "sk-comic", "consoleUid": "200"},
+    json.dump({"a6api": {"type": "api", "accountId": "secondary", "key": "sk-acct2", "consoleUid": "200"},
                "a6api#default": {"type": "api", "accountId": "other", "key": "sk-other", "consoleUid": "999"}},
               open(auth, "w"))
     assert accounts.rotate_bare_auth_slot(
         default_acct, plugin_auth_path=auth, include_plugin_auth=True,
     ) is False
-    assert json.loads(auth.read_text())["a6api"]["key"] == "sk-comic"
+    assert json.loads(auth.read_text())["a6api"]["key"] == "sk-acct2"
 
     # _merge_same_id_account 遇到不同 uid/token 时不得跨账号回填 env 字段
     plugin_x = accounts.A6ApiAccount(
@@ -365,7 +365,7 @@ def test_switch_active_account_applies_when_plugin_auth_already_consistent(tmp_p
     before = accounts.load_account_state(state_file)
     with pytest.raises(OSError, match="disk full"):
         accounts.switch_active_account(
-            "comicchang", state_file=state_file, plugin_auth_path=auth,
+            "secondary", state_file=state_file, plugin_auth_path=auth,
             include_plugin_auth=True, now=120,
         )
     assert accounts.load_account_state(state_file) == before
@@ -421,7 +421,7 @@ def test_maintenance_context_peer_console_accounts_under_balanced_strategy(tmp_p
     """balanced 策略下巡检上下文返回健康对端账号以同步维护双池；默认 sticky 下不触碰备用账号。"""
     _two_account_env(monkeypatch)
     monkeypatch.setenv("A6API_ACCOUNT_DEFAULT_CONSOLE_TOKEN", "ct-default-0001")
-    monkeypatch.setenv("A6API_ACCOUNT_COMICCHANG_CONSOLE_TOKEN", "ct-comic-0002")
+    monkeypatch.setenv("A6API_ACCOUNT_SECONDARY_CONSOLE_TOKEN", "ct-acct2-0002")
     monkeypatch.setenv("MAGPIE_A6API_DISABLE_PLUGIN_AUTH", "1")
     monkeypatch.setenv("MAGPIE_WORKSPACE", str(REPO))
     state_file = tmp_path / "accounts-state.json"
@@ -435,13 +435,13 @@ def test_maintenance_context_peer_console_accounts_under_balanced_strategy(tmp_p
     assert ctx_sticky["active_id"] == "default"
     assert ctx_sticky["peer_console_accounts"] == []
 
-    # balanced：返回健康对端 comicchang
+    # balanced：返回健康对端 secondary
     monkeypatch.setenv("A6API_ACCOUNT_BALANCE_STRATEGY", "balanced")
     ctx_bal = maint.resolve_maintenance_context(now_ts=1797400000.0)
     assert ctx_bal["active_id"] == "default"
-    assert ctx_bal["peer_console_accounts"] == ["comicchang"]
+    assert ctx_bal["peer_console_accounts"] == ["secondary"]
 
     # 对端余额耗尽后自动排除出 peer_console_accounts
-    accounts.update_account_balance("comicchang", 0.0, state_file=state_file, now=1797400001.0)
+    accounts.update_account_balance("secondary", 0.0, state_file=state_file, now=1797400001.0)
     ctx_dep = maint.resolve_maintenance_context(now_ts=1797400002.0)
     assert ctx_dep["peer_console_accounts"] == []

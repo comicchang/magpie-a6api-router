@@ -34,7 +34,7 @@ The plugin does not carry inference traffic. Magpie or a relay plugin remains th
 |---|---|
 | macOS | The plugin is developed and tested on macOS. |
 | Magpie | Installed and signed in. The `magpie` CLI must be on `PATH`. |
-| Python | 3.10 or newer. `python3 --version` must work. Set `MAGPIE_PYTHON` if you use a non-default interpreter. |
+| Python | 3.9 or newer. `python3 --version` must work. Set `MAGPIE_PYTHON` if you use a non-default interpreter. |
 | Node.js | 20 or newer for the plugin host. Bun is optional and only used for tests. |
 | A6API account | An inference key (`sk-...`) and one console credential (Bearer key, or session cookie + UID). |
 

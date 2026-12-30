@@ -753,3 +753,95 @@ def test_cli_pagination_normalization_kill_switch_and_invalid_token_short_circui
     with mock.patch.dict("os.environ", {"MAGPIE_A6_ROUTE_APPLY": "1", "A6API_POOL_WRITER_HOST": ""}, clear=False):
         ok, reason = cross_station_groups._is_pool_writer_host()
         assert ok is False and reason == "writer_host_unset"
+
+
+# ---------------------------------------------------------------------------
+# 10. provider_status a8key console probe & snapshot contract
+# ---------------------------------------------------------------------------
+
+
+def test_provider_status_a8key_console_balance_tokens_and_snapshot() -> None:
+    from engine import station_adapters as sa
+    from engine.cli import provider_status as ps
+
+    fake_spec = sa.StationSpec(
+        id="a8test",
+        name="A8Test",
+        family="a8key",
+        api_base="https://api.a8.test",
+        console_base="https://a8.test",
+        key_envs=("A8TEST_API_KEY",),
+        group_source="/api/market/channels/search",
+        price_rule="USD micros",
+        notes="",
+        billing_protocol=sa.BILLING_UNSUPPORTED,
+        billing_note="console only",
+    )
+
+    def fetcher_ok(url: str, headers: dict[str, str]):
+        assert headers["Authorization"] == "Bearer uat_fake_console_tok"
+        if url.endswith("/api/user/self"):
+            return 200, json.dumps({
+                "success": True,
+                "data": {"balance": 2_714_313, "used_amount": 530_000},
+            })
+        if "/api/console/tokens" in url:
+            return 200, json.dumps({
+                "success": True,
+                "data": {
+                    "items": [
+                        {"id": 1, "name": "paid", "kind": "ordinary", "status": 1, "key": "sk-fake-secret"},
+                        {"id": 2, "name": "free-1", "kind": "free", "status": 1, "token": "secret-tok"},
+                        {"id": 3, "name": "free-2", "kind": "free", "status": 0},
+                    ]
+                },
+            })
+        return 404, "{}"
+
+    with mock.patch.dict(ps.STATIONS, {"a8test": fake_spec}, clear=False), \
+         mock.patch.dict(sa.STATIONS, {"a8test": fake_spec}, clear=False):
+        con = ps.collect_console("a8test", "uat_fake_console_tok", fetcher=fetcher_ok)
+        assert con["status"] == "ok"
+        assert con["balance_usd"] == pytest.approx(2.714313)
+        assert con["used_usd"] == pytest.approx(0.53)
+        assert con["quota_per_unit"] == 1_000_000.0
+        assert con["quota_per_unit_estimated"] is False
+        assert con["free_tokens_active"] == 1
+        assert con["free_tokens_total"] == 2
+        assert len(con["tokens"]) == 3
+        serialized = json.dumps(con)
+        assert "sk-fake-secret" not in serialized
+        assert "secret-tok" not in serialized
+        assert "balance=$2.7143,used=$0.5300 tokens=3 free=1/2" == ps.console_cell(con)
+
+        # Full report -> snapshot validation must pass with a8key USD balance
+        report = ps.build_report(["a8test"], None, {"a8test": "uat_fake_console_tok"}, fetcher=fetcher_ok)
+        bal, chg = ps.build_snapshot_stations(report)
+        assert bal["a8test"]["balance_usd"] == pytest.approx(2.714313)
+        ps.validate_snapshot({"schema_version": ps.SNAPSHOT_SCHEMA_VERSION, "stations": bal}, name="balance")
+        ps.validate_snapshot({"schema_version": ps.SNAPSHOT_SCHEMA_VERSION, "stations": chg}, name="charge")
+
+        # Tokens endpoint error must NOT clobber valid balance
+        def fetcher_tok_fail(url: str, headers: dict[str, str]):
+            if url.endswith("/api/user/self"):
+                return 200, json.dumps({"success": True, "data": {"balance": 1_500_000}})
+            return 502, json.dumps({"success": False, "message": "upstream down"})
+
+        con_partial = ps.collect_console("a8test", "uat_fake_console_tok", fetcher=fetcher_tok_fail)
+        assert con_partial["status"] == "ok"
+        assert con_partial["balance_usd"] == pytest.approx(1.5)
+        assert "502" in con_partial["tokens_error"]
+
+        # Fail-closed on success:false and boolean/missing balance
+        for bad_body in (
+            {"success": False, "message": "expired"},
+            {"success": True, "data": {"balance": True}},
+            {"success": True, "data": {}},
+        ):
+            con_bad = ps.collect_console(
+                "a8test",
+                "uat_fake_console_tok",
+                fetcher=lambda _u, _h, b=bad_body: (200, json.dumps(b)),
+            )
+            assert con_bad["status"] == "error"
+            assert "balance_usd" not in con_bad

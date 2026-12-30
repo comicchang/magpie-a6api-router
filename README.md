@@ -74,7 +74,7 @@ The plugin does not proxy inference traffic. Magpie or your relay plugin remains
 
 ## Quick start
 
-Prerequisites: macOS, Magpie installed, Python 3.10+, Node.js 20+ (Bun only for tests).
+Prerequisites: macOS, Magpie installed, Python 3.9+, Node.js 20+ (Bun only for tests).
 
 ```bash
 git clone https://github.com/comicchang/magpie-a6api-router.git
