@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import tempfile
 import time
 import urllib.parse
@@ -21,10 +22,11 @@ from pathlib import Path
 from typing import Any
 
 from .. import a6api_http, a8key_adapter, cross_station_ranker, find_optional_repo_root
-from .._compat import resolve_cache_path
+from .._compat import env_get, resolve_cache_path
 
 DEFAULT_PROVIDERS_REL = Path("profiles/magpie/providers.json")
 STATE_FILENAME = "cross-station-rank.json"
+LOW_BALANCE_ALERT_COOLDOWN_S = 12 * 3600
 
 
 def _http_get_json(url: str, timeout: float = 20.0) -> dict[str, Any]:
@@ -112,6 +114,85 @@ def _resolve_providers_path(explicit: str | None) -> Path | None:
     return None
 
 
+def _is_pool_writer_host() -> tuple[bool, str]:
+    """与 a6api_maintenance 单写主节点口径对齐：A6API_POOL_WRITER_HOST 未设或匹配本机短主机名才放行写面。"""
+    if str(env_get("MAGPIE_A6_ROUTE_APPLY", "DOTAI_A6_ROUTE_APPLY") or "1").strip().lower() in ("0", "false", "no", "off"):
+        return False, "MAGPIE_A6_ROUTE_APPLY=0"
+    want = (os.environ.get("A6API_POOL_WRITER_HOST") or "").strip().lower()
+    if not want:
+        return True, "no_writer_pin"
+    local_full = socket.gethostname().strip().lower()
+    local_short = local_full.split(".", 1)[0]
+    want_short = want.split(".", 1)[0]
+    if local_full == want or local_short == want_short:
+        return True, f"writer_host={local_short}"
+    return False, f"non_writer_host({local_short}!={want_short})"
+
+
+def _resolve_runtime_providers_path() -> Path | None:
+    """定位本机运行态 `providers.json`（只改运行态，不脏 Git 模板）。"""
+    repo = find_optional_repo_root()
+    candidates = [
+        Path.home() / ".config" / "magpie" / "providers.json",
+    ]
+    if repo is not None:
+        candidates.append(repo / "magpie" / "config" / "providers.json")
+    for cand in candidates:
+        try:
+            real = cand.resolve(strict=True)
+            if real.is_file():
+                # 严禁误写仓库模板文件
+                if repo is not None and real == (repo / DEFAULT_PROVIDERS_REL).resolve():
+                    continue
+                return real
+        except OSError:
+            continue
+    return None
+
+
+def _maybe_notify_low_balance(
+    balance_usd: float | None,
+    *,
+    threshold_usd: float,
+    now_ts: float,
+    prev_state: dict[str, Any],
+) -> tuple[bool, int]:
+    """9key 低余额一次性 Telegram 告警（12h 冷却，复用 Topic 1525；未配置 relay 则静默跳过）。"""
+    prev_alert_ts = int(prev_state.get("low_balance_alert_at") or 0)
+    if balance_usd is None or balance_usd >= threshold_usd:
+        return False, prev_alert_ts
+    if prev_alert_ts and (now_ts - prev_alert_ts) < LOW_BALANCE_ALERT_COOLDOWN_S:
+        return False, prev_alert_ts
+    relay_url = (os.environ.get("TELEGRAM_RELAY_URL") or "").strip().rstrip("/")
+    if not relay_url:
+        return False, prev_alert_ts
+    thread_id_raw = (os.environ.get("TELEGRAM_RELAY_THREAD_ID") or "1525").strip()
+    payload: dict[str, Any] = {
+        "text": (
+            f"[9key] 低余额提醒：当前余额 ${balance_usd:.2f} < 阈值 ${threshold_usd:.2f}，"
+            "耗尽后 group/gpt-6.2-sol 将自动回落 A6API。"
+        ),
+    }
+    chat_id = (os.environ.get("TELEGRAM_RELAY_CHAT_ID") or "").strip()
+    if chat_id:
+        payload["chat_id"] = chat_id
+    if thread_id_raw.isdigit():
+        payload["message_thread_id"] = int(thread_id_raw)
+    try:
+        req = urllib.request.Request(
+            f"{relay_url}/v1/send",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": a6api_http.UA},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if 200 <= int(resp.status) < 300:
+                return True, int(now_ts)
+    except Exception:  # noqa: BLE001
+        pass
+    return False, prev_alert_ts
+
+
 def _group_query_model(group: dict[str, Any]) -> str:
     gid = str(group.get("id") or "").strip()
     members = group.get("members") or []
@@ -132,8 +213,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hysteresis", type=float, default=cross_station_ranker.DEFAULT_HYSTERESIS_PCT)
     parser.add_argument("--min-wins", type=int, default=2, help="连续胜出轮次确认门槛（默认 2）")
     parser.add_argument("--state-file", help="连胜与快照落盘路径")
-    parser.add_argument("--sync-9key-pools", action="store_true", help="同步/初始化 9key 站内最优窄池（先加后删 + 读回断言）")
-    parser.add_argument("--apply", action="store_true", help="将变更写回 providers.json（默认只读预览）")
+    parser.add_argument("--sync-9key-pools", action="store_true", help="同步/自愈 9key 站内最优窄池（剔除离线渠道 + 先加后删 + 读回断言）")
+    parser.add_argument("--writer-only", action="store_true", help="仅在 A6API_POOL_WRITER_HOST 且 MAGPIE_A6_ROUTE_APPLY!=0 时执行 9key 站内池写面")
+    parser.add_argument("--apply-runtime-groups", action="store_true", help="将达门槛的 group 换序热写回运行态 providers.json（不脏 Git 模板）")
+    parser.add_argument("--low-balance-usd", type=float, default=cross_station_ranker.DEFAULT_LOW_BALANCE_ALERT_USD, help="9key 低余额告警阈值（USD，默认 0.50）")
+    parser.add_argument("--apply", action="store_true", help="将变更写回模板 providers.json（默认只读预览）")
     parser.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON")
     args = parser.parse_args(argv)
 
@@ -161,11 +245,17 @@ def main(argv: list[str] | None = None) -> int:
     k9_client = a8key_adapter.A8KeyClient(args.a8key_base, console_token=k9_console_tok)
     a6_fx = fetch_a6api_fx(args.a6api_base)
     k9_balance_usd: float | None = None
+    k9_measured_hits: dict[str, float] = {}
     if k9_console_tok:
         try:
             k9_balance_usd = k9_client.fetch_balance().usd
         except Exception:  # noqa: BLE001
             k9_balance_usd = None
+        try:
+            recent_logs, _ = k9_client.fetch_logs(int(now_ts) - 86400, page_size=100, max_pages=5)
+            k9_measured_hits = cross_station_ranker.compute_measured_hits_from_a8key_logs(recent_logs)
+        except Exception:  # noqa: BLE001
+            k9_measured_hits = {}
     try:
         k9_status = k9_client.fetch_status()
         k9_fx = k9_status.payment_fx_cny_per_usd or cross_station_ranker.DEFAULT_FX_CNY_PER_USD
@@ -211,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
                 fx_cny_per_usd=k9_fx,
                 now_ts=now_ts,
                 clear_a6_id_lists=True,
+                measured_hit=k9_measured_hits.get(model.lower()),
                 balance_usd=k9_balance_usd,
             ),
         }
@@ -236,11 +327,22 @@ def main(argv: list[str] | None = None) -> int:
                 "updated_at": int(now_ts),
             }
 
+    low_bal_sent, low_bal_at = _maybe_notify_low_balance(
+        k9_balance_usd,
+        threshold_usd=args.low_balance_usd,
+        now_ts=now_ts,
+        prev_state=prev_state,
+    )
+
     snapshot = {
         "generated_at": int(now_ts),
         "fx": {"a6api": a6_fx, "9key": k9_fx},
+        "balance_usd": {"9key": k9_balance_usd},
+        "measured_hits_9key": k9_measured_hits,
         "hysteresis_pct": args.hysteresis,
         "min_consecutive_wins": args.min_wins,
+        "low_balance_alert_at": low_bal_at,
+        "low_balance_alert_sent": low_bal_sent,
         "streaks": new_streaks,
         "plans": [p.to_dict() for p in plans],
     }
@@ -250,85 +352,127 @@ def main(argv: list[str] | None = None) -> int:
         pass
 
     pool_sync_results: list[dict[str, Any]] = []
+    pool_sync_skipped: str | None = None
     if args.sync_9key_pools:
+        can_write, writer_reason = _is_pool_writer_host() if args.writer_only else (True, "forced")
         if not k9_console_tok:
-            raise SystemExit("--sync-9key-pools 需要 NINEKEY_CONSOLE_TOKEN / A8KEY_CONSOLE_TOKEN")
-        writer = a8key_adapter.A8KeyPoolWriter(k9_client)
-        for p in plans:
-            k9_sc = p.station_scores.get("9key")
-            if not k9_sc or not k9_sc.narrow_pool_target:
-                continue
-            model = k9_sc.model
-            rows = k9_rows_by_model.get(p.group_id) or []
-            by_cid = {int(r["channel_id"]): r for r in rows if r.get("channel_id") is not None}
-            target_ids = list(k9_sc.narrow_pool_target)
-            try:
-                live = writer.read_pool(model)
-                cur_ids = [int(m["channel_id"]) for m in live["members"]]
-            except Exception:  # noqa: BLE001
-                live = None
-                cur_ids = []
-            adds = [cid for cid in target_ids if cid not in cur_ids]
-            rems = [cid for cid in cur_ids if cid not in target_ids]
-            entry_res: dict[str, Any] = {
-                "model": model,
-                "before": cur_ids,
-                "target": target_ids,
-                "added": [],
-                "removed": [],
-                "ok": True,
-                "errors": [],
-            }
-            # 先加后删，保证池非空
-            for cid in adds:
-                row = by_cid.get(cid)
-                if not row or row.get("listing_id") is None:
-                    entry_res["ok"] = False
-                    entry_res["errors"].append(f"missing listing_id for #{cid}")
+            if args.writer_only:
+                pool_sync_skipped = "no_console_token"
+            else:
+                raise SystemExit("--sync-9key-pools 需要 NINEKEY_CONSOLE_TOKEN / A8KEY_CONSOLE_TOKEN")
+        elif not can_write:
+            pool_sync_skipped = writer_reason
+        else:
+            writer = a8key_adapter.A8KeyPoolWriter(k9_client)
+            for p in plans:
+                k9_sc = p.station_scores.get("9key")
+                if not k9_sc or not k9_sc.narrow_pool_target:
                     continue
-                rb = writer.add_member(model, cid, listing_id=int(row["listing_id"]))
-                if rb.ok:
-                    entry_res["added"].append(cid)
+                model = k9_sc.model
+                rows = k9_rows_by_model.get(p.group_id) or []
+                by_cid = {int(r["channel_id"]): r for r in rows if r.get("channel_id") is not None}
+                try:
+                    live = writer.read_pool(model)
+                    cur_ids = [int(m["channel_id"]) for m in live["members"]]
+                    offline_ids = {int(m["channel_id"]) for m in live["members"] if not m.get("route_effective", True)}
+                except Exception:  # noqa: BLE001
+                    live = None
+                    cur_ids = []
+                    offline_ids = set()
+
+                # 若既有成员离线（available=False），从候选里剔除它并重算目标窄池，避免把坏渠留着
+                if offline_ids:
+                    healthy_rows = [r for r in rows if int(r.get("channel_id") or -1) not in offline_ids]
+                    if healthy_rows:
+                        re_sc = cross_station_ranker.evaluate_station_rows(
+                            "9key",
+                            healthy_rows,
+                            model,
+                            fx_cny_per_usd=k9_fx,
+                            now_ts=now_ts,
+                            clear_a6_id_lists=True,
+                            measured_hit=k9_measured_hits.get(model.lower()),
+                            balance_usd=k9_balance_usd,
+                        )
+                        target_ids = list(re_sc.narrow_pool_target) or list(k9_sc.narrow_pool_target)
+                    else:
+                        target_ids = list(k9_sc.narrow_pool_target)
                 else:
-                    entry_res["ok"] = False
-                    entry_res["errors"].append(f"add #{cid}: {rb.error}")
-            if entry_res["ok"]:
-                for cid in rems:
-                    rb = writer.remove_member(model, cid)
+                    target_ids = list(k9_sc.narrow_pool_target)
+
+                adds = [cid for cid in target_ids if cid not in cur_ids]
+                rems = [cid for cid in cur_ids if (cid not in target_ids) or (cid in offline_ids)]
+                entry_res: dict[str, Any] = {
+                    "model": model,
+                    "before": cur_ids,
+                    "offline": sorted(offline_ids),
+                    "target": target_ids,
+                    "added": [],
+                    "removed": [],
+                    "ok": True,
+                    "errors": [],
+                }
+                for cid in adds:
+                    row = by_cid.get(cid)
+                    if not row or row.get("listing_id") is None:
+                        entry_res["ok"] = False
+                        entry_res["errors"].append(f"missing listing_id for #{cid}")
+                        continue
+                    rb = writer.add_member(model, cid, listing_id=int(row["listing_id"]))
                     if rb.ok:
-                        entry_res["removed"].append(cid)
+                        entry_res["added"].append(cid)
                     else:
                         entry_res["ok"] = False
-                        entry_res["errors"].append(f"remove #{cid}: {rb.error}")
+                        entry_res["errors"].append(f"add #{cid}: {rb.error}")
+                if entry_res["ok"]:
+                    for cid in rems:
+                        rb = writer.remove_member(model, cid)
+                        if rb.ok:
+                            entry_res["removed"].append(cid)
+                        else:
+                            entry_res["ok"] = False
+                            entry_res["errors"].append(f"remove #{cid}: {rb.error}")
+                try:
+                    live_after = writer.read_pool(model)
+                    want_fb = "none" if len(live_after["members"]) >= 2 else "smart"
+                    if (
+                        live_after["switches"].get("auto_pool_enabled") is not False
+                        or live_after["switches"].get("fallback_mode") != want_fb
+                        or live_after["switches"].get("sort_strategy") != "price_asc"
+                    ):
+                        rb_cfg = writer.write_config(
+                            model,
+                            switches={
+                                "sort_strategy": "price_asc",
+                                "auto_pool_enabled": False,
+                                "min_ratio": 0,
+                                "max_ratio": 0,
+                                "min_cache_hit_rate_bps": None,
+                                "fallback_mode": want_fb,
+                            },
+                            expected_config_version=live_after["config_version"],
+                        )
+                        if not rb_cfg.ok:
+                            entry_res["ok"] = False
+                            entry_res["errors"].append(f"config: {rb_cfg.error}")
+                    entry_res["after"] = sorted(int(m["channel_id"]) for m in writer.read_pool(model)["members"])
+                    entry_res["fallback_mode"] = want_fb
+                except Exception as exc:  # noqa: BLE001
+                    entry_res["ok"] = False
+                    entry_res["errors"].append(f"readback: {exc}")
+                pool_sync_results.append(entry_res)
+
+    runtime_applied: list[dict[str, Any]] = []
+    if args.apply_runtime_groups:
+        rt_path = _resolve_runtime_providers_path()
+        if rt_path is not None and rt_path.is_file():
             try:
-                live_after = writer.read_pool(model)
-                want_fb = "none" if len(live_after["members"]) >= 2 else "smart"
-                if (
-                    live_after["switches"].get("auto_pool_enabled") is not False
-                    or live_after["switches"].get("fallback_mode") != want_fb
-                    or live_after["switches"].get("sort_strategy") != "price_asc"
-                ):
-                    rb_cfg = writer.write_config(
-                        model,
-                        switches={
-                            "sort_strategy": "price_asc",
-                            "auto_pool_enabled": False,
-                            "min_ratio": 0,
-                            "max_ratio": 0,
-                            "min_cache_hit_rate_bps": None,
-                            "fallback_mode": want_fb,
-                        },
-                        expected_config_version=live_after["config_version"],
-                    )
-                    if not rb_cfg.ok:
-                        entry_res["ok"] = False
-                        entry_res["errors"].append(f"config: {rb_cfg.error}")
-                entry_res["after"] = sorted(int(m["channel_id"]) for m in writer.read_pool(model)["members"])
-                entry_res["fallback_mode"] = want_fb
-            except Exception as exc:  # noqa: BLE001
-                entry_res["ok"] = False
-                entry_res["errors"].append(f"readback: {exc}")
-            pool_sync_results.append(entry_res)
+                rt_doc = json.loads(rt_path.read_text(encoding="utf-8"))
+                rt_updated, runtime_applied = cross_station_ranker.apply_group_plans_to_providers_doc(rt_doc, plans)
+                if runtime_applied:
+                    _atomic_write_json(rt_path, rt_updated, mode=0o600)
+            except (OSError, ValueError):
+                pass
 
     applied_changes: list[dict[str, Any]] = []
     if args.apply:
@@ -341,7 +485,13 @@ def main(argv: list[str] | None = None) -> int:
             _atomic_write_json(providers_path, updated_doc, mode=0o644)
 
     if args.as_json:
-        print(json.dumps({**snapshot, "applied": applied_changes, "pool_sync": pool_sync_results}, ensure_ascii=False, indent=2))
+        print(json.dumps({
+            **snapshot,
+            "applied": applied_changes,
+            "runtime_applied": runtime_applied,
+            "pool_sync": pool_sync_results,
+            "pool_sync_skipped": pool_sync_skipped,
+        }, ensure_ascii=False, indent=2))
         return 0
 
     print(f"FX (CNY/USD): a6api={a6_fx:.4f}  9key={k9_fx:.4f}  hysteresis={args.hysteresis * 100:.0f}%  min_wins={args.min_wins}")

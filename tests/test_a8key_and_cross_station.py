@@ -375,3 +375,54 @@ def test_distill_tag_is_rejected_by_channel_ranker() -> None:
     assert sc.eligible_count == 1
     assert sc.top_channel_ids == (5698,)
     assert sc.narrow_pool_target == (5698,)
+
+
+def test_narrow_pool_keeps_two_clean_members_and_measured_hit_and_incumbent_demote() -> None:
+    now_ts = 1798622000.0
+    # #5698 fast + #5547 slightly slower (1.42x score, within 1.60x narrow backup spread)
+    r1 = a8key_adapter.normalize_market_row(
+        _make_market_row(cid=5698, lid=20086, sid=2504, in_micros=10000, out_micros=50000, cr_micros=500, hit_bps=8810, ttft_ms=5300, tps=30.0),
+        observed_at=now_ts,
+    )
+    r2 = a8key_adapter.normalize_market_row(
+        _make_market_row(cid=5547, lid=17183, sid=2440, in_micros=10100, out_micros=50500, cr_micros=505, hit_bps=7740, ttft_ms=12900, tps=21.0),
+        observed_at=now_ts,
+    )
+    sc_9k = cross_station_ranker.evaluate_station_rows(
+        "9key", [r1, r2], "gpt-6.2-sol", fx_cny_per_usd=6.75, now_ts=now_ts, clear_a6_id_lists=True
+    )
+    assert sc_9k.narrow_pool_target == (5698, 5547)
+
+    # Measured hits from /api/console/logs unlock hit=None channels
+    logs = [
+        {"type": 2, "model_name": "glm-5.4", "prompt_tokens": 25000, "cache_read_tokens": 22000}
+        for _ in range(5)
+    ]
+    mh = cross_station_ranker.compute_measured_hits_from_a8key_logs(logs)
+    assert mh["glm-5.4"] == pytest.approx(0.88)
+    r_null = a8key_adapter.normalize_market_row(
+        _make_market_row(cid=700, lid=7000, sid=90, model="glm-5.4", in_micros=27000, out_micros=84900, cr_micros=5010, hit_bps=None, ttft_ms=None, tps=None),
+        observed_at=now_ts,
+    )
+    sc_unlocked = cross_station_ranker.evaluate_station_rows(
+        "9key", [r_null], "glm-5.4", fx_cny_per_usd=6.75, now_ts=now_ts, clear_a6_id_lists=True, measured_hit=mh["glm-5.4"]
+    )
+    assert sc_unlocked.has_verified_telemetry is True
+    assert sc_unlocked.avg_hit_pct == pytest.approx(88.0)
+
+    # Incumbent with $0.00 balance is immediately demoted behind funded backup
+    sc_a6_funded = cross_station_ranker.StationModelScore(**{**sc_9k.to_dict(), "station_id": "a6api", "pool_score_cny": sc_9k.pool_score_cny * 1.4, "balance_usd": 10.0})
+    sc_9k_empty = cross_station_ranker.StationModelScore(**{**sc_9k.to_dict(), "balance_usd": 0.0})
+    plan_demote = cross_station_ranker.plan_group_order(
+        "gpt-6.2-sol",
+        ["a6apifree/gpt-6.2-sol", "9keyfree/gpt-6.2-sol", "9key/gpt-6.2-sol", "a6api/gpt-6.2-sol"],
+        {"9key": sc_9k_empty, "a6api": sc_a6_funded},
+    )
+    assert plan_demote.changed is True
+    assert "demote:low_balance_incumbent" in plan_demote.reason
+    assert plan_demote.planned_members == (
+        "a6apifree/gpt-6.2-sol",
+        "9keyfree/gpt-6.2-sol",
+        "a6api/gpt-6.2-sol",
+        "9key/gpt-6.2-sol",
+    )

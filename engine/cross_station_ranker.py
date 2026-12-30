@@ -27,8 +27,10 @@ from . import channel_ranker, latency_gate
 DEFAULT_FX_CNY_PER_USD = 6.72
 DEFAULT_HYSTERESIS_PCT = 0.15
 DEFAULT_NARROW_POOL_CAPACITY = 2
+DEFAULT_NARROW_BACKUP_SPREAD = 1.60
 DEFAULT_MIN_TELEMETRY_COVERAGE = 0.50
 DEFAULT_MIN_BALANCE_USD = 0.05
+DEFAULT_LOW_BALANCE_ALERT_USD = 0.50
 
 FREE_PROVIDER_SUFFIXES = ("free",)
 SUBSCRIPTION_PROVIDER_PREFIXES = (
@@ -104,6 +106,76 @@ class StationModelScore:
         return asdict(self)
 
 
+def compute_measured_hits_from_a8key_logs(
+    logs: Sequence[Mapping[str, Any]],
+    *,
+    min_calls: int = 5,
+    min_prompt_tokens: int = 10_000,
+) -> dict[str, float]:
+    """从 a8key `/api/console/logs` 汇总各模型真实缓存命中率（键为小写 model_name，值 ∈ [0, 1]）。"""
+    agg: dict[str, list[int]] = {}
+    for row in logs:
+        if not isinstance(row, Mapping):
+            continue
+        if int(row.get("type") or 0) != 2:
+            continue
+        model = str(row.get("model_name") or "").strip().lower()
+        if not model:
+            continue
+        pt = int(row.get("prompt_tokens") or 0)
+        cr = int(row.get("cache_read_tokens") or 0)
+        if pt <= 0:
+            continue
+        bucket = agg.setdefault(model, [0, 0, 0])
+        bucket[0] += 1
+        bucket[1] += pt
+        bucket[2] += max(0, min(cr, pt))
+    out: dict[str, float] = {}
+    for model, (cnt, pt_sum, cr_sum) in agg.items():
+        if cnt >= min_calls and pt_sum >= min_prompt_tokens and pt_sum > 0:
+            out[model] = round(cr_sum / pt_sum, 4)
+    return out
+
+
+def select_clean_narrow_pool(
+    ranked: Sequence[channel_ranker.RankedCandidate],
+    *,
+    min_members: int = 2,
+    max_members: int = DEFAULT_NARROW_POOL_CAPACITY,
+    max_backup_spread: float = DEFAULT_NARROW_BACKUP_SPREAD,
+) -> tuple[int, ...]:
+    """为双站互备场景选出 1–2 条洁净窄池：存在合理备选（≤max_backup_spread）时保 2 条以关闭平台 smart 兜底。"""
+    cap = max(1, int(max_members))
+    narrow = channel_ranker.select_pool(ranked, target_min=1, target_max=cap, capacity=cap)
+    chosen = list(narrow.target)
+    if len(chosen) >= min(min_members, cap):
+        return tuple(chosen)
+    ordered = sorted(
+        (c for c in ranked if c.eligible and math.isfinite(c.score)),
+        key=lambda c: (c.score, math.inf if c.eff_cost is None else c.eff_cost, c.channel_id),
+    )
+    if not ordered:
+        return tuple(chosen)
+    best = ordered[0]
+    chosen_set = set(chosen)
+    chosen_suppliers = {c.supplier for c in ordered if c.channel_id in chosen_set and c.supplier}
+    cap_score = best.score * float(max_backup_spread) * (1.0 + 1e-12)
+    # 优先挑不同供应商的洁净备选，避免单上游同故障；无异供应商再放宽
+    for prefer_distinct in (True, False):
+        for cand in ordered:
+            if len(chosen) >= min(min_members, cap):
+                break
+            if cand.channel_id in chosen_set or cand.score > cap_score:
+                continue
+            if prefer_distinct and cand.supplier and cand.supplier in chosen_suppliers:
+                continue
+            chosen.append(cand.channel_id)
+            chosen_set.add(cand.channel_id)
+            if cand.supplier:
+                chosen_suppliers.add(cand.supplier)
+    return tuple(chosen)
+
+
 def evaluate_station_rows(
     station_id: str,
     rows: Sequence[Mapping[str, Any]],
@@ -140,28 +212,41 @@ def evaluate_station_rows(
             balance_usd=balance_usd,
         )
 
-    baseline = latency_gate.model_baseline(rows, model)
+    has_measured = measured_hit is not None and not isinstance(measured_hit, bool) and 0.0 <= float(measured_hit) <= 1.0
+    scoring_rows: list[Mapping[str, Any]] = list(rows)
+    if has_measured:
+        m_bps = int(round(float(measured_hit) * 10_000))
+        patched: list[Mapping[str, Any]] = []
+        for r in rows:
+            if isinstance(r, Mapping) and r.get("cache_hit_rate_24h") is None:
+                d = dict(r)
+                d["cache_hit_rate_24h"] = m_bps
+                patched.append(d)
+            else:
+                patched.append(r)
+        scoring_rows = patched
+
+    baseline = latency_gate.model_baseline(scoring_rows, model)
     if clear_a6_id_lists:
         orig_sc = channel_ranker.SHORT_CONTEXT_CHANNELS
         orig_pi = channel_ranker.PROMPT_INJECTED_CHANNELS
         try:
             channel_ranker.SHORT_CONTEXT_CHANNELS = {}
             channel_ranker.PROMPT_INJECTED_CHANNELS = {}
-            ranked = channel_ranker.rank_candidates(rows, baseline=baseline, now=ts)
+            ranked = channel_ranker.rank_candidates(scoring_rows, baseline=baseline, now=ts)
         finally:
             channel_ranker.SHORT_CONTEXT_CHANNELS = orig_sc
             channel_ranker.PROMPT_INJECTED_CHANNELS = orig_pi
     else:
-        ranked = channel_ranker.rank_candidates(rows, baseline=baseline, now=ts)
+        ranked = channel_ranker.rank_candidates(scoring_rows, baseline=baseline, now=ts)
 
     eligible = [c for c in ranked if c.eligible]
     sel = channel_ranker.select_pool(ranked)
-    cap = max(1, int(narrow_capacity))
-    narrow = channel_ranker.select_pool(ranked, target_min=1, target_max=cap, capacity=cap)
+    narrow_target = select_clean_narrow_pool(ranked, min_members=2, max_members=max(1, int(narrow_capacity)))
     by_id = {c.channel_id: c for c in eligible}
     row_by_id = {
         int(r["channel_id"]): r
-        for r in rows
+        for r in scoring_rows
         if isinstance(r, Mapping) and r.get("channel_id") is not None
     }
     pool_cands = [by_id[cid] for cid in sel.target if cid in by_id]
@@ -208,7 +293,6 @@ def evaluate_station_rows(
     pool_score_mean = statistics.mean(scores) if scores else None
     pool_score_cny = (pool_score_mean * fx) if pool_score_mean is not None else None
     coverage = len(hits) / len(pool_rows) if pool_rows else 0.0
-    has_measured = measured_hit is not None and not isinstance(measured_hit, bool) and 0.0 <= float(measured_hit) <= 1.0
     verified = has_measured or (coverage >= min_telemetry_coverage and len(ttfts) >= max(1, len(pool_rows) // 2))
 
     avg_hit = (float(measured_hit) * 100.0) if has_measured else (statistics.mean(hits) if hits else None)
@@ -230,7 +314,7 @@ def evaluate_station_rows(
         avg_tps=round(statistics.mean(tpss), 1) if tpss else None,
         balance_usd=balance_usd,
         top_channel_ids=tuple(c.channel_id for c in pool_cands[:5]),
-        narrow_pool_target=tuple(narrow.target),
+        narrow_pool_target=narrow_target,
     )
 
 
@@ -340,6 +424,37 @@ def plan_group_order(
     incumbent = scored_paid[0]
     inc_score = station_scores[incumbent]
     assert inc_score.pool_score_cny is not None
+
+    # 现任主站余额耗尽且存在有余额的备站 → 立即降级主站，免 402 试探跳
+    if inc_score.balance_usd is not None and inc_score.balance_usd < float(min_balance_usd):
+        funded_alts = [
+            sid for sid in scored_paid
+            if sid != incumbent
+            and (station_scores[sid].balance_usd is None or station_scores[sid].balance_usd >= float(min_balance_usd))
+        ]
+        if funded_alts:
+            funded_alts.sort(key=lambda sid: (station_scores[sid].pool_score_cny or math.inf, sid))
+            unscored = [sid for sid in paid_station_order if sid not in scored_paid]
+            remaining_low = [sid for sid in scored_paid if sid not in funded_alts]
+            new_paid_order = [*funded_alts, *remaining_low, *unscored]
+            planned = tuple(
+                free_tier
+                + sub_tier
+                + [ref for sid in new_paid_order for ref in paid_by_station[sid]]
+            )
+            return GroupOrderPlan(
+                group_id=group_id,
+                current_members=cur,
+                planned_members=planned,
+                changed=(planned != cur),
+                reason=f"demote:low_balance_incumbent({incumbent}=${inc_score.balance_usd:.2f}->{funded_alts[0]})",
+                incumbent_station=incumbent,
+                recommended_station=funded_alts[0],
+                savings_pct=None,
+                telemetry_blocked=False,
+                streak_count=0,
+                station_scores=dict(station_scores),
+            )
 
     # 在所有可评付费站中按 pool_score_cny 升序找最优竞争者
     ranked_stations = sorted(
@@ -493,14 +608,19 @@ def apply_group_plans_to_providers_doc(
 __all__ = [
     "DEFAULT_FX_CNY_PER_USD",
     "DEFAULT_HYSTERESIS_PCT",
+    "DEFAULT_LOW_BALANCE_ALERT_USD",
+    "DEFAULT_MIN_BALANCE_USD",
     "DEFAULT_MIN_TELEMETRY_COVERAGE",
+    "DEFAULT_NARROW_BACKUP_SPREAD",
     "DEFAULT_NARROW_POOL_CAPACITY",
     "GroupOrderPlan",
     "PAID_RELAY_STATIONS",
     "StationModelScore",
     "apply_group_plans_to_providers_doc",
     "classify_member_tier",
+    "compute_measured_hits_from_a8key_logs",
     "evaluate_station_rows",
     "member_station_id",
     "plan_group_order",
+    "select_clean_narrow_pool",
 ]
