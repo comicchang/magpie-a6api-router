@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from . import billing_adapter
 from .billing_adapter import (
@@ -44,7 +44,7 @@ A8KEY_DISABLE_REASON_MIN = 5
 A8KEY_DISABLE_REASON_MAX = 200
 
 #: 可注入传输签名：(method, url, headers, body_dict) -> (status, raw_text, resp_headers)
-Requester = Callable[[str, str, dict[str, str], dict[str, Any] | None], tuple[int, str, Mapping[str, str]]]
+Requester = Callable[[str, str, dict[str, str], Optional[dict[str, Any]]], tuple[int, str, Mapping[str, str]]]
 
 
 def default_a8key_base_url(env: Mapping[str, str] | None = None) -> str:
