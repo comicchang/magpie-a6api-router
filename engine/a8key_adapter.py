@@ -562,7 +562,7 @@ def _a8key_pool_view(sub: Mapping[str, Any]) -> dict[str, Any]:
             "channel_id": cid,
             "listing_id": item.get("listing_id"),
             "priority": item.get("priority", item.get("user_priority", 0)),
-            "route_effective": bool(item.get("route_effective", True)),
+            "route_effective": bool(item.get("available", item.get("route_effective", True))),
         })
     fb_mode = str(sub.get("fallback_mode") or "none").strip().lower()
     switches = {
@@ -685,8 +685,8 @@ class A8KeyPoolWriter:
             "sort_strategy": merged.get("sort_strategy") or "price_asc",
             "channels": channels_body,
             "auto_pool_enabled": bool(merged.get("auto_pool_enabled")),
-            "min_ratio": "" if merged.get("min_ratio") is None else str(merged.get("min_ratio")),
-            "max_ratio": "" if merged.get("max_ratio") is None else str(merged.get("max_ratio")),
+            "min_ratio": _parse_float(merged.get("min_ratio")) or 0,
+            "max_ratio": _parse_float(merged.get("max_ratio")) or 0,
             "ratio_currency": str(merged.get("ratio_currency") or "USD"),
             "min_cache_hit_rate_bps": merged.get("min_cache_hit_rate_bps"),
             "fallback_mode": fb_mode,

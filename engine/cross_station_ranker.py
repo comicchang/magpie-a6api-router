@@ -28,6 +28,7 @@ DEFAULT_FX_CNY_PER_USD = 6.72
 DEFAULT_HYSTERESIS_PCT = 0.15
 DEFAULT_NARROW_POOL_CAPACITY = 2
 DEFAULT_MIN_TELEMETRY_COVERAGE = 0.50
+DEFAULT_MIN_BALANCE_USD = 0.05
 
 FREE_PROVIDER_SUFFIXES = ("free",)
 SUBSCRIPTION_PROVIDER_PREFIXES = (
@@ -95,6 +96,7 @@ class StationModelScore:
     has_verified_telemetry: bool
     med_ttft_ms: float | None
     avg_tps: float | None
+    balance_usd: float | None = None
     top_channel_ids: tuple[int, ...] = ()
     narrow_pool_target: tuple[int, ...] = ()
 
@@ -111,6 +113,7 @@ def evaluate_station_rows(
     now_ts: float | None = None,
     clear_a6_id_lists: bool = False,
     measured_hit: float | None = None,
+    balance_usd: float | None = None,
     narrow_capacity: int = DEFAULT_NARROW_POOL_CAPACITY,
     min_telemetry_coverage: float = DEFAULT_MIN_TELEMETRY_COVERAGE,
 ) -> StationModelScore:
@@ -134,6 +137,7 @@ def evaluate_station_rows(
             has_verified_telemetry=False,
             med_ttft_ms=None,
             avg_tps=None,
+            balance_usd=balance_usd,
         )
 
     baseline = latency_gate.model_baseline(rows, model)
@@ -178,6 +182,7 @@ def evaluate_station_rows(
             has_verified_telemetry=False,
             med_ttft_ms=None,
             avg_tps=None,
+            balance_usd=balance_usd,
         )
 
     pool_rows = [row_by_id[c.channel_id] for c in pool_cands if c.channel_id in row_by_id]
@@ -223,6 +228,7 @@ def evaluate_station_rows(
         has_verified_telemetry=verified,
         med_ttft_ms=round(statistics.median(ttfts), 1) if ttfts else None,
         avg_tps=round(statistics.mean(tpss), 1) if tpss else None,
+        balance_usd=balance_usd,
         top_channel_ids=tuple(c.channel_id for c in pool_cands[:5]),
         narrow_pool_target=tuple(narrow.target),
     )
@@ -269,6 +275,7 @@ def plan_group_order(
     min_consecutive_wins: int = 1,
     prev_streak: Mapping[str, Any] | None = None,
     require_telemetry: bool = True,
+    min_balance_usd: float = DEFAULT_MIN_BALANCE_USD,
 ) -> GroupOrderPlan:
     """按分层护栏 + 汇率折合综合分 + 滞回带规划单个 group 的成员顺序。
 
@@ -369,6 +376,21 @@ def plan_group_order(
 
     savings_ratio = 1.0 - (chal_score.pool_score_cny / inc_score.pool_score_cny)
     savings_pct = round(savings_ratio * 100.0, 1)
+
+    if chal_score.balance_usd is not None and chal_score.balance_usd < float(min_balance_usd):
+        return GroupOrderPlan(
+            group_id=group_id,
+            current_members=cur,
+            planned_members=cur,
+            changed=False,
+            reason=f"hold:low_balance({challenger}=${chal_score.balance_usd:.2f},savings={savings_pct:+.1f}%)",
+            incumbent_station=incumbent,
+            recommended_station=challenger,
+            savings_pct=savings_pct,
+            telemetry_blocked=False,
+            streak_count=0,
+            station_scores=dict(station_scores),
+        )
 
     if require_telemetry and inc_score.has_verified_telemetry and not chal_score.has_verified_telemetry:
         return GroupOrderPlan(

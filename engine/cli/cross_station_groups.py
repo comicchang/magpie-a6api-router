@@ -156,8 +156,15 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("未找到可评估的 group 或 --models")
 
     now_ts = time.time()
-    k9_client = a8key_adapter.A8KeyClient(args.a8key_base)
+    k9_console_tok = a8key_adapter.default_a8key_console_token()
+    k9_client = a8key_adapter.A8KeyClient(args.a8key_base, console_token=k9_console_tok)
     a6_fx = fetch_a6api_fx(args.a6api_base)
+    k9_balance_usd: float | None = None
+    if k9_console_tok:
+        try:
+            k9_balance_usd = k9_client.fetch_balance().usd
+        except Exception:  # noqa: BLE001
+            k9_balance_usd = None
     try:
         k9_status = k9_client.fetch_status()
         k9_fx = k9_status.payment_fx_cny_per_usd or cross_station_ranker.DEFAULT_FX_CNY_PER_USD
@@ -194,7 +201,13 @@ def main(argv: list[str] | None = None) -> int:
                 "a6api", a6_rows, model, fx_cny_per_usd=a6_fx, now_ts=now_ts, clear_a6_id_lists=False,
             ),
             "9key": cross_station_ranker.evaluate_station_rows(
-                "9key", k9_rows, model, fx_cny_per_usd=k9_fx, now_ts=now_ts, clear_a6_id_lists=True,
+                "9key",
+                k9_rows,
+                model,
+                fx_cny_per_usd=k9_fx,
+                now_ts=now_ts,
+                clear_a6_id_lists=True,
+                balance_usd=k9_balance_usd,
             ),
         }
         return cross_station_ranker.plan_group_order(

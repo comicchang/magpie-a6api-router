@@ -313,7 +313,22 @@ def test_cross_station_ranker_tiers_telemetry_gate_and_hysteresis() -> None:
         "a6api/gpt-6.2-sol",
     )
 
-    # 3. Hysteresis deadband blocks tiny savings (< 15%)
+    # 3. Low balance blocks promotion of an unfunded station even when verified & cheaper
+    sc_k9_empty = cross_station_ranker.StationModelScore(**{
+        **sc_k9.to_dict(),
+        "balance_usd": 0.0,
+    })
+    plan_empty = cross_station_ranker.plan_group_order(
+        "gpt-6.2-sol",
+        members,
+        {"a6api": sc_a6, "9key": sc_k9_empty},
+        hysteresis_pct=0.15,
+        min_consecutive_wins=1,
+    )
+    assert plan_empty.changed is False
+    assert "low_balance" in plan_empty.reason
+
+    # 4. Hysteresis deadband blocks tiny savings (< 15%)
     sc_k9_close = cross_station_ranker.StationModelScore(**{
         **sc_a6.to_dict(),
         "station_id": "9key",
