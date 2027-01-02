@@ -322,7 +322,7 @@ CIRCUIT_BACKOFF_S = (3_600, 14_400, 86_400)
 DEFAULT_REFUSE_RETRY_AFTER_S = 240
 # 跨模型自动换路默认只许普通 task（§3.3 L3；其它角色集合默认空）
 DEFAULT_LAYER_POLICY = {
-    "cross_model_allow": {"task": ["glm-5.3", "deepseek-v4.1-flash-1017", "glm-5.3-flash"]},
+    "cross_model_allow": {"task": ["glm-5.3", "deepseek-v4.1-flash-1214", "glm-5.3-flash"]},
     # 只有这些角色参与跨模型/异站目标解析（gate §4 的 cross_model_roles 同口径）
     "cross_model_roles": ["task"],
     "price_evidence_ttl_s": MARKET_TTL_S,

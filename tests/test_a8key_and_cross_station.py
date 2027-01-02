@@ -845,3 +845,25 @@ def test_provider_status_a8key_console_balance_tokens_and_snapshot() -> None:
             )
             assert con_bad["status"] == "error"
             assert "balance_usd" not in con_bad
+
+
+def test_provider_status_9key_token_fallback_and_balance_only_eta(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import engine.cli.provider_status as ps
+
+    parser = argparse.ArgumentParser()
+    monkeypatch.delenv("STATION_CONSOLE_TOKEN_9KEY", raising=False)
+    monkeypatch.setenv("NINEKEY_CONSOLE_TOKEN", "uat_fallback_9key_tok")
+    if "9key" in ps.STATIONS:
+        toks = ps.resolve_console_tokens(None, parser)
+        assert toks.get("9key") == "uat_fallback_9key_tok"
+
+    st_balance_only = {"station": "9key", "console": {"status": "ok", "balance_usd": 4.25, "today_usd": None}}
+    eta = ps.eta_metrics(st_balance_only)
+    assert eta is not None
+    assert eta["balance_usd"] == pytest.approx(4.25)
+    assert eta["today_usd"] is None
+    assert eta["rate_usd_per_h"] is None
+    assert eta["eta_hours"] is None
+    assert ps.evaluate_eta_alerts([st_balance_only], 24.0) == []
+

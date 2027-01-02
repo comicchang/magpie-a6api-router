@@ -60,7 +60,7 @@ PRICE_REASON_HINTS = ("price", "drift", "cost")
 FUND_REASON_HINTS = ("runway", "balance", "insufficient", "debt", "quota",
                      "budget")
 DEFAULT_POLICY = {
-    "cross_model_allow": {"task": ["glm-5.3", "deepseek-v4.1-flash-1017", "glm-5.3-flash"]},
+    "cross_model_allow": {"task": ["glm-5.3", "deepseek-v4.1-flash-1214", "glm-5.3-flash"]},
     "price_evidence_ttl_s": 86400,
     "balance_ttl_s": 7200,
 }

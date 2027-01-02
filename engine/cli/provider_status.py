@@ -370,6 +370,12 @@ def resolve_console_tokens(cli_tokens: list[str] | None, parser: argparse.Argume
         val = os.environ.get(_TOKEN_ENV_PREFIX + sid.upper(), "")
         if val and val != _FILL_SENTINEL:
             tokens[sid] = val
+    if "9key" in STATIONS and "9key" not in tokens:
+        for fallback_env in ("NINEKEY_CONSOLE_TOKEN", "A8KEY_CONSOLE_TOKEN"):
+            val = os.environ.get(fallback_env, "").strip()
+            if val and val != _FILL_SENTINEL:
+                tokens["9key"] = val
+                break
     for raw in cli_tokens or []:
         sid, sep, tok = raw.partition(":")
         sid = sid.strip()
@@ -947,19 +953,28 @@ def write_usage_snapshots(
 def eta_metrics(st: dict) -> dict | None:
     """单站速率/耗尽指标（今日速率=今日已过小时折算，<1h 按 1h 防凌晨虚高）。
 
-    余额/今日任一不可得 → None（不造假）；rate<=0 → eta_hours=None（无速率不预测）。
+    余额不可得 → None（不造假）；仅余额可得而今日消耗不可得（如 a8key/9key）→ 保留 balance_usd，
+    其余预测项置 None；rate<=0 → eta_hours=None（无速率不预测）。
     eta_hours 不做舍入（告警比较保持原精度，展示层自行格式化）。
     """
     con = st.get("console") or {}
     bal = con.get("balance_usd")
     today = con.get("today_usd")
-    if not isinstance(bal, (int, float)) or not isinstance(today, (int, float)):
+    if not isinstance(bal, (int, float)):
         return None
     now_bj = datetime.datetime.now(_BJ_TZ)
     elapsed_h = max(
         (now_bj - now_bj.replace(hour=0, minute=0, second=0, microsecond=0)).total_seconds() / 3600,
         1.0,
     )
+    if not isinstance(today, (int, float)):
+        return {
+            "balance_usd": bal,
+            "today_usd": None,
+            "elapsed_h": round(elapsed_h, 2),
+            "rate_usd_per_h": None,
+            "eta_hours": None,
+        }
     rate = today / elapsed_h
     eta = None if rate <= 0 else (bal / rate if bal > 0 else 0.0)
     return {
