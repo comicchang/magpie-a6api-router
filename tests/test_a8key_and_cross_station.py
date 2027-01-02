@@ -867,3 +867,23 @@ def test_provider_status_9key_token_fallback_and_balance_only_eta(monkeypatch: p
     assert eta["eta_hours"] is None
     assert ps.evaluate_eta_alerts([st_balance_only], 24.0) == []
 
+
+def test_eta_metrics_rejects_bool_nan_and_inf() -> None:
+    import engine.cli.provider_status as ps
+
+    for bad_bal in (True, False, float("nan"), float("inf"), float("-inf")):
+        st = {"station": "demo", "console": {"status": "ok", "balance_usd": bad_bal, "today_usd": 1.0}}
+        assert ps.eta_metrics(st) is None
+        assert ps.evaluate_eta_alerts([st], 24.0) == []
+
+    for bad_today in (True, False, float("nan"), float("inf"), float("-inf")):
+        st = {"station": "demo", "console": {"status": "ok", "balance_usd": 5.0, "today_usd": bad_today}}
+        eta = ps.eta_metrics(st)
+        assert eta is not None
+        assert eta["balance_usd"] == pytest.approx(5.0)
+        assert eta["today_usd"] is None
+        assert eta["rate_usd_per_h"] is None
+        assert eta["eta_hours"] is None
+        assert ps.evaluate_eta_alerts([st], 24.0) == []
+
+

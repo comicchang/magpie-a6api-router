@@ -597,7 +597,7 @@ export function writeDomainUsageSidecar({
     useCache,
   });
   mkdirSync(dirname(outPath), { recursive: true });
-  const tmpPath = `${outPath}.tmp.${process.pid}.${Date.now()}`;
+  const tmpPath = `${outPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   writeFileSync(tmpPath, js, { encoding: "utf8", mode: 0o600 });
   renameSync(tmpPath, outPath);
   return payload;

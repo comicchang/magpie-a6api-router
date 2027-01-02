@@ -308,10 +308,10 @@ export function extractPluginEnv(options = {}, { sentinel = DEFAULT_FILL_SENTINE
   return out;
 }
 
-/** 解析显式凭据 env 文件路径（仅当显式传入 `envFile` 或设置 `MAGPIE_ENV_FILE` 时返回，绝不隐式读取仓库 `common.sh`）。 */
+/** 解析显式凭据 env 文件路径（仅当显式传入 `envFile` 或设置 `MAGPIE_ENV_FILE` / `DOTAI_ENV_FILE` 时返回，绝不隐式读取仓库 `common.sh`）。 */
 export function resolveEnvFile({ envFile = "", env = process.env } = {}) {
   if (typeof envFile === "string" && envFile.trim()) return envFile.trim();
-  const fromEnv = typeof env?.MAGPIE_ENV_FILE === "string" ? env.MAGPIE_ENV_FILE.trim() : "";
+  const fromEnv = envGet(["MAGPIE_ENV_FILE", "DOTAI_ENV_FILE"], env);
   if (fromEnv) return fromEnv;
   return "";
 }

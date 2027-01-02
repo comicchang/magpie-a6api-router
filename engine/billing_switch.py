@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -205,6 +206,8 @@ def _parse_time(value):
         return None
     if isinstance(value, (int, float)):
         num = float(value)
+        if not math.isfinite(num):
+            return None
         return num / 1000.0 if num > 1e12 else num
     text = str(value).strip()
     if not text:

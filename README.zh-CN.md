@@ -72,7 +72,7 @@
 
 ## 快速开始
 
-前置条件：macOS、已安装 Magpie、Python 3.10+、Node.js 20+（Bun 只用于测试）。
+前置条件：macOS、已安装 Magpie、Python 3.9+、Node.js 20+（Bun 只用于测试）。
 
 ```bash
 git clone https://github.com/comicchang/magpie-a6api-router.git

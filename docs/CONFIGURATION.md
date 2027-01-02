@@ -27,7 +27,7 @@ Example:
 {
   "port": 3481,
   "envFile": "~/.config/magpie/a6api.env",
-  "models": "deepseek-v4.1-flash-1017,glm-5.3",
+  "models": "deepseek-v4.1-flash-1214,glm-5.3",
   "scheduleOff": false,
   "statusStaleAfterSec": 1800
 }

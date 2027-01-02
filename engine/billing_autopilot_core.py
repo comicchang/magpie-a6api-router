@@ -469,6 +469,8 @@ def _ts(value):
         return None
     if isinstance(value, (int, float)):
         num = float(value)
+        if not math.isfinite(num):
+            return None
         return num / 1000.0 if num > 1e12 else num
     try:
         return datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()

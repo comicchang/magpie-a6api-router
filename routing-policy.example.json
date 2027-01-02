@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "short_context_channels": {
-    "deepseek-v4.1-flash-1017": [1234, 5678]
+    "deepseek-v4.1-flash-1214": [1234, 5678]
   },
   "cache_floors": {
     "*": {
@@ -9,7 +9,7 @@
       "override_bps": null,
       "alert_floor_bps": 5000
     },
-    "deepseek-v4.1-flash-1017": {
+    "deepseek-v4.1-flash-1214": {
       "canonical_floor_bps": 3000,
       "override_bps": null,
       "alert_floor_bps": 5000

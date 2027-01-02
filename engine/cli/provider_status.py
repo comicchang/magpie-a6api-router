@@ -324,13 +324,15 @@ def collect_console(station_id: str, token: str | None, fetcher=None) -> dict:
         st_status, st_data = fetch_console_json(station_id, "/api/status", token, fetcher)
         if st_status == 200:
             sp = _console_payload(st_data)
-            if isinstance(sp, dict) and isinstance(sp.get("quota_per_unit"), (int, float)) and sp["quota_per_unit"]:
-                qpu = float(sp["quota_per_unit"])
+            qpu_raw = _opt_number(sp.get("quota_per_unit")) if isinstance(sp, dict) else None
+            if qpu_raw is not None and qpu_raw > 0:
+                qpu = qpu_raw
                 qpu_estimated = False
         out["quota_per_unit"] = qpu
         out["quota_per_unit_estimated"] = qpu_estimated
-        if isinstance(out["self"].get("quota"), (int, float)):
-            out["balance_usd"] = station_face_to_usd(station_id, float(out["self"]["quota"]) / qpu)
+        self_quota = _opt_number(out["self"].get("quota"))
+        if self_quota is not None:
+            out["balance_usd"] = station_face_to_usd(station_id, self_quota / qpu)
         now_bj = datetime.datetime.now(_BJ_TZ)
         day_start = now_bj.replace(hour=0, minute=0, second=0, microsecond=0)
         ts = int(day_start.timestamp())
@@ -351,7 +353,12 @@ def collect_console(station_id: str, token: str | None, fetcher=None) -> dict:
             got_list = True
             if not items:
                 break
-            today_quota += sum(float(it.get("quota") or 0) for it in items if isinstance(it, dict))
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                q = _opt_number(it.get("quota"))
+                if q is not None:
+                    today_quota += q
             if len(items) < 100:
                 break
         else:
@@ -367,7 +374,7 @@ def resolve_console_tokens(cli_tokens: list[str] | None, parser: argparse.Argume
     """合并环境变量与 --console-token（CLI 覆盖环境）；token 值绝不回显。"""
     tokens: dict[str, str] = {}
     for sid in STATIONS:
-        val = os.environ.get(_TOKEN_ENV_PREFIX + sid.upper(), "")
+        val = os.environ.get(_TOKEN_ENV_PREFIX + sid.upper(), "").strip()
         if val and val != _FILL_SENTINEL:
             tokens[sid] = val
     if "9key" in STATIONS and "9key" not in tokens:
@@ -958,16 +965,16 @@ def eta_metrics(st: dict) -> dict | None:
     eta_hours 不做舍入（告警比较保持原精度，展示层自行格式化）。
     """
     con = st.get("console") or {}
-    bal = con.get("balance_usd")
-    today = con.get("today_usd")
-    if not isinstance(bal, (int, float)):
+    bal = _opt_number(con.get("balance_usd"))
+    today = _opt_number(con.get("today_usd"))
+    if bal is None:
         return None
     now_bj = datetime.datetime.now(_BJ_TZ)
     elapsed_h = max(
         (now_bj - now_bj.replace(hour=0, minute=0, second=0, microsecond=0)).total_seconds() / 3600,
         1.0,
     )
-    if not isinstance(today, (int, float)):
+    if today is None:
         return {
             "balance_usd": bal,
             "today_usd": None,
@@ -1102,12 +1109,13 @@ def _fmt_num(v: float) -> str:
 def console_cell(console: dict) -> str:
     st = console.get("status")
     if st == "ok":
-        if console.get("quota_per_unit") == 1_000_000.0 and console.get("balance_usd") is not None:
-            bal = float(console["balance_usd"])
-            used = console.get("used_usd")
-            used_part = f",used=${float(used):.4f}" if isinstance(used, (int, float)) else ""
+        is_a8key = ("free_tokens_total" in console) or (console.get("quota_per_unit") == 1_000_000.0)
+        bal = _opt_number(console.get("balance_usd"))
+        if is_a8key and bal is not None:
+            used = _opt_number(console.get("used_usd"))
+            used_part = f",used=${used:.4f}" if used is not None else ""
             free_part = ""
-            if isinstance(console.get("free_tokens_total"), int):
+            if isinstance(console.get("free_tokens_total"), int) and not isinstance(console.get("free_tokens_total"), bool):
                 free_part = f" free={console.get('free_tokens_active', 0)}/{console['free_tokens_total']}"
             return f"balance=${bal:.4f}{used_part} tokens={len(console.get('tokens', []))}{free_part}"
         self_d = console.get("self") or {}
